@@ -26,6 +26,9 @@
 //! (the lists, `ask`, the addresses), gets the app's secrets for its own host only, and takes
 //! the guest's headers along within the origin (to another origin only `accept` and
 //! `content-type`). Methods change as ureq changed them; at most 10.
+//!
+//! With a VPN (egress.rs) the connections go through the tunnel and names are the tunnel's DNS
+//! servers' answers; this computer's proxy settings (`HTTPS_PROXY`) are not used then.
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
@@ -33,6 +36,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::egress::Egress;
 use crate::vsock::{Vsock, VsockStream};
 
 pub const DEFAULT_PORT: u32 = 1080;
@@ -698,6 +702,8 @@ impl std::error::Error for Refused {}
 struct PolicyResolver {
     policy: Arc<RwLock<Policy>>,
     inner: ureq::unversioned::resolver::DefaultResolver,
+    /// With a VPN, names are asked of its DNS servers instead (`inner` is not used).
+    egress: Egress,
 }
 
 /// ureq wants one; the policy (with the secrets) stays out of it.
@@ -714,7 +720,22 @@ impl ureq::unversioned::resolver::Resolver for PolicyResolver {
         config: &ureq::config::Config,
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        let found = self.inner.resolve(uri, config, timeout)?;
+        let found = match &self.egress {
+            Egress::Host => self.inner.resolve(uri, config, timeout)?,
+            vpn => {
+                let host = uri.host().unwrap_or("");
+                let https = uri.scheme().is_some_and(|scheme| scheme.as_str().eq_ignore_ascii_case("https"));
+                let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
+                let mut found = self.empty();
+                let addresses = vpn.resolve(host.trim_start_matches('[').trim_end_matches(']'), true).map_err(ureq::Error::Io)?;
+                // IPv4 first: a tunnel without IPv6 has only those to reach.
+                // (ureq holds 16 at most.)
+                for address in addresses.iter().filter(|a| a.is_ipv4()).chain(addresses.iter().filter(|a| a.is_ipv6())).take(16) {
+                    found.push(std::net::SocketAddr::new(*address, port));
+                }
+                found
+            }
+        };
         if config.proxy().is_some_and(|proxy| proxy.uri().host() == uri.host()) {
             return Ok(found);
         }
@@ -744,15 +765,15 @@ const IDLE_READ: Duration = Duration::from_secs(1800);
 #[derive(Debug)]
 struct Idle(Duration);
 
-impl ureq::unversioned::transport::Connector<Box<dyn ureq::unversioned::transport::Transport>> for Idle {
+impl<In: ureq::unversioned::transport::Transport + 'static> ureq::unversioned::transport::Connector<In> for Idle {
     type Out = IdleTransport;
 
     fn connect(
         &self,
         _: &ureq::unversioned::transport::ConnectionDetails,
-        chained: Option<Box<dyn ureq::unversioned::transport::Transport>>,
+        chained: Option<In>,
     ) -> std::result::Result<Option<IdleTransport>, ureq::Error> {
-        Ok(chained.map(|inner| IdleTransport(inner, self.0)))
+        Ok(chained.map(|inner| IdleTransport(Box::new(inner), self.0)))
     }
 }
 
@@ -798,10 +819,10 @@ struct Agents {
     unverified: ureq::Agent,
 }
 
-fn agent(roots: ureq::tls::RootCerts, verify: bool, policy: Arc<RwLock<Policy>>) -> ureq::Agent {
-    let resolver = PolicyResolver { policy, inner: Default::default() };
-    ureq::Agent::with_parts(
-        ureq::Agent::config_builder()
+fn agent(roots: ureq::tls::RootCerts, verify: bool, policy: Arc<RwLock<Policy>>, egress: &Egress) -> ureq::Agent {
+    use ureq::unversioned::transport::Connector;
+    let resolver = PolicyResolver { policy, inner: Default::default(), egress: egress.clone() };
+    let mut config = ureq::Agent::config_builder()
             .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).disable_verification(!verify).build())
             // Per phase rather than one deadline for the whole exchange: a model's answer streams
             // for minutes, and a local model can take minutes to start. The body has no deadline
@@ -814,17 +835,35 @@ fn agent(roots: ureq::tls::RootCerts, verify: bool, policy: Arc<RwLock<Policy>>)
             // handle() follows redirects itself, checking each one.
             .max_redirects(0)
             // 404 is an answer, not a failure: the guest gets the status like a browser does.
-            .http_status_as_error(false)
-            .build(),
-        ureq::unversioned::transport::Connector::chain(ureq::unversioned::transport::DefaultConnector::default(), Idle(IDLE_READ)),
-        resolver,
-    )
+            .http_status_as_error(false);
+    match egress {
+        Egress::Host => ureq::Agent::with_parts(
+            config.build(),
+            ureq::unversioned::transport::DefaultConnector::default().chain(Idle(IDLE_READ)),
+            resolver,
+        ),
+        // Through the tunnel: the connection is opened there, then TLS as ureq does it. This
+        // computer's proxy is not the tunnel's.
+        Egress::Vpn(_) => {
+            config = config.proxy(None);
+            ureq::Agent::with_parts(
+                config.build(),
+                ().chain(crate::egress::VpnConnector(egress.clone()))
+                    .chain(ureq::unversioned::transport::RustlsConnector::default())
+                    .chain(Idle(IDLE_READ)),
+                resolver,
+            )
+        }
+    }
 }
 
 /// Serves the guest's HTTP API on `port`, one thread per request.
-pub fn serve(vsock: &Vsock, port: u32, policy: Arc<RwLock<Policy>>, observer: Option<Observer>, asker: Option<Asker>) -> Result<()> {
+pub fn serve(vsock: &Vsock, port: u32, policy: Arc<RwLock<Policy>>, observer: Option<Observer>, asker: Option<Asker>, egress: Egress) -> Result<()> {
     let roots = root_certificates()?;
-    let agents = Agents { verified: agent(roots.clone(), true, policy.clone()), unverified: agent(roots, false, policy.clone()) };
+    let agents = Agents {
+        verified: agent(roots.clone(), true, policy.clone(), &egress),
+        unverified: agent(roots, false, policy.clone(), &egress),
+    };
     vsock.listen(port, move |stream| {
         let (policy, agents, observer, asker) = (policy.clone(), agents.clone(), observer.clone(), asker.clone());
         std::thread::spawn(move || {
@@ -1284,7 +1323,7 @@ mod tests {
         // the outermost transport says it is TLS.
         let (url, ca) = tls_server();
         let policy = Arc::new(RwLock::new(Policy { allow_loopback: true, ..Policy::default() }));
-        let mut response = agent(ureq::tls::RootCerts::new_with_certs(&[ca]), true, policy).get(&url).call().unwrap();
+        let mut response = agent(ureq::tls::RootCerts::new_with_certs(&[ca]), true, policy, &Egress::Host).get(&url).call().unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.body_mut().read_to_string().unwrap(), "secure");
     }
@@ -1501,7 +1540,11 @@ mod tests {
     #[test]
     fn the_resolver_keeps_the_addresses_the_rule_lets_through() {
         use ureq::unversioned::resolver::Resolver;
-        let resolver = |mode| PolicyResolver { policy: Arc::new(RwLock::new(Policy { private_networks: mode, ..Policy::default() })), inner: Default::default() };
+        let resolver = |mode| PolicyResolver {
+            policy: Arc::new(RwLock::new(Policy { private_networks: mode, ..Policy::default() })),
+            inner: Default::default(),
+            egress: Egress::Host,
+        };
         let config = ureq::config::Config::builder().proxy(None).build();
         let resolve = |resolver: &PolicyResolver, url: &str| resolver.resolve(&url.parse().unwrap(), &config, ureq::unversioned::transport::NextTimeout { after: ureq::unversioned::transport::time::Duration::NotHappening, reason: ureq::Timeout::Resolve });
         let found = resolve(&resolver(PrivateNetworks::Allow), "http://192.168.0.22:8080/").unwrap();

@@ -57,6 +57,10 @@ case "$(uname -s)-$(uname -m)" in
   *) HERE="" ;;
 esac
 PLATFORMS="${PLATFORMS:-$HERE}"
+# Cargo's output folder: CARGO_TARGET_DIR (or CARGO_BUILD_TARGET_DIR) if set, else engine/target.
+# A relative one is relative to engine/, where cargo runs.
+TARGET_DIR="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}"
+[[ "$TARGET_DIR" == /* ]] || TARGET_DIR="$ROOT/engine/$TARGET_DIR"
 [[ -n "$PLATFORMS" ]] || { echo "unknown platform $(uname -sm); set PLATFORMS" >&2; exit 2; }
 [[ -f "$ENGINE/kernel/vmlinux.wasm" ]] || { echo "missing dist/engine; run: python3 build.py engine" >&2; exit 1; }
 command -v cargo >/dev/null || { echo "no cargo; run: python3 build.py tools" >&2; exit 1; }
@@ -81,12 +85,12 @@ for platform in $PLATFORMS; do
   echo "== build $platform ($target)"
   if [[ "$platform" == "$HERE" ]]; then
     (cd "$ROOT/engine" && cargo build --release --quiet)
-    built="$ROOT/engine/target/release/collabo-core-engine"
-    launcher="$ROOT/engine/target/release/launcher"
+    built="$TARGET_DIR/release/collabo-core-engine"
+    launcher="$TARGET_DIR/release/launcher"
   else
     (cd "$ROOT/engine" && cargo build --release --quiet --target "$target")
-    built="$ROOT/engine/target/$target/release/collabo-core-engine"
-    launcher="$ROOT/engine/target/$target/release/launcher"
+    built="$TARGET_DIR/$target/release/collabo-core-engine"
+    launcher="$TARGET_DIR/$target/release/launcher"
   fi
   case "$platform" in win-*) exe=collabo-core-engine.exe ;; *) exe=collabo-core-engine ;; esac
   [[ -f "$built" ]] || built="$built.exe"

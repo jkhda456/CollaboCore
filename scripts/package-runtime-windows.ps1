@@ -20,7 +20,8 @@
 #
 # Toolchains (see docs/note.md, 2026-09-22 and 2026-10-06). The engine is built with the Rust
 # version engine/rust-toolchain.toml pins, always with --target, so each platform has its own
-# output (engine\target\<triple>\release). Which toolchain builds which platform:
+# output (engine\target\<triple>\release, or <CARGO_TARGET_DIR>\<triple>\release; on a network
+# share %LOCALAPPDATA%\collabo-core\target\<triple>\release). Which toolchain builds which platform:
 #
 #   machine \ platform   win-x64                                win-arm64
 #   x64                  <ver>-x86_64 (native)                  <ver>-x86_64 + the aarch64 target
@@ -84,10 +85,11 @@ if (-not $Platforms.Count) { throw "no platform given" }
 $RustupHost = (& rustup show 2>$null | Select-String -Pattern "^Default host:\s*(\S+)" | Select-Object -First 1)
 $RustupHost = if ($RustupHost) { $RustupHost.Matches[0].Groups[1].Value } else { $Triples[$Machine] }
 
-# Cargo's output folder: CARGO_TARGET_DIR if set, else engine\target. A source tree on a network
-# share (a VM's shared folder such as \\Mac\...) gets a local one instead: rustc cannot remove its
-# temporary archive folders there ("failed to build archive ... os error 87").
-if (-not $env:CARGO_TARGET_DIR) {
+# Cargo's output folder: CARGO_TARGET_DIR (or CARGO_BUILD_TARGET_DIR) if set, relative to engine\
+# where cargo runs, else engine\target. A source tree on a network share (a VM's shared folder
+# such as \\Mac\...) gets a local one instead: rustc cannot remove its temporary archive folders
+# there ("failed to build archive ... os error 87").
+if (-not $env:CARGO_TARGET_DIR -and -not $env:CARGO_BUILD_TARGET_DIR) {
     $RootUri = [System.Uri]$Root
     $Drive = if (-not $RootUri.IsUnc) { [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($Root)) }
     if ($RootUri.IsUnc -or ($Drive -and $Drive.DriveType -eq "Network")) {
@@ -95,7 +97,8 @@ if (-not $env:CARGO_TARGET_DIR) {
         Write-Host "== $Root is on a network share; cargo builds in $env:CARGO_TARGET_DIR"
     }
 }
-$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "engine\target" }
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } elseif ($env:CARGO_BUILD_TARGET_DIR) { $env:CARGO_BUILD_TARGET_DIR } else { "target" }
+if (-not [System.IO.Path]::IsPathRooted($TargetDir)) { $TargetDir = Join-Path $Root "engine\$TargetDir" }
 
 $Pinned = Select-String -Path (Join-Path $Root "engine\rust-toolchain.toml") -Pattern '^channel\s*=\s*"([^"]+)"'
 if (-not $Pinned) { throw "no channel in engine\rust-toolchain.toml" }
@@ -201,7 +204,8 @@ function Build-Platform([string] $P) {
             throw "cargo build for $P failed ($LASTEXITCODE); a link error usually means Visual Studio Build Tools lack the MSVC $Component"
         }
     } finally { Pop-Location }
-    $Release = Join-Path $Root "engine\target\$Target\release"
+    # where cargo put it: $TargetDir, not engine\target (a network share builds in LOCALAPPDATA)
+    $Release = Join-Path $TargetDir "$Target\release"
     $Built = Join-Path $Release "collabo-core-engine.exe"
     if (-not (Test-Path $Built)) { throw "the engine was not built for $P" }
 

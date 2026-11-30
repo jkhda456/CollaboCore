@@ -119,6 +119,22 @@ class SerialEvent {
   String toString() => 'SerialEvent($op ${device ?? ''}${allowed ? '' : ' REFUSED: $reason'})';
 }
 
+/// The VPN's state changed ([CollaboCore.vpnEvents], [NetworkPolicy.vpn]).
+class VpnEvent {
+  VpnEvent(this.raw);
+  final Map<String, Object?> raw;
+
+  /// "connecting" (not up yet, or a new handshake or reconnect under way), "up", or "down"
+  /// (not up, and trying again later; or stopped, as after a refused password).
+  String get status => raw['status'] as String;
+
+  /// What happened: the server, the tunnel's address and cipher, or the error.
+  String get detail => raw['detail'] as String? ?? '';
+
+  @override
+  String toString() => 'VpnEvent($status: $detail)';
+}
+
 /// Why the sandbox stopped.
 class SandboxExit {
   SandboxExit(this.reason, [this.message]);

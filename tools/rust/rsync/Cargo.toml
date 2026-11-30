@@ -1,0 +1,21 @@
+[package]
+name = "collabo-rsync"
+version = "3.5.2"
+edition.workspace = true
+# A port of rsync 3.5.2 (GPL-3.0-or-later), so the same licence as the original.
+license = "GPL-3.0-or-later"
+publish = false
+description = "rsync 3.5.2 rewritten in Rust for the collaboCore guest (no fork; threads)"
+
+[[bin]]
+name = "rsync"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
+twox-hash = { version = "2", default-features = false, features = ["std", "xxhash64", "xxhash3_64", "xxhash3_128"] }
+# zlib (rsync's "zlib"/"zlibx" compression) through zlib-rs's C-style API; pure Rust.
+libz-rs-sys = { version = "0.6", default-features = false, features = ["rust-allocator"] }

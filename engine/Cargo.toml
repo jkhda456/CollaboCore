@@ -1,6 +1,6 @@
 [package]
 name = "collabo-core-engine"
-version = "0.2.18"
+version = "0.2.19"
 edition = "2021"
 description = "collaboCore sandbox engine: runs the WebAssembly Linux kernel with wasmtime"
 license = "MIT"
@@ -26,6 +26,26 @@ rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 time = "0.3"
+# The VPN the guest's network can go through (vpn/): a TCP/IP stack of its own inside the tunnel
+# (the connections the guest opens are re-opened there), and WireGuard's X25519 with static keys
+# (ring only does ephemeral ones) and BLAKE2s; ChaCha20-Poly1305 is ring's.
+# (Cubic: a lossy path over the internet; 32 out-of-order segments held; addresses a tunnel may
+# have: an IPv4 and an IPv6 one or a few more.)
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp", "socket-icmp", "assembler-max-segment-count-32", "iface-max-addr-count-8"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets"] }
+blake2s_simd = "1"
+# OpenVPN (vpn/openvpn/): AES for its CBC data channel and tls-crypt's CTR (ring has GCM only),
+# MD5 for the TLS 1.0 PRF its key method 2 derives keys with when the server has no EKM.
+aes = "0.9"
+md-5 = "0.11"
+# IKEv2/IPsec (vpn/ikev2/): the MODP Diffie-Hellman groups' arithmetic (ring has only the
+# elliptic curves), 3DES for the peers that still offer it, and DES and MD4 for EAP-MSCHAPv2.
+num-bigint = "0.4"
+des = "0.9"
+md4 = "0.11"
+# (and the server certificate's chain checked by webpki itself, which rustls uses: IKE accepts a
+# certificate for IP Security IKE Intermediate where TLS wants TLS Web Server Authentication)
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
 
 # The host side of the guest's ping (icmp.rs): an ICMP datagram socket, or IcmpSendEcho; the host
 # terminal in raw mode (main.rs): termios, or the console modes; the serial ports lent to the guest

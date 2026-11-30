@@ -51,13 +51,14 @@ use std::process::Command;
 const VALUE_KEYS: &[&str] = &[
     "kernel", "initramfs", "python-image", "tools-image", "addon-dir", "cpus", "mount", "cwd",
     "arg", "allow", "deny", "private-networks", "secret", "allow-header", "addon", "addon-config", "gui-config", "log-network", "log-exec", "log-file",
-    "log-exec-kinds", "log-max-size", "log-rotate", "serial",
+    "log-exec-kinds", "log-max-size", "log-rotate", "serial", "vpn", "vpn-dns", "vpn-user",
+    "vpn-password",
 ];
 /// Engine options that are flags.
 const FLAG_KEYS: &[&str] = &["no-network", "allow-loopback", "skip-tls-verify", "log-requests", "no-raw", "no-preempt"];
 /// The keys whose value is a host path, relative to the runtime folder.
 const PATH_KEYS: &[&str] =
-    &["kernel", "initramfs", "python-image", "tools-image", "addon-dir", "log-network", "log-exec", "log-file"];
+    &["kernel", "initramfs", "python-image", "tools-image", "addon-dir", "log-network", "log-exec", "log-file", "vpn"];
 /// The add-on folder when the manifest names none, relative to the runtime folder.
 const DEFAULT_ADDON_DIR: &str = "app/images/addons";
 /// The config file beside the launcher, read when no --config names one.
@@ -322,6 +323,7 @@ fn shown(args: &[String]) -> String {
             _ => false,
         };
         let text = match arg.split_once('=') {
+            _ if out.last().map(String::as_str) == Some("--vpn-password") => "…".to_string(),
             Some((name, _)) if secret => format!("{name}=…"),
             _ => arg.clone(),
         };
@@ -547,6 +549,8 @@ mod tests {
              log-file = logs/all.log\n\
              log-max-size = 10M\n\
              allow-header = x-auth-token\n\
+             vpn = vpn/wg0.conf\n\
+             vpn-dns = 10.66.0.1\n\
              python = off\n\
              addon-config = agent:apiKey=${KEY}\n\
              command = sh -c 'echo # not a comment'\n",
@@ -559,8 +563,8 @@ mod tests {
             [
                 "--mount", "/rt/work:/work", "--mount", "/home/me/proj:/proj:ro", "--cpus", "4",
                 "--no-network", "--private-networks", "deny", "--skip-tls-verify", "--log-network", "/rt/logs/network.log", "--log-exec", "-",
-                "--log-file", "/rt/logs/all.log", "--log-max-size", "10M", "--allow-header", "x-auth-token", "--addon-config",
-                "agent:apiKey=sk-1",
+                "--log-file", "/rt/logs/all.log", "--log-max-size", "10M", "--allow-header", "x-auth-token", "--vpn",
+                "/rt/vpn/wg0.conf", "--vpn-dns", "10.66.0.1", "--addon-config", "agent:apiKey=sk-1",
             ]
         );
         assert_eq!(conf.command, ["sh", "-c", "echo # not a comment"]);
@@ -663,6 +667,8 @@ mod tests {
             .map(String::from)
             .into();
         assert_eq!(shown(&args), "--secret api.x:authorization=… --addon-config agent:apiKey=… --addon-config agent:model=m");
+        let args: Vec<String> = ["--vpn-user", "me", "--vpn-password", "pa ss=word"].map(String::from).into();
+        assert_eq!(shown(&args), "--vpn-user me --vpn-password …");
     }
 
     #[test]

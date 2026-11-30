@@ -11,6 +11,7 @@ One cargo workspace, built for the guest by `build.sh` (the `rust` step of `tool
 | `plutil` | (library) | Apple's plutil and CoreFoundation's property lists, following swift-corelibs-foundation 6.4.2 (below) |
 | `yq` | (library) | YAML, JSON, XML, ... following mikefarah/yq 4.54.1 |
 | `git-lfs` | `git-lfs` | Git LFS, following git-lfs 3.8.0: every command, its configuration, messages and protocols |
+| `rsync` | `rsync` | rsync 3.5.2 written again (GPL-3.0-or-later, `rsync/COPYING`): local, remote-shell and `rsync://` transfers, the daemon (rsyncd.conf, auth, chroot, exec hooks), batch files; no fork — threads for its pseudo-processes, processes where chroot/setuid need them (`rsync/PORTING.md`) |
 
 A tool of `collabo-data` is a library crate with `pub fn main(argv: Vec<String>) -> i32`
 (argv[0] the name it runs as); a new one is a member of the workspace, a dependency of `data`, a

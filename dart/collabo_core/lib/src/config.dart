@@ -115,6 +115,7 @@ class AgentSettings {
     this.telegramAllowedUsers,
     this.telegramApiUrl,
     this.telegramMaxFileMB,
+    this.autoMemoryEnabled,
   });
 
   /// Anthropic's API (or a gateway that speaks it).
@@ -180,6 +181,10 @@ class AgentSettings {
   /// lets a bot download; more needs a local Bot API server as [telegramApiUrl]).
   final num? telegramMaxFileMB;
 
+  /// Auto memory: the agent's own notes for later sessions (one file per memory, `MEMORY.md`
+  /// their index in each session's prompt, as Claude Code keeps them); on when null.
+  final bool? autoMemoryEnabled;
+
   Map<String, Object?> toJson() => {
         'provider': provider,
         if (baseUrl != null) 'baseUrl': baseUrl,
@@ -196,6 +201,7 @@ class AgentSettings {
         if (telegramAllowedUsers != null) 'telegramAllowedUsers': telegramAllowedUsers,
         if (telegramApiUrl != null) 'telegramApiUrl': telegramApiUrl,
         if (telegramMaxFileMB != null) 'telegramMaxFileMB': telegramMaxFileMB,
+        if (autoMemoryEnabled != null) 'autoMemoryEnabled': autoMemoryEnabled,
       };
 
   @override
@@ -284,6 +290,7 @@ class NetworkPolicy {
     this.ask = false,
     this.skipTlsVerify = false,
     this.privateNetworks = PrivateNetworks.allow,
+    this.vpn,
   });
 
   /// Who the sandbox may reach. An address rule here lets those addresses in (and
@@ -334,6 +341,12 @@ class NetworkPolicy {
   /// Loopback stays [allowHostLoopback]'s. Not asked about with [ask]: a refusal.
   final PrivateNetworks privateNetworks;
 
+  /// A VPN the sandbox's whole network goes through, connected when the sandbox starts
+  /// (WireGuard or OpenVPN; see [VpnConfig]). The rules above still decide what may go; what
+  /// they allow goes through the tunnel only. Set at [CollaboCore.start]:
+  /// [CollaboCore.updatePolicy] leaves the VPN as it is.
+  final VpnConfig? vpn;
+
   Map<String, Object?> toJson() => {
         'allow': allow,
         'deny': deny,
@@ -343,6 +356,48 @@ class NetworkPolicy {
         'ask': ask,
         'skipTlsVerify': skipTlsVerify,
         'privateNetworks': privateNetworks.name,
+        if (vpn != null) 'vpn': vpn!.toJson(),
+      };
+}
+
+/// The VPN in [NetworkPolicy.vpn]: a WireGuard configuration (wg-quick's wg0.conf) or an
+/// OpenVPN one (.ovpn), as a file or as its text. The engine opens the tunnel itself before the
+/// sandbox boots and keeps it up; names are asked of the tunnel's DNS servers through it, an
+/// address the tunnel does not carry (AllowedIPs, the routes the server pushes) is refused,
+/// and a tunnel that is down fails connections instead of letting them out another way. Only
+/// this computer's own services ([NetworkPolicy.allowHostLoopback]) are still reached
+/// directly. Commands such files hold (PostUp, up, down) are never run. Its state comes as
+/// `vpn` events ({status: connecting | up | down, detail}).
+///
+///   NetworkPolicy(vpn: VpnConfig.file('/home/me/vpn/wg0.conf'))
+///   NetworkPolicy(vpn: VpnConfig.text(ovpnText, username: 'alice', password: secret))
+class VpnConfig {
+  const VpnConfig.file(String this.file, {this.dns = const [], this.username, this.password}) : config = null;
+
+  const VpnConfig.text(String this.config, {this.dns = const [], this.username, this.password}) : file = null;
+
+  /// The configuration file's path on this computer (an .ovpn's relative paths are relative
+  /// to its folder).
+  final String? file;
+
+  /// Or the configuration itself (an .ovpn's files inline: <ca>, <cert>, <key>, ...). Never
+  /// echoed back: the start result shows only its length.
+  final String? config;
+
+  /// DNS servers to ask through the tunnel instead of the configuration's own.
+  final List<String> dns;
+
+  /// For an OpenVPN server that asks (auth-user-pass without a file). The password is never
+  /// echoed back or logged.
+  final String? username;
+  final String? password;
+
+  Map<String, Object?> toJson() => {
+        if (file != null) 'file': file,
+        if (config != null) 'config': config,
+        if (dns.isNotEmpty) 'dns': dns,
+        if (username != null) 'username': username,
+        if (password != null) 'password': password,
       };
 }
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The tools of tools.cpio written in Rust (and openssl), run in the guest: xz, zstd, lz4 and 7z
-# round trips, collabo-data's jq, plutil and yq, and git-lfs (clean/smudge filters, a push to a
-# file:// remote and a clone from it, ls-files, fsck, prune). Needs a built runtime (dist/runtime).
+# round trips, collabo-data's jq, plutil and yq, git-lfs (clean/smudge filters, a push to a
+# file:// remote and a clone from it, ls-files, fsck, prune), and rsync (local copies, the daemon
+# and its exec hooks). Needs a built runtime (dist/runtime).
 #
 #   tools/rust/tests/test_guest.sh [RUNTIME_DIR]   TOOLS_IMAGE=...  another tools.cpio
 #   NET=1 tools/rust/tests/test_guest.sh           also download LFS objects over HTTPS
@@ -113,6 +114,50 @@ git lfs pull -I "*.bin" 2>&1 | tail -1
 sha256sum pytorch_model.bin')"
   check "git lfs pull over HTTPS" "$out" "^9922e8996d0c7e24c7f4e7a5d9c5b7303549f4ee94de0f1138b103014b51be13"
 fi
+
+# rsync: local and --relative copies; the daemon through $RSYNC_CONNECT_PROG (listing, download,
+# upload with the exec hooks and a name converter), as a --no-detach listener (connections are
+# processes started again by the accept loop) and detached (a new session, by /proc/self/exe).
+out="$(guest 300 '
+cd /tmp && mkdir rt && cd rt
+mkdir -p src/sub && echo hello > src/a && head -c 300000 /dev/urandom > src/sub/big && ln -s a src/link
+rsync -a src/ dst/ && diff -r src dst && echo rsync-local-ok
+rsync -a --relative /tmp/rt/src/sub rel/ && cmp rel/tmp/rt/src/sub/big src/sub/big && echo rsync-relative-ok
+mkdir mod up && cp -a src/. mod/
+printf "#!/bin/sh\nwhile read c a; do case \$c in uid|gid) echo root;; *) echo 0;; esac; done\n" > nc.sh && chmod +x nc.sh
+cat > d.conf <<C
+use chroot = no
+uid = 0
+gid = 0
+pid file =
+log file = /tmp/rt/d.log
+[m]
+  path = /tmp/rt/mod
+  comment = guest module
+[u]
+  path = /tmp/rt/up
+  read only = no
+  early exec = echo early > /tmp/rt/hooks
+  pre-xfer exec = echo "pre \$RSYNC_REQUEST" >> /tmp/rt/hooks
+  post-xfer exec = echo "post \$RSYNC_EXIT_STATUS" >> /tmp/rt/hooks
+  name converter = /tmp/rt/nc.sh
+C
+export RSYNC_CONNECT_PROG="rsync --config=/tmp/rt/d.conf --daemon"
+rsync rsync://localhost/ | grep "guest module"
+rsync -a rsync://localhost/m/ dl/ && diff -r mod dl && echo rsync-download-ok
+rsync -a src/ rsync://localhost/u/ && cmp src/sub/big up/sub/big && readlink up/link
+sleep 1; cat hooks; unset RSYNC_CONNECT_PROG
+rsync --daemon --no-detach --port=8873 --config=/tmp/rt/d.conf & sleep 2
+rsync -a rsync://127.0.0.1:8873/m/ dl2/ && diff -r mod dl2 && echo rsync-listener-ok; kill $!
+rsync --daemon --port=8874 --config=/tmp/rt/d.conf && sleep 2 && rsync rsync://127.0.0.1:8874/ | grep -c "guest module"')"
+check "rsync local copy" "$out" "^rsync-local-ok"
+check "rsync --relative" "$out" "^rsync-relative-ok"
+check "rsync daemon module list" "$out" "^m +	guest module"
+check "rsync daemon download" "$out" "^rsync-download-ok"
+check "rsync daemon upload (munged symlink)" "$out" "^/rsyncd-munged/a"
+check "rsync early/pre-xfer/post-xfer exec" "$(tr '\n' ' ' <<<"$out")" "early pre u/ post 0"
+check "rsync daemon listener" "$out" "^rsync-listener-ok"
+check "rsync detached daemon" "$out" "^1$"
 
 if [[ $fails -gt 0 ]]; then
   echo "FAIL: $fails check(s) failed"; exit 1

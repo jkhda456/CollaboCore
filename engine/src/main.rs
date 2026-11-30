@@ -6,6 +6,7 @@ mod agent;
 mod console;
 mod devicetree;
 mod dylink;
+mod egress;
 mod fs;
 mod hostfn;
 mod http;
@@ -23,6 +24,7 @@ mod platform;
 mod program_cache;
 mod user;
 mod virtio;
+mod vpn;
 mod vsock;
 mod zip;
 
@@ -89,6 +91,30 @@ Network (the guest's sockets and its request API go through the same policy):
                             beyond accept, content-type, authorization and x-api-key
                             (repeatable), e.g. an MCP server's own auth header
 
+VPN (the guest's whole network through a tunnel this process opens at start; the policy above
+still decides what may go, and nothing goes around the tunnel):
+  --vpn FILE                a WireGuard configuration (wg-quick's wg0.conf: [Interface],
+                            [Peer]), an OpenVPN one (.ovpn: client, remote, <ca>, ...; UDP
+                            or TCP, tls-auth / tls-crypt / tls-crypt-v2) or an IKEv2/IPsec
+                            one (strongSwan's swanctl.conf: connections { ... } with
+                            secrets { ... }, ipsec.conf with ipsec.secrets beside it, or a
+                            .sswan / .mobileconfig profile; a pre-shared key, certificates,
+                            EAP-MSCHAPv2, EAP-TLS, PEAP or EAP-TTLS; ESP in UDP). Names
+                            are asked of the tunnel's DNS servers (DNS =, the pushed
+                            dhcp-option DNS, the IKE server's) through it, and an address
+                            outside what it carries (AllowedIPs, the pushed routes and
+                            redirect-gateway, the server's traffic selectors) is refused. Only
+                            this computer's own services (--allow-loopback) are still reached
+                            directly. The commands such files may hold (PostUp, up, down,
+                            updown) are never run
+  --vpn-dns IP              a DNS server to ask through the tunnel instead of the
+                            configuration's own (repeatable)
+  --vpn-user NAME           the user name for a server that asks (OpenVPN's auth-user-pass
+                            without a file; IKEv2's EAP identity)
+  --vpn-password TEXT       its password, also a profile's PKCS#12 one (never logged;
+                            launcher.conf can take it from the environment: vpn-password =
+                            ${VPN_PASSWORD})
+
 Logs (none by default; FILE is appended to, each line after its UTC time; - is stderr):
   --log-network FILE        the network log: every request the guest makes ([network])
   --log-exec FILE           the exec log, a history of what ran: [run] for the command exec
@@ -146,6 +172,7 @@ const TAKES_VALUE: &[&str] = &[
     "--python-image", "--tools-image", "--addon-dir", "--addon", "--addon-config", "--gui-config", "--kernel",
     "--initramfs", "--cpus", "--mount", "--allow", "--deny", "--private-networks", "--secret", "--allow-header", "--cwd", "--arg",
     "--log-network", "--log-exec", "--log-file", "--log-exec-kinds", "--log-max-size", "--log-rotate", "--serial",
+    "--vpn", "--vpn-dns", "--vpn-user", "--vpn-password",
 ];
 
 /// Bytes of a URL a network log line keeps.
@@ -489,6 +516,7 @@ fn plain_ctrl_bracket(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 /// Leaves with the terminal as it was.
 fn exit(code: i32) -> ! {
     host_tty::restore();
+    vpn::stop_all();
     std::process::exit(code)
 }
 
@@ -555,6 +583,10 @@ fn main() -> Result<()> {
     let mut raw = true;
     let mut preempt = true;
     let mut serial_devices: Vec<String> = Vec::new();
+    let mut vpn_file: Option<String> = None;
+    let mut vpn_dns: Vec<std::net::IpAddr> = Vec::new();
+    let mut vpn_user: Option<String> = None;
+    let mut vpn_password: Option<String> = None;
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if wants_help(&argv) {
@@ -635,6 +667,13 @@ fn main() -> Result<()> {
             "--no-raw" => raw = false,
             "--no-preempt" => preempt = false,
             "--serial" => serial_devices.push(argv.next().context("--serial needs a device (a path, a glob, usb:VID:PID[:SERIAL], or '*')")?),
+            "--vpn" => vpn_file = Some(argv.next().context("--vpn needs a configuration file (wg0.conf)")?),
+            "--vpn-user" => vpn_user = Some(argv.next().context("--vpn-user needs a user name")?),
+            "--vpn-password" => vpn_password = Some(argv.next().context("--vpn-password needs the password")?),
+            "--vpn-dns" => {
+                let server = argv.next().context("--vpn-dns needs an IP address")?;
+                vpn_dns.push(server.parse().with_context(|| format!("--vpn-dns {server}: not an IP address"))?);
+            }
             "--cwd" => cwd = argv.next(),
             "--arg" => args.extend(argv.next()),
             "--" => command.extend(argv.by_ref()),
@@ -727,6 +766,36 @@ fn main() -> Result<()> {
     });
     let run_log = command_log.filter(|_| command_kinds.run);
 
+    // The VPN comes up before the guest: everything it sends goes through it from the start.
+    let egress = match vpn_file.filter(|_| network) {
+        None => egress::Egress::Host,
+        Some(file) => {
+            let mut settings = vpn::Settings::from_file(std::path::Path::new(&file))?;
+            settings.dns = vpn_dns;
+            settings.username = vpn_user;
+            settings.password = vpn_password;
+            let log = request_log.clone();
+            let label = settings.label();
+            let observer: vpn::Observer = Arc::new(move |event: vpn::Event| {
+                let vpn::Event::State { status, detail } = event;
+                if let Some(log) = &log {
+                    log(&format!("[vpn] {label}: {}: {detail}", status.name()));
+                }
+            });
+            let vpn = vpn::Vpn::start(settings, Some(observer))?;
+            match vpn.wait_up(Duration::from_secs(10)) {
+                (vpn::Status::Up, detail) if !exec => eprintln!("collabo-core: VPN {}: up, {detail}", vpn.describe()),
+                (vpn::Status::Up, _) => {}
+                (status, detail) => eprintln!(
+                    "collabo-core: VPN {}: {} ({detail}); the guest's network waits for it, and goes nowhere else",
+                    vpn.describe(),
+                    if status == vpn::Status::Down { "down" } else { "not up yet" }
+                ),
+            }
+            egress::Egress::Vpn(vpn)
+        }
+    };
+
     let vsock = vsock::Vsock::new(3);
     let policy = std::sync::Arc::new(std::sync::RwLock::new(policy));
     http::serve(
@@ -747,6 +816,7 @@ fn main() -> Result<()> {
             })
         }),
         None,
+        egress.clone(),
     )?;
     // Host serial ports the command line shares (c-sh's serial: targets). No app to ask here:
     // only what --serial names, or any serial device for '*'.
@@ -808,6 +878,7 @@ fn main() -> Result<()> {
             }),
             None,
             None,
+            egress.clone(),
         );
         devices.push(stack.device());
         args.extend(net::Stack::kernel_arguments());

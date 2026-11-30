@@ -190,6 +190,12 @@ int main(void)
 	// Without it os.openpty() is ENOENT and Python's pty falls back to the BSD /dev/ttyp*
 	// pairs, whose slave it opens without O_NOCTTY.
 	mnt("devpts", "/dev/pts", "devpts", 0);
+	// What udev makes elsewhere and devtmpfs does not: scripts read `cat /dev/stdin`,
+	// `diff - /dev/fd/3`, and write to /dev/stderr.
+	symlink("/proc/self/fd", "/dev/fd");
+	symlink("/proc/self/fd/0", "/dev/stdin");
+	symlink("/proc/self/fd/1", "/dev/stdout");
+	symlink("/proc/self/fd/2", "/dev/stderr");
 	mnt("tmpfs", "/tmp", "tmpfs", 0);
 	// Sticky and writable by all, as /tmp is elsewhere: this kernel's tmpfs (ramfs) starts at
 	// 0755, which locks out whoever drops root (perldoc runs as nobody).

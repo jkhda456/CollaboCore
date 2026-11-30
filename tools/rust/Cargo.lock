@@ -186,6 +186,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "collabo-rsync"
+version = "3.5.2"
+dependencies = [
+ "libc",
+ "libz-rs-sys",
+ "md-5",
+ "sha1",
+ "sha2",
+ "twox-hash",
+]
+
+[[package]]
 name = "collabo-yq"
 version = "4.54.1"
 dependencies = [
@@ -424,6 +436,15 @@ name = "libc"
 version = "0.2.190"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
+
+[[package]]
+name = "libz-rs-sys"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f03f646627118e75ffb67077e6c263a188ef0c84092e6459f073bf4d0e8def67"
+dependencies = [
+ "zlib-rs",
+]
 
 [[package]]
 name = "lzma-rust2"
@@ -809,9 +830,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.8"
+version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

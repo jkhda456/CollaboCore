@@ -5,6 +5,7 @@
 #   usr/bin/collabo-archive   xz, zstd, lz4, 7z and zip in one binary; the image links their names to it
 #   usr/bin/collabo-data      jq, plutil and yq in one binary, the same way
 #   usr/bin/git-lfs           Git Large File Storage
+#   usr/bin/rsync             rsync 3.5.2 (client, server and daemon; threads and processes for fork)
 #
 # and build/rust/licenses/ (the crates linked in). Cargo is incremental, so a run with nothing
 # changed takes seconds.
@@ -28,7 +29,7 @@ TARGET=wasm32-unknown-linux-musl
 NIGHTLY=nightly-2026-07-22   # as python/build-rust-toolchain.sh
 B="$N/build/rust"
 STAGE="${STAGE:-$N/stage}"
-BINS=(collabo-archive collabo-data git-lfs)
+BINS=(collabo-archive collabo-data git-lfs rsync)
 # The names the multi-call binaries answer to (the image links them; HOST=1 links them too).
 APPLETS_ARCHIVE="xz unxz xzcat lzma unlzma lzcat zstd unzstd zstdcat zstdmt lz4 unlz4 lz4cat 7z 7za 7zr zip"
 APPLETS_DATA="jq plutil yq"
@@ -118,6 +119,9 @@ cp "$W/jq/COPYING-jq" "$B/licenses/jq.MIT.txt"
 cp "$W/yq/LICENSE-yq" "$B/licenses/yq.MIT.txt"
 cp "$W/plutil/LICENSE-swift-corelibs-foundation" "$B/licenses/plutil-swift-corelibs-foundation.Apache-2.0.txt"
 cp "$W/git-lfs/LICENSE-git-lfs.md" "$B/licenses/git-lfs.MIT.txt"
+# rsync is a port of rsync 3.5.2, so under its licence (GPL-3.0-or-later, with its OpenSSL/xxhash
+# linking exception).
+cp "$W/rsync/COPYING" "$B/licenses/rsync.GPL-3.0.txt"
 # archive's zip follows Info-ZIP's Zip 3.0 and carries its help and license texts: Info-ZIP's
 # license, which also asks that it not be passed off as an Info-ZIP release (it says it is not).
 cp "$W/archive/LICENSE-infozip" "$B/licenses/zip-infozip.Info-ZIP.txt"

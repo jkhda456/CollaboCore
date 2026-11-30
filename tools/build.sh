@@ -22,7 +22,7 @@
 #                   libcollabo-gui and gui-demo (C); our own, in gui/ (gui/README.md)
 #   rust            our Rust reimplementations, in rust/ (rust/README.md): xz, zstd, lz4, 7z and
 #                   zip (one binary, collabo-archive, under each name), jq, plutil and yq (one
-#                   binary, collabo-data, the same way), git-lfs
+#                   binary, collabo-data, the same way), git-lfs, rsync
 #
 # telnet, wget, nc, ftpget and ssl_client come with busybox in the base image; so do xz, unxz,
 # xzcat, lzma, unlzma and lzcat (decompression only), which this image's links replace.
@@ -466,6 +466,7 @@ echo "== cpio"   # always: packing takes a second
     --file usr/bin/collabo-data="$STAGE/usr/bin/collabo-data" \
     $(for n in jq plutil yq; do echo "--link usr/bin/$n=collabo-data"; done) \
     --file usr/bin/git-lfs="$STAGE/usr/bin/git-lfs" \
+    --file usr/bin/rsync="$STAGE/usr/bin/rsync" \
     --file usr/bin/svn="$STAGE/usr/bin/svn" \
     $(for p in $SVN_PROGRAMS; do [[ $p == svn ]] || echo "--link usr/bin/$p=svn"; done) \
     --file usr/bin/smbclient="$STAGE/usr/bin/smbclient" \

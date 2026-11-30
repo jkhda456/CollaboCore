@@ -9,13 +9,14 @@
 //! Methods: start, exec, readFile, writeFile, console.write, console.resize (the guest tty's size,
 //! set through the agent), policy.update,
 //! reply, exportZip, stop. Events: ready, console, network, execOutput, hostCall, permission,
-//! sshAgent, serial, exit.
+//! sshAgent, serial, vpn ({status: "connecting"/"up"/"down", detail}), exit.
 //!
 //! start.config: cpus, preempt (false: no tick interrupting programs, machine.rs), python, tools,
 //! gui {settings of the display in tools.cpio}, addons {name:
 //! settings} (addons.rs), mounts, network {allow,
 //! deny, allowHostLoopback, secrets, extraAllowedHeaders, ask, skipTlsVerify, privateNetworks
-//! ("allow"/"deny"/"only")}, hostExec, hostFunctions, permissionTimeoutMs, sshAgent ("off",
+//! ("allow"/"deny"/"only"), vpn (a configuration file's path, or {file | config: its text, dns:
+//! [IP...]}: the guest's network through that tunnel from the start, vpn.rs)}, hostExec, hostFunctions, permissionTimeoutMs, sshAgent ("off",
 //! "ask", "allow"), sshAgentSocket, serial {mode: "off"/"ask"/"allow", devices: [path globs or
 //! usb:VID:PID[:SERIAL]]} (serial.rs), quiet, consoleSize. policy.update takes network, hostExec,
 //! hostFunctions, sshAgent, sshAgentSocket and serial.
@@ -33,7 +34,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 
-use crate::{addons, agent, console, fs, hostfn, http, image_fs, intercept, machine, net, serial, sshagent, virtio, vsock, zip};
+use crate::{addons, agent, console, egress, fs, hostfn, http, image_fs, intercept, machine, net, serial, sshagent, virtio, vpn, vsock, zip};
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
@@ -308,6 +309,27 @@ impl Server {
             policy.addon_headers = addons.headers.clone();
             policy.addon_secrets = addons.secrets.clone();
         }
+        // The VPN, before anything of the guest's can go out.
+        let networked = !matches!(config.get("network"), Some(Value::Bool(false)));
+        let egress = match vpn_settings(config.get("network").and_then(|network| network.get("vpn"))) {
+            Err(message) => return failed("bad-request", message),
+            Ok(None) => egress::Egress::Host,
+            Ok(Some(_)) if !networked => egress::Egress::Host,
+            Ok(Some(settings)) => {
+                let out = self.out.clone();
+                let observer: vpn::Observer = Arc::new(move |event: vpn::Event| {
+                    let vpn::Event::State { status, detail } = event;
+                    let mut fields = Map::new();
+                    fields.insert("status".into(), json!(status.name()));
+                    fields.insert("detail".into(), json!(detail));
+                    out.event("vpn", fields);
+                });
+                match vpn::Vpn::start(settings, Some(observer)) {
+                    Ok(vpn) => egress::Egress::Vpn(vpn),
+                    Err(error) => return failed("bad-request", format!("network.vpn: {error:#}")),
+                }
+            }
+        };
         let vsock = vsock::Vsock::new(3);
         // Host functions: what the app answers itself, and whether it lets the guest run
         // programs on this computer.
@@ -452,13 +474,13 @@ impl Server {
                 out.event("network", fields);
             })),
             Some(asker.clone()),
+            egress.clone(),
         )?;
 
 
         // Packet level: a NIC whose gateway is this process, unless the app turned the
         // network off entirely.
         let mut args: Vec<String> = vec!["collabo.agent=1".into()];
-        let networked = !matches!(config.get("network"), Some(Value::Bool(false)));
         // The guest's own HTTPS clients get the app's secrets too: TLS to those hosts ends here
         // (intercept.rs), with a session CA the guest trusts.
         let interceptor = match networked {
@@ -487,6 +509,7 @@ impl Server {
                         }
                         out.event("network", fields);
                     })),
+                    egress.clone(),
                 )?)
             }
         };
@@ -549,6 +572,7 @@ impl Server {
                 })),
                 Some(asker.clone()),
                 interceptor.clone(),
+                egress.clone(),
             )
         });
         if quiet {
@@ -663,6 +687,7 @@ impl Server {
             exit_out.event("exit", fields);
             // The app has its answer; the process leaves with the guest.
             std::thread::sleep(Duration::from_millis(50));
+            crate::vpn::stop_all();
             std::process::exit(0);
         });
 
@@ -1104,10 +1129,45 @@ fn apply_network_policy(policy: &mut http::Policy, value: Option<&Value>) -> std
 }
 
 /// The policy echoed back to the app, without the secret values.
+/// `network.vpn`: a configuration file's path, or {file | config, dns, username, password}.
+fn vpn_settings(value: Option<&Value>) -> std::result::Result<Option<vpn::Settings>, String> {
+    let read = |path: &str| vpn::Settings::from_file(std::path::Path::new(path)).map_err(|error| format!("network.vpn: {error:#}"));
+    let fields = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(path)) => return read(path).map(Some),
+        Some(Value::Object(fields)) => fields,
+        Some(other) => return Err(format!("network.vpn must be a file's path or an object, not {other}")),
+    };
+    let mut settings = match (fields.get("file").and_then(Value::as_str), fields.get("config").and_then(Value::as_str)) {
+        (Some(path), None) => read(path)?,
+        (None, Some(text)) => vpn::Settings { text: text.to_string(), ..vpn::Settings::default() },
+        _ => return Err("network.vpn needs one of file (a path) and config (the configuration's text)".into()),
+    };
+    if let Some(servers) = fields.get("dns") {
+        let servers = servers.as_array().ok_or("network.vpn.dns must be a list of IP addresses")?;
+        for server in servers {
+            let text = server.as_str().unwrap_or_default();
+            settings.dns.push(text.parse().map_err(|_| format!("network.vpn.dns: {server} is not an IP address"))?);
+        }
+    }
+    settings.username = fields.get("username").and_then(Value::as_str).map(str::to_string);
+    settings.password = fields.get("password").and_then(Value::as_str).map(str::to_string);
+    Ok(Some(settings))
+}
+
 fn redacted_network(value: Option<&Value>) -> Value {
     match value {
         Some(Value::Object(fields)) => {
             let mut fields = fields.clone();
+            // A VPN configuration holds its private key; a password is a password.
+            if let Some(Value::Object(vpn)) = fields.get_mut("vpn") {
+                if let Some(Value::String(text)) = vpn.get("config").cloned() {
+                    vpn.insert("config".into(), json!(format!("({} bytes)", text.len())));
+                }
+                if vpn.contains_key("password") {
+                    vpn.insert("password".into(), json!("…"));
+                }
+            }
             if let Some(Value::Array(secrets)) = fields.get("secrets").cloned() {
                 let stripped: Vec<Value> = secrets
                     .iter()

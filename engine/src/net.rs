@@ -16,9 +16,13 @@
 //!
 //! Nothing is ever dropped on the way to the guest: frames wait in a queue until the guest
 //! offers a buffer, so the stack needs no retransmission of its own.
+//!
+//! What the policy allows leaves through `egress.rs`: this computer's sockets and resolver, or,
+//! with a VPN, the tunnel (its DNS servers answer the names, connections and pings go through
+//! it, and nothing else does).
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -27,8 +31,8 @@ use std::time::Duration;
 use anyhow::Result;
 use wasmtime::SharedMemory;
 
+use crate::egress::{Egress, Stream};
 use crate::http::{Asker, Policy};
-use crate::icmp;
 use crate::intercept::Interceptor;
 use crate::machine::Waker;
 use crate::virtio::{write_bytes, Device, Queue};
@@ -160,7 +164,7 @@ struct Connection {
     outgoing: VecDeque<u8>,
     /// To the host socket's writer thread.
     to_host: Option<Sender<Vec<u8>>>,
-    socket: Option<TcpStream>,
+    socket: Option<Stream>,
     established: bool,
     /// The host closed its side and everything before this sequence number is sent.
     host_closed: bool,
@@ -199,6 +203,8 @@ pub struct Stack {
     interceptor: Option<Arc<Interceptor>>,
     /// Echo requests on their way (a thread each).
     pings: AtomicUsize,
+    /// Where allowed traffic goes out: this computer, or the VPN.
+    egress: Egress,
 }
 
 const MAX_PINGS: usize = 32;
@@ -219,6 +225,7 @@ impl Stack {
         observer: Option<Observer>,
         asker: Option<Asker>,
         interceptor: Option<Arc<Interceptor>>,
+        egress: Egress,
     ) -> Arc<Stack> {
         Arc::new(Stack {
             policy,
@@ -231,6 +238,7 @@ impl Stack {
             asker,
             interceptor,
             pings: AtomicUsize::new(0),
+            egress,
         })
     }
 
@@ -388,10 +396,10 @@ impl Stack {
         }
         // The guest's own data goes out; the reply it gets carries its own identifier and
         // sequence number back (this computer's socket uses others).
-        match icmp::echo(destination, &request[8..], PING_TIMEOUT) {
-            Ok(Some(reply)) => {
+        match self.egress.ping(destination, &request[8..], PING_TIMEOUT) {
+            Ok(Some(rtt)) => {
                 self.send(echo_reply(destination, request));
-                self.report(Event::Ping { ip, rtt: Some(reply.rtt), blocked: false, reason: None });
+                self.report(Event::Ping { ip, rtt: Some(rtt), blocked: false, reason: None });
             }
             Ok(None) => self.report(Event::Ping { ip, rtt: None, blocked: false, reason: Some("no reply".into()) }),
             Err(error) => self.report(Event::Ping { ip, rtt: None, blocked: false, reason: Some(format!("{error:#}")) }),
@@ -423,7 +431,8 @@ impl Stack {
         self.send(ipv4(PROTO_UDP, destination, &datagram));
     }
 
-    /// Resolves one question with the host's resolver, under the same policy as everything else.
+    /// Resolves one question with the host's resolver (or the VPN's DNS servers), under the same
+    /// policy as everything else.
     fn answer_dns(&self, query: &[u8]) -> Option<Vec<u8>> {
         if query.len() < 12 {
             return None;
@@ -456,10 +465,11 @@ impl Stack {
             None => {
                 // AAAA is answered with "no such record" so the guest falls back to IPv4.
                 if kind == 1 {
-                    match (name.as_str(), 0u16).to_socket_addrs() {
+                    match self.egress.resolve(&name, false) {
                         Ok(found) => {
                             addresses = found
-                                .filter_map(|address| match address.ip() {
+                                .into_iter()
+                                .filter_map(|address| match address {
                                     IpAddr::V4(ip) => Some(ip),
                                     IpAddr::V6(_) => None,
                                 })
@@ -706,8 +716,8 @@ impl Stack {
         let guest_target = key.1;
         std::thread::spawn(move || {
             let socket = match owner.interceptor_for(address, guest_target) {
-                Some(interceptor) => interceptor.attach(address),
-                None => TcpStream::connect_timeout(&address, Duration::from_secs(10)),
+                Some(interceptor) => interceptor.attach(address).map(Stream::Host),
+                None => owner.egress.connect(address, Duration::from_secs(10)),
             };
             let mut connections = owner.connections.lock().unwrap();
             let Some(connection) = connections.get_mut(&key) else { return };
@@ -776,7 +786,7 @@ impl Stack {
     }
 
     /// Reads the host socket until it ends, handing what it gets to the guest.
-    fn read_from_host(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), mut socket: TcpStream) {
+    fn read_from_host(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), mut socket: Stream) {
         let stack = self.clone();
         std::thread::spawn(move || {
             let mut buffer = vec![0u8; 32 * 1024];

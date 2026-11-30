@@ -104,6 +104,10 @@ if [[ "$MODE" == "--boot" || "$MODE" == "--all" ]]; then
   python3 "$T/test_network_policy.py" >"$progs/network-policy.txt" 2>&1 || { grep -A3 "^FAIL" "$progs/network-policy.txt" | head -40; echo "FAIL: network policy (engine/src/http.rs, net.rs)"; exit 1; }
   tail -1 "$progs/network-policy.txt"
 
+  echo "== VPN: the guest's network through WireGuard (against wireguard-go), its DNS, the policy still deciding, nothing around it"
+  python3 "$T/test_vpn.py" >"$progs/vpn.txt" 2>&1 || { grep -A3 "^FAIL" "$progs/vpn.txt" | head -40; echo "FAIL: VPN (engine/src/vpn/, egress.rs)"; exit 1; }
+  tail -1 "$progs/vpn.txt"
+
   echo "== guest boot: /work (virtiofs) exported as a zip, checked with Python's zipfile"
   zip="$(mktemp -d)/work.zip"
   WORK=1 WORK_OUT="$zip" bash "$ROOT/userspace/test-boot.sh" "$ROOT/userspace/out/initramfs.cpio" \

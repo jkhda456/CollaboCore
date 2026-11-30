@@ -38,15 +38,38 @@
  	EXP_FLAG_GLOB           = 0x2,
  	/* Protect newly added chars against globbing
  	 * by prepending \ to *, ?, [, \ */
-@@ -629,6 +642,7 @@
+@@ -604,6 +617,8 @@
+ 	{ O_CREAT|O_APPEND|O_WRONLY, 1, ">>" },
+ 	{ O_CREAT|O_RDWR,            1, "<>" },
+ 	{ O_RDONLY,                  0, "<<" },
++	{ O_RDONLY,                  0, "<<" },  /* REDIRECT_HEREDOC2 */
++	{ O_RDONLY,                  0, "<<<" }, /* REDIRECT_HERESTRING */
+ /* Should not be needed. Bogus default_fd helps in debugging */
+ /*	{ O_RDONLY,                 77, "<<" }, */
+ };
+@@ -628,7 +643,9 @@
+ 	REDIRECT_IO        = 3,
  	REDIRECT_HEREDOC   = 4,
  	REDIRECT_HEREDOC2  = 5, /* REDIRECT_HEREDOC after heredoc is loaded */
++	REDIRECT_HERESTRING = 6, /* <<<WORD: WORD (in rd_filename) expanded, and a newline */
  
 +	REDIRFD_TO_WORD    = -4, /* N>&WORD: WORD (in rd_filename) expanded when run */
  	REDIRFD_CLOSE      = -3,
  	REDIRFD_SYNTAX_ERR = -2,
  	REDIRFD_TO_FILE    = -1,
-@@ -829,6 +843,7 @@
+@@ -735,6 +752,11 @@
+ 	o_string as_string;
+ #endif
+ 	smallint is_assignment; /* 0:maybe, 1:yes, 2:no, 3:keyword */
++#if ENABLE_HUSH_FUNCTIONS
++	/* bash's "function NAME [()] { ...; }": "function" was the first
++	 * word; NAME, then ( or { follow */
++	smallint funcdef_kw;
++#endif
+ #if HAS_KEYWORDS
+ 	smallint ctx_res_w;
+ 	smallint ctx_inverted; /* "! cmd | cmd" */
+@@ -829,6 +851,7 @@
  	"pipefail\0"
  	"noexec\0"
  	"errexit\0"
@@ -54,7 +77,7 @@
  #if ENABLE_HUSH_MODE_X
  	"xtrace\0"
  #endif
-@@ -837,6 +852,7 @@
+@@ -837,6 +860,7 @@
  	OPT_O_PIPEFAIL,
  	OPT_O_NOEXEC,
  	OPT_O_ERREXIT,
@@ -62,7 +85,7 @@
  #if ENABLE_HUSH_MODE_X
  	OPT_O_XTRACE,
  #endif
-@@ -1030,7 +1046,7 @@
+@@ -1030,7 +1054,7 @@
  # define GROUPINFO_INIT /* nothing */
  #endif
  	struct sigaction sa;
@@ -71,7 +94,45 @@
  #if BASH_EPOCH_VARS
  	char epoch_buf[sizeof("%llu.nnnnnn") + sizeof(long long)*3];
  #endif
-@@ -4342,7 +4358,7 @@
+@@ -1634,6 +1658,17 @@
+ 			return NULL;
+ 		if (O_CLOEXEC == 0) /* ancient libc */
+ 			close_on_exec_on(fd);
++		/* Out of the script's way, as bash (255) and dash (10 and up):
++		 * at fd 3, "cmd 3<<EOF <&3" in a script failed with "fd#3 is
++		 * not open" (a child does not move script fds, see
++		 * save_fd_on_redirect) */
++		if (fd < 10) {
++			int newfd = fcntl(fd, F_DUPFD_CLOEXEC, 10);
++			if (newfd >= 0) {
++				close(fd);
++				fd = newfd;
++			}
++		}
+ 	}
+ 
+ 	fp = xmalloc(sizeof(*fp));
+@@ -4248,6 +4283,19 @@
+ 						(ctx->ctx_res_w == RES_SNTX));
+ 				return (ctx->ctx_res_w == RES_SNTX);
+ 			}
++# if ENABLE_HUSH_FUNCTIONS
++			if (!ctx->word.has_quoted_part
++			 && !ctx->funcdef_kw
++			 && strcmp(ctx->word.data, "function") == 0
++			) {
++				/* "function NAME ...": the keyword goes,
++				 * NAME is the command's first word */
++				ctx->funcdef_kw = 1;
++				ctx->is_assignment = NOT_ASSIGNMENT;
++				o_reset_to_empty_unquoted(&ctx->word);
++				return 0;
++			}
++# endif
+ # if defined(CMD_TEST2_SINGLEWORD_NOGLOB)
+ 			if (strcmp(ctx->word.data, "[[") == 0) {
+ 				command->cmd_type = CMD_TEST2_SINGLEWORD_NOGLOB;
+@@ -4342,7 +4390,7 @@
   * as in "2>&1", that represents duplicating a file descriptor.
   * Return:
   * REDIRFD_CLOSE if >&- "close fd" construct is seen,
@@ -80,7 +141,7 @@
   * REDIRFD_TO_FILE if no & was seen,
   * or the number found.
   */
-@@ -4377,10 +4393,12 @@
+@@ -4377,10 +4425,25 @@
  	}
  	if (ok) return d;
  
@@ -94,10 +155,34 @@
 +	 * caller names (as_fn_error: printf ... >&$4), so a shell that refuses it
 +	 * here cannot run a configure at all. The word is the next one parsed. */
 +	return REDIRFD_TO_WORD;
++}
++
++/* bash's &>FILE, &>>FILE and |&: a "2>&1" after the command's redirects */
++static void add_stderr_to_stdout(struct command *command)
++{
++	struct redir_struct **redirp = &command->redirects;
++
++	while (*redirp)
++		redirp = &(*redirp)->next;
++	*redirp = xzalloc(sizeof(**redirp));
++	(*redirp)->rd_type = REDIRECT_OVERWRITE;
++	(*redirp)->rd_fd = 2;
++	(*redirp)->rd_dup = 1;
  }
  
  /* Return code is 0 normal, 1 if a syntax error is detected
-@@ -4438,7 +4456,7 @@
+@@ -4396,7 +4459,9 @@
+ 	int dup_num;
+ 
+ 	dup_num = REDIRFD_TO_FILE;
+-	if (style != REDIRECT_HEREDOC) {
++	if (style == REDIRECT_HERESTRING) {
++		/* the word, as a file name is: the next one parsed */
++	} else if (style != REDIRECT_HEREDOC) {
+ 		/* Check for a '>&1' type redirect */
+ 		dup_num = parse_redir_right_fd(&ctx->as_string, input);
+ 		if (dup_num == REDIRFD_SYNTAX_ERR)
+@@ -4438,7 +4503,7 @@
  				redir_table[style].descrip);
  
  	redir->rd_dup = dup_num;
@@ -106,7 +191,37 @@
  		/* Erik had a check here that the file descriptor in question
  		 * is legit; I postpone that to "run time"
  		 * A "-" representation of "close me" shows up as a -3 here */
-@@ -4675,8 +4693,10 @@
+@@ -4664,6 +4729,29 @@
+ 
+ 	debug_printf_parse("parse_group entered\n");
+ #if ENABLE_HUSH_FUNCTIONS
++	if (ctx->funcdef_kw) {
++		/* "function NAME {" ("function NAME (" goes on below) */
++		ctx->funcdef_kw = 0;
++		if (command->argv && command->argv[1]) { /* function a b ... */
++			syntax_error_unexpected_ch(ch);
++			return -1;
++		}
++		if (ch == '{') {
++			if (!command->argv) { /* function { */
++				syntax_error_unexpected_ch(ch);
++				return -1;
++			}
++			command->cmd_type = CMD_FUNCDEF;
++			goto skip;
++		}
++		if (ctx->word.length)
++			if (done_word(ctx))
++				return -1;
++		if (!command->argv) { /* function (... */
++			syntax_error_unexpected_ch('(');
++			return -1;
++		}
++	}
+ 	if (ch == '(' && !ctx->word.has_quoted_part) {
+ 		if (ctx->word.length)
+ 			if (done_word(ctx))
+@@ -4675,8 +4763,10 @@
  			return -1;
  		}
  		/* it is "word(..." or "word (..." */
@@ -118,7 +233,7 @@
  		while (ch == ' ' || ch == '\t');
  		if (ch != ')') {
  			syntax_error_unexpected_ch(ch);
-@@ -4684,7 +4704,7 @@
+@@ -4684,7 +4774,7 @@
  		}
  		nommu_addchr(&ctx->as_string, ch);
  		do
@@ -127,7 +242,7 @@
  		while (ch == ' ' || ch == '\t' || ch == '\n');
  		if (ch != '{' && ch != '(') {
  			syntax_error_unexpected_ch(ch);
-@@ -4722,7 +4742,7 @@
+@@ -4722,7 +4812,7 @@
  			command->cmd_type = CMD_SUBSHELL;
  	} else {
  		/* bash does not allow "{echo...", requires whitespace */
@@ -136,7 +251,424 @@
  		if (ch != ' ' && ch != '\t' && ch != '\n'
  		 && ch != '('	/* but "{(..." is allowed (without whitespace) */
  		) {
-@@ -6609,7 +6629,13 @@
+@@ -4980,6 +5070,305 @@
+ 	debug_printf_parse("%s return '%s' ch:'%c'\n", __func__, dest->data, ch);
+ 	return ch;
+ }
++
++# if ENABLE_HUSH_TICK
++/* $(cmd), and ( list ) inside one: copy until the ")" that closes it.
++ * add_till_closing_bracket() knows quotes and nesting, but not what only
++ * a command has, and an agent's commands are full of it:
++ *  - here-documents, whose bodies are text, not shell:
++ *      git commit -m "$(cat <<'EOF'
++ *      fix: don't stop (really)
++ *      EOF
++ *      )"
++ *    (the ' opened a quote and the ) closed the $( early);
++ *  - comments: x=$(echo a # it's done)
++ *  - case patterns: $(case $x in a) echo A;; esac)
++ * Bodies, comments and patterns are copied as they are; the text is parsed
++ * again when the substitution runs. As bash, a delimiter line may end with
++ * the closing ")": $(cat <<EOF ... EOF).
++ */
++#  define CMDSUB_MAX_HEREDOCS 16
++#  define CMDSUB_MAX_CASE 16
++static int add_till_cmdsub_end(o_string *dest, struct in_str *input)
++{
++	char *delim[CMDSUB_MAX_HEREDOCS];
++	char skip_tabs[CMDSUB_MAX_HEREDOCS];
++	int n_delims = 0;
++	/* For each case open here: 1 after "case" (until "in"),
++	 * 2 where a pattern goes, 3 in a pattern's commands */
++	char case_state[CMDSUB_MAX_CASE];
++	int case_depth = 0;
++	char word[8];        /* the current word, while it is a short plain one */
++	int word_len = 0;    /* -1: not a plain word */
++	int word_start = 1;  /* the next char starts a word */
++	int cmd_start = 1;   /* the next word is a command's first */
++	int ret = 0;
++	int ch;
++
++#  if ENABLE_HUSH_INTERACTIVE
++	G.promptmode = 1; /* PS2 */
++#  endif
++	while (1) {
++		ch = i_getch(input);
++		if (ch == EOF) {
++			syntax_error_unterm_ch(')');
++			goto out;
++		}
++		/* A word ends: is it a word case cares for? */
++		if (word_len != 0 && strchr(" \t\n;&|()<>", ch)) {
++			int st = case_depth ? case_state[case_depth - 1] : 0;
++			int kw = cmd_start;
++			if (word_len > 0) {
++				word[word_len] = '\0';
++				if (cmd_start && strcmp(word, "case") == 0) {
++					if (case_depth < CMDSUB_MAX_CASE)
++						case_state[case_depth++] = 1;
++				} else if (st == 1 && strcmp(word, "in") == 0) {
++					case_state[case_depth - 1] = 2;
++				} else if ((st == 2 || (st == 3 && cmd_start))
++				 && strcmp(word, "esac") == 0
++				) {
++					case_depth--;
++				}
++				/* after these the next word is a command too */
++				kw = cmd_start && (strcmp(word, "then") == 0
++					|| strcmp(word, "do") == 0 || strcmp(word, "else") == 0
++					|| strcmp(word, "elif") == 0 || strcmp(word, "if") == 0
++					|| strcmp(word, "while") == 0 || strcmp(word, "until") == 0
++					|| strcmp(word, "!") == 0 || strcmp(word, "{") == 0
++					|| strcmp(word, "}") == 0 || strcmp(word, "time") == 0);
++			}
++			cmd_start = kw;
++			word_len = 0;
++		}
++		if (ch == ')') {
++			if (case_depth && case_state[case_depth - 1] == 2) {
++				/* "pattern)" */
++				case_state[case_depth - 1] = 3;
++				o_addchr(dest, ch);
++				word_start = cmd_start = 1;
++				continue;
++			}
++			ret = ch;
++			goto out;
++		}
++		o_addchr(dest, ch);
++		if (ch == ' ' || ch == '\t') {
++			word_start = 1;
++			continue;
++		}
++		if (ch == ';' || ch == '&' || ch == '|') {
++			if (ch == ';' && case_depth && case_state[case_depth - 1] == 3) {
++				int next = i_peek(input);
++				if (next == ';' || next == '&') {
++					/* ";;" ";&" ";;&": the next pattern */
++					o_addchr(dest, i_getch(input));
++					if (next == ';' && i_peek(input) == '&')
++						o_addchr(dest, i_getch(input));
++					case_state[case_depth - 1] = 2;
++				}
++			}
++			word_start = cmd_start = 1;
++			continue;
++		}
++		if (ch == '\n') {
++			int i;
++			word_start = cmd_start = 1;
++			/* The bodies of the here-documents this line opened */
++			for (i = 0; i < n_delims; i++) {
++				while (1) {
++					const char *d = delim[i];
++					/* a line */
++					ch = i_getch(input);
++					if (skip_tabs[i]) {
++						while (ch == '\t') {
++							o_addchr(dest, ch);
++							ch = i_getch(input);
++						}
++					}
++					while (*d && ch == (unsigned char)*d) {
++						o_addchr(dest, ch);
++						d++;
++						ch = i_getch(input);
++					}
++					if (*d == '\0' && (ch == '\n' || ch == EOF || ch == ')')) {
++						/* the delimiter: its line, or "DELIM)" */
++						if (ch == '\n') {
++							o_addchr(dest, ch);
++							break;
++						}
++						if (ch == ')') {
++							ret = ch;
++							goto out;
++						}
++					}
++					while (ch != '\n' && ch != EOF) {
++						o_addchr(dest, ch);
++						ch = i_getch(input);
++					}
++					if (ch == EOF) {
++						syntax_error("unexpected EOF in here document");
++						goto out;
++					}
++					o_addchr(dest, ch);
++				}
++			}
++			while (n_delims)
++				free(delim[--n_delims]);
++			continue;
++		}
++		if (ch == '#' && word_start) {
++			/* a comment, to the end of the line */
++			while ((ch = i_peek(input)) != '\n' && ch != EOF)
++				o_addchr(dest, i_getch(input));
++			continue;
++		}
++		if (ch == '(') {
++			/* "( list )", "f()"; in a case, "(pattern)" */
++			if (!(case_depth && case_state[case_depth - 1] == 2)) {
++				if (!add_till_cmdsub_end(dest, input))
++					goto out;
++				o_addchr(dest, ')');
++			}
++			word_start = cmd_start = 1;
++			word_len = 0;
++			continue;
++		}
++		if (ch == '<' && i_peek(input) == '<') {
++			o_addchr(dest, i_getch(input));
++			if (i_peek(input) == '<') {
++				/* <<< here-string: its word is an ordinary one */
++				o_addchr(dest, i_getch(input));
++				word_start = 1;
++				continue;
++			}
++			if (n_delims < CMDSUB_MAX_HEREDOCS) {
++				/* <<[-]WORD: the delimiter is WORD without its quotes */
++				o_string d = NULL_O_STRING;
++				skip_tabs[n_delims] = 0;
++				if (i_peek(input) == '-') {
++					o_addchr(dest, i_getch(input));
++					skip_tabs[n_delims] = 1;
++				}
++				while ((ch = i_peek(input)) == ' ' || ch == '\t')
++					o_addchr(dest, i_getch(input));
++				d.data = xzalloc(1); /* "" when the word is empty */
++				while (1) {
++					ch = i_peek(input);
++					if (ch == EOF || strchr(" \t\n;&|()<>", ch))
++						break;
++					ch = i_getch(input);
++					o_addchr(dest, ch);
++					if (ch == '\'' || ch == '"') {
++						int q = ch;
++						while ((ch = i_getch(input)) != q && ch != EOF) {
++							o_addchr(dest, ch);
++							if (q == '"' && ch == '\\' && strchr("\\\"$`", i_peek(input))) {
++								ch = i_getch(input);
++								o_addchr(dest, ch);
++							}
++							o_addchr(&d, ch);
++						}
++						if (ch == EOF) {
++							o_free(&d);
++							syntax_error_unterm_ch(q);
++							goto out;
++						}
++						o_addchr(dest, ch);
++						continue;
++					}
++					if (ch == '\\') {
++						ch = i_getch(input);
++						if (ch == EOF)
++							break;
++						o_addchr(dest, ch);
++					}
++					o_addchr(&d, ch);
++				}
++				delim[n_delims++] = d.data;
++			}
++			word_start = 1;
++			word_len = 0;
++			continue;
++		}
++		/* a char of a word */
++		if (word_start)
++			word_len = 0;
++		word_start = 0;
++		if (ch == '\'') {
++			if (!add_till_single_quote(dest, input))
++				goto out;
++			o_addchr(dest, ch);
++			word_len = -1;
++			continue;
++		}
++		if (ch == '"') {
++			if (!add_till_double_quote(dest, input))
++				goto out;
++			o_addchr(dest, ch);
++			word_len = -1;
++			continue;
++		}
++		if (ch == '`') {
++			if (!add_till_backquote(dest, input, /*in_dquote:*/ 0))
++				goto out;
++			o_addchr(dest, ch);
++			word_len = -1;
++			continue;
++		}
++		if (ch == '\\') {
++			/* \x. Copy verbatim. Important for  \(, \) */
++			ch = i_getch(input);
++			if (ch == EOF) {
++				syntax_error_unterm_ch(')');
++				goto out;
++			}
++			o_addchr(dest, ch);
++			word_len = -1;
++			continue;
++		}
++		if (ch == '$') {
++			int next = i_peek(input);
++			word_len = -1;
++			if (next == '(') {
++				o_addchr(dest, i_getch(input));
++				if (i_peek(input) == '(') {
++					/* $((arithmetic)): << is a shift there */
++					o_addchr(dest, i_getch(input));
++					if (!add_till_closing_bracket(dest, input, ')' | DOUBLE_CLOSE_CHAR_FLAG))
++						goto out;
++					o_addchr(dest, ')');
++					o_addchr(dest, ')');
++					continue;
++				}
++				if (!add_till_cmdsub_end(dest, input))
++					goto out;
++				o_addchr(dest, ')');
++				continue;
++			}
++			if (next == '{') {
++				o_addchr(dest, i_getch(input));
++				if (!add_till_closing_bracket(dest, input, '}'))
++					goto out;
++				o_addchr(dest, '}');
++				continue;
++			}
++			continue;
++		}
++		if (word_len >= 0) {
++			if (word_len < (int)sizeof(word) - 1)
++				word[word_len++] = ch;
++			else
++				word_len = -1;
++		}
++	}
++ out:
++	while (n_delims)
++		free(delim[--n_delims]);
++	debug_printf_parse("%s return '%s' ch:'%c'\n", __func__, dest->data, ret);
++	return ret;
++}
++# endif
+ #endif /* ENABLE_HUSH_TICK || ENABLE_FEATURE_SH_MATH || ENABLE_HUSH_DOLLAR_OPS */
+ 
+ #if BASH_DOLLAR_SQUOTE
+@@ -5311,7 +5700,7 @@
+ 		o_addchr(dest, quote_mask | '`');
+ 		if (!BB_MMU)
+ 			pos = dest->length;
+-		if (!add_till_closing_bracket(dest, input, ')'))
++		if (!add_till_cmdsub_end(dest, input))
+ 			return 0; /* error */
+ 		if (as_string) {
+ 			o_addstr(as_string, dest->data + pos);
+@@ -5502,6 +5891,13 @@
+ 			if (done_word(&ctx)) {
+ 				goto parse_error_exitcode1;
+ 			}
++#if ENABLE_HUSH_FUNCTIONS
++			if (ctx.funcdef_kw) {
++				/* "function NAME" and no body */
++				syntax_error_unterm_str("function definition");
++				goto parse_error_exitcode1;
++			}
++#endif
+ 			o_free_and_set_NULL(&ctx.word);
+ 			done_pipe(&ctx, PIPE_SEQ);
+ 
+@@ -5614,6 +6010,19 @@
+ 		} else
+ #endif
+ 		/* Are { and } special here? */
++#if ENABLE_HUSH_FUNCTIONS
++		if (ctx.funcdef_kw && !ctx.word.has_quoted_part
++		 && (ctx.command->argv
++		    ? !ctx.word.length
++		    : (ctx.word.length && strchr(";&|<>)}", ch) != NULL))
++		) {
++			/* "function NAME" is complete: { or ( must follow */
++			if (ch != '{' && ch != '(' && !strchr(defifs, ch)) {
++				syntax_error_unexpected_ch(ch);
++				goto parse_error_exitcode1;
++			}
++		} else
++#endif
+ 		if (ctx.command->argv /* word [word]{... - non-special */
+ 		 || ctx.word.length       /* word{... - non-special */
+ 		 || ctx.word.has_quoted_part     /* ""{... - non-special */
+@@ -5665,6 +6074,12 @@
+ 			if (done_word(&ctx)) {
+ 				goto parse_error_exitcode1;
+ 			}
++#if ENABLE_HUSH_FUNCTIONS
++			if (ch == '\n' && ctx.funcdef_kw && ctx.command->argv) {
++				/* "function NAME<newline>{" */
++				continue;
++			}
++#endif
+ 			if (ch == '\n') {
+ 				/* Is this a case when newline is simply ignored?
+ 				 * Some examples:
+@@ -5824,10 +6239,17 @@
+ 			redir_style = REDIRECT_INPUT;
+ 			if (next == '<') {
+ 				redir_style = REDIRECT_HEREDOC;
+-				heredoc_cnt++;
+-				debug_printf_heredoc("++heredoc_cnt=%d\n", heredoc_cnt);
+ 				ch = i_getch(input);
+ 				nommu_addchr(&ctx.as_string, ch);
++				if (i_peek(input) == '<') {
++					/* bash's <<<WORD here-string */
++					redir_style = REDIRECT_HERESTRING;
++					ch = i_getch(input);
++					nommu_addchr(&ctx.as_string, ch);
++				} else {
++					heredoc_cnt++;
++					debug_printf_heredoc("++heredoc_cnt=%d\n", heredoc_cnt);
++				}
+ 			} else if (next == '>') {
+ 				redir_style = REDIRECT_IO;
+ 				ch = i_getch(input);
+@@ -5968,6 +6390,22 @@
+ 			if (done_word(&ctx)) {
+ 				goto parse_error_exitcode1;
+ 			}
++			if (next == '>') {
++				/* &>FILE, &>>FILE: >FILE 2>&1, not "cmd &" and ">FILE"
++				 * (which ran cmd in the background, status 0) */
++				ch = i_getch(input);
++				nommu_addchr(&ctx.as_string, ch);
++				redir_style = REDIRECT_OVERWRITE;
++				if (i_peek_and_eat_bkslash_nl(input) == '>') {
++					redir_style = REDIRECT_APPEND;
++					ch = i_getch(input);
++					nommu_addchr(&ctx.as_string, ch);
++				}
++				if (parse_redirect(&ctx, 1, redir_style, input))
++					goto parse_error_exitcode1;
++				add_stderr_to_stdout(ctx.command);
++				continue; /* get next char */
++			}
+ 			if (next == '&') {
+ 				ch = i_getch(input);
+ 				nommu_addchr(&ctx.as_string, ch);
+@@ -5988,6 +6426,11 @@
+ 				ch = i_getch(input);
+ 				nommu_addchr(&ctx.as_string, ch);
+ 				done_pipe(&ctx, PIPE_OR);
++			} else if (next == '&') { /* |&: 2>&1 | */
++				ch = i_getch(input);
++				nommu_addchr(&ctx.as_string, ch);
++				add_stderr_to_stdout(ctx.command);
++				done_command(&ctx);
+ 			} else {
+ 				/* we could pick up a file descriptor choice here
+ 				 * with redirect_opt_num(), but bash doesn't do it.
+@@ -6609,7 +7052,13 @@
  static int append_str_maybe_ifs_split(o_string *output, int n,
  		int first_ch, const char *val)
  {
@@ -151,7 +683,7 @@
  		debug_printf_expand("unquoted '%s', output->o_escape:%d\n", val,
  				!!(output->o_expflags & EXP_FLAG_ESC_GLOB_CHARS));
  		if (val && val[0])
-@@ -6713,6 +6739,8 @@
+@@ -6713,6 +7162,8 @@
  			val = cp = G.optstring_buf;
  			if (G.o_opt[OPT_O_ERREXIT])
  				*cp++ = 'e';
@@ -160,7 +692,7 @@
  			if (G_interactive_fd)
  				*cp++ = 'i';
  			if (G_x_mode)
-@@ -6733,6 +6761,18 @@
+@@ -6733,6 +7184,18 @@
  		}
  	}
  
@@ -179,7 +711,7 @@
  	/* Handle any expansions */
  	if (exp_op == 'L') {
  		reinit_unicode_for_hush();
-@@ -6973,8 +7013,17 @@
+@@ -6973,8 +7436,17 @@
  							/*handle_squotes:*/ !(arg0 & 0x80),
  							/*unbackslash:*/ 0
  					);
@@ -198,7 +730,7 @@
  					if (exp_op == '?') {
  						/* mimic bash message */
  						msg_and_die_if_script("%s: %s",
-@@ -7059,6 +7108,9 @@
+@@ -7059,6 +7531,9 @@
  		 * and quote bit, force the bit on if singleword expansion -
  		 * important for not getting v=$@ expand to many words. */
  		first_ch = arg[0] | (output->o_expflags & EXP_FLAG_SINGLEWORD);
@@ -208,7 +740,66 @@
  
  		/* Is this variable quoted and thus expansion can't be null?
  		 * "$@" is special. Even if quoted, it can still
-@@ -8074,7 +8126,10 @@
+@@ -7808,26 +8283,26 @@
+ 	return 0;
+ }
+ 
+-static void setup_heredoc(struct redir_struct *redir)
++/* rd_fd reads heredoc: a here-document's body, or a here-string's text;
++ * frees expanded (heredoc points into it, or is the stored body) */
++static void setup_heredoc_text(struct redir_struct *redir, const char *heredoc, char *expanded)
+ {
+ 	struct fd_pair pair;
+ 	pid_t pid;
+ 	int len, written;
+-	/* the _body_ of heredoc (misleading field name) */
+-	const char *heredoc = redir->rd_filename;
+-	char *expanded;
+ 	struct setup_heredoc_args args;
+ 
+-	expanded = NULL;
+-	if (!(redir->rd_dup & HEREDOC_QUOTED)) {
+-		expanded = encode_then_expand_string(heredoc);
+-		if (expanded)
+-			heredoc = expanded;
+-	}
+ 	len = strlen(heredoc);
+ 
+ 	close(redir->rd_fd); /* often saves dup2+close in xmove_fd */
+ 	xpiped_pair(pair);
++	if (pair.wr == redir->rd_fd) {
++		/* "cmd 4<<EOF" with fds 3 and 4 free: the pipe is (3,4), and
++		 * moving its read end to 4 closed the write end */
++		pair.wr = dup_CLOEXEC(pair.wr, 9);
++		if (pair.wr < 0)
++			bb_perror_msg_and_die("dup");
++	}
+ 	xmove_fd(pair.rd, redir->rd_fd);
+ 
+ 	/* Try writing without forking. Newer kernels have
+@@ -7868,6 +8343,21 @@
+ 	safe_waitpid(pid, NULL, 0); /* wait until the writer is orphaned */
+ }
+ 
++static void setup_heredoc(struct redir_struct *redir)
++{
++	/* the _body_ of heredoc (misleading field name) */
++	const char *heredoc = redir->rd_filename;
++	char *expanded;
++
++	expanded = NULL;
++	if (!(redir->rd_dup & HEREDOC_QUOTED)) {
++		expanded = encode_then_expand_string(heredoc);
++		if (expanded)
++			heredoc = expanded;
++	}
++	setup_heredoc_text(redir, heredoc, expanded);
++}
++
+ struct squirrel {
+ 	int orig_fd;
+ 	int moved_to;
+@@ -8074,7 +8564,10 @@
  	int i;
  
  #if ENABLE_HUSH_INTERACTIVE
@@ -220,9 +811,28 @@
  		return 1;
  #endif
  	/* If this one of script's fds? */
-@@ -8113,7 +8168,39 @@
+@@ -8112,8 +8605,58 @@
+ 			setup_heredoc(redir);
  			continue;
  		}
++		if (redir->rd_type == REDIRECT_HERESTRING) {
++			/* "rd_fd<<<word": the word expanded as a file name is
++			 * (one word: no splitting, no globbing), and a newline */
++			char *word, *p;
++
++			if (redir->rd_filename == NULL) {
++				syntax_error("invalid redirect");
++				return 1;
++			}
++			if (save_fd_on_redirect(redir->rd_fd, /*avoid:*/ 0, sqp) < 0)
++				return 1;
++			word = expand_string_to_string(redir->rd_filename,
++				EXP_FLAG_ESC_GLOB_CHARS, /*unbackslash:*/ 1);
++			p = xasprintf("%s\n", word);
++			free(word);
++			setup_heredoc_text(redir, p, p);
++			continue;
++		}
  
 -		if (redir->rd_dup == REDIRFD_TO_FILE) {
 +		if (redir->rd_dup == REDIRFD_TO_WORD) {
@@ -261,7 +871,7 @@
  			/* "rd_fd<*>file" case (<*> is <,>,>>,<>) */
  			char *p;
  			int mode;
-@@ -8444,7 +8531,7 @@
+@@ -8444,7 +8987,7 @@
  		const struct function *funcp,
  		char **argv)
  {
@@ -270,7 +880,7 @@
  	int n;
  
  	argv[0] = G.global_argv[0];
-@@ -8470,7 +8557,14 @@
+@@ -8470,7 +9013,14 @@
  	enter_var_nest_level();
  	IF_HUSH_LOCAL(G.func_nest_level++;)
  
@@ -286,7 +896,7 @@
  	n = run_list(funcp->body);
  	_exit(n);
  # else
-@@ -8532,7 +8626,7 @@
+@@ -8532,7 +9082,7 @@
  #if BB_MMU
  #define exec_builtin(to_free, x, argv) \
  	exec_builtin(x, argv)
@@ -295,7 +905,7 @@
  #define exec_builtin(to_free, x, argv) \
  	exec_builtin(to_free, argv)
  #endif
-@@ -8543,7 +8637,7 @@
+@@ -8543,7 +9093,7 @@
  		const struct built_in_command *x,
  		char **argv)
  {
@@ -304,7 +914,7 @@
  	int rcode;
  //?	close_saved_fds_and_FILE_fds();
  	rcode = x->b_function(argv);
-@@ -8868,7 +8962,7 @@
+@@ -8868,7 +9418,7 @@
  		 * ... | ( list ) | ...
  		 * ... | { list } | ...
  		 */
@@ -313,7 +923,7 @@
  		int rcode;
  		debug_printf_exec("pseudo_exec: run_list\n");
  		reset_traps_to_defaults();
-@@ -10008,7 +10102,7 @@
+@@ -10008,7 +10558,7 @@
  				char *pattern;
  				debug_printf_exec("expand_string_to_string('%s')\n", *argv);
  				pattern = expand_string_to_string(*argv,
@@ -322,7 +932,7 @@
  						/*unbackslash:*/ 0
  				);
  				/* TODO: which FNM_xxx flags to use? */
-@@ -10312,6 +10406,9 @@
+@@ -10312,6 +10862,9 @@
  	case 'e':
  		G.o_opt[OPT_O_ERREXIT] = state;
  		break;
@@ -332,7 +942,7 @@
  	case 'o':
  		if (!o_opt) {
  			/* "set -o" or "set +o" without parameter.
-@@ -10500,7 +10597,7 @@
+@@ -10500,7 +11053,7 @@
  	flags = (argv[0] && argv[0][0] == '-') ? OPT_login : 0;
  	while (1) {
  		int opt = getopt(argc, argv, "+" /* stop at 1st non-option */
@@ -341,7 +951,7 @@
  #if !BB_MMU
  				"$:R:V:"
  # if ENABLE_HUSH_LINENO_VAR
-@@ -10624,6 +10721,7 @@
+@@ -10624,6 +11177,7 @@
  		/*case 'n':*/
  		/*case 'x':*/
  		/*case 'e':*/
@@ -349,7 +959,7 @@
  		default:
  			if (set_mode(1, opt, NULL) == 0) /* no error */
  				break;
-@@ -10938,6 +11036,21 @@
+@@ -10938,6 +11492,28 @@
  		if (x->b_descr)
  			printf("%-10s%s\n", x->b_cmd, x->b_descr);
  	}
@@ -365,8 +975,15 @@
 +		"  ${VAR=\"WORD\"}        a quoted WORD assigned as it reads (\"mv -f\")\n"
 +		"  set -u, -o nounset   an unset variable's expansion is an error\n"
 +		"  f () \\<newline>{     backslash-newline in a function definition\n"
-+		"It is not bash: no arrays, declare, let, ((...)), <<<, <(...), select,\n"
-+		"coproc, function NAME {...}, trap ERR, printf -v, read -a.\n"
++		"and, of bash, for what agents write:\n"
++		"  $(cmd <<'EOF' ...)   here-documents, comments and case patterns\n"
++		"                       inside $(...): their ' and ) do not end it\n"
++		"  function NAME {...}  also function NAME () {...}\n"
++		"  cmd <<< WORD         here-string: WORD expanded, and a newline\n"
++		"  &>FILE &>>FILE |&    stdout and stderr together\n"
++		"It is not bash: no arrays, declare, local -a, mapfile, let, ((...)),\n"
++		"{1..5}, <(...), ${v^^}, ${!v}, printf -v, read -a, cd -, pushd, shopt,\n"
++		"select, coproc, trap ERR.\n"
 +	);
  	return EXIT_SUCCESS;
  }

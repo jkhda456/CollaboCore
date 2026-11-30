@@ -34,6 +34,7 @@ class CollaboCore {
   final _console = StreamController<Uint8List>.broadcast();
   final _network = StreamController<NetworkEvent>.broadcast();
   final _serial = StreamController<SerialEvent>.broadcast();
+  final _vpn = StreamController<VpnEvent>.broadcast();
   final _diagnostics = StreamController<String>.broadcast();
   final _exit = Completer<SandboxExit>();
   final _hostFunctions = <String, HostFunction>{};
@@ -71,6 +72,9 @@ class CollaboCore {
 
   /// The sandbox's use of this computer's serial ports ([CollaboConfig.serial]).
   Stream<SerialEvent> get serialEvents => _serial.stream;
+
+  /// The state of the VPN the sandbox's network goes through ([NetworkPolicy.vpn]), as it changes.
+  Stream<VpnEvent> get vpnEvents => _vpn.stream;
 
   /// The runtime's own diagnostics (stderr).
   Stream<String> get diagnostics => _diagnostics.stream;
@@ -205,6 +209,8 @@ class CollaboCore {
         _network.add(NetworkEvent(message));
       case 'serial':
         if (!_serial.isClosed) _serial.add(SerialEvent(message));
+      case 'vpn':
+        if (!_vpn.isClosed) _vpn.add(VpnEvent(message));
       case 'hostCall':
         unawaited(_answerHostCall(message));
       case 'permission':
@@ -253,5 +259,6 @@ class CollaboCore {
     _console.close();
     _network.close();
     _serial.close();
+    _vpn.close();
   }
 }

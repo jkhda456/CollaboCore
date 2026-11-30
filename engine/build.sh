@@ -20,4 +20,7 @@ if [[ "${1:-}" == "--tests" ]]; then
   exec cargo test --release
 fi
 cargo build --release "$@"
-ls -l "$E/target/release/collabo-core-engine"
+# where cargo put it: CARGO_TARGET_DIR (or CARGO_BUILD_TARGET_DIR) if set, relative to engine/
+TARGET_DIR="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}"
+[[ "$TARGET_DIR" == /* ]] || TARGET_DIR="$E/$TARGET_DIR"
+ls -l "$TARGET_DIR/release/collabo-core-engine"

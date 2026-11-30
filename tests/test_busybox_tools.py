@@ -11,8 +11,11 @@ r"""What busybox gained for builds and test suites, in the guest:
     (userspace/patches/busybox-hush-posix-scripts.patch): [n]>&word and [n]<&word with the word
     expanded when run, fd 0 duplicated (exec 5<&0), an unquoted expansion in a case pattern as a
     pattern, ${var=word} assigning a quoted word as it reads, set -u (nounset), a function
-    definition across backslash-newlines (automake's test harness). Each script prints what the
-    host's bash prints for it, but for the messages a shell words its own way;
+    definition across backslash-newlines (automake's test harness); and of bash, for what coding
+    agents write: here-documents, comments and case patterns inside $(...), function NAME {...},
+    <<< here-strings, &>FILE, &>>FILE and |& (with /dev/stdin and /dev/fd from /init). Each
+    script prints what the host's bash prints for it, but for the messages a shell words its own
+    way;
   * grep takes GNU grep's options (userspace/patches/busybox-grep-gnu-options.patch), which agents
     and scripts use: --include, --exclude (the last matching one decides), --exclude-dir, -I and
     --binary-files, -r with no FILE (the current directory, names without "./"), each run against
@@ -775,19 +778,103 @@ echo "subshell" )
 echo "group"; }
 """,
     }
+    # What coding agents write (the agent add-on's Bash tool runs sh -c SCRIPT): each also as
+    # sh -c, where hush parses the whole script before running any of it.
+    agent_scripts = {
+        "here-documents, comments and case patterns inside $(...)": r"""
+msg="$(cat <<'EOF'
+fix(agent): don't stop (really)
+
+It's "quoted", `ticked` and $HOME stays.
+EOF
+)"; printf '%s\n' "$msg"
+x=$(cat <<EOF
+unquoted $((1+2)) it's (x)
+EOF
+); echo "[$x]"
+echo "$(cat <<-EOF
+	tabs stripped, it's
+	EOF
+)"
+echo "$(cat <<A; cat <<'B'
+one's
+A
+two $HOME )
+B
+)"
+y=$(cat <<EOF
+delimiter then paren (a)
+EOF)
+echo "[$y]"
+echo "$( (cat <<'EOF'
+in a subshell ) '
+EOF
+) )"
+echo "$(echo "$(cat <<'EOF'
+nested ) '
+EOF
+)")"
+z=$(echo a # it's a comment with )
+); echo "[$z]"
+echo $(case b in (a) echo A;; b|c) echo B;; esac; echo after)
+v=b; echo "$(case $v in a) echo A;; *) case 1 in 1) echo inner;; esac;; esac)"
+echo $(echo $(( 1 << 4 )) $((2<<1))) $(echo case in esac)
+w=abc; echo $(echo ${w#a} ${#w} ${w:-x)})
+out=$(cat - <<'EOF' 2>&1 | tail -100
+print("it's (x)")
+EOF
+); echo "$out"
+""",
+        "function NAME {...} and function NAME () {...}": r"""
+function f { echo "brace"; }; f
+function g() { echo "parens"; }; g
+function h ()
+{
+  echo "newline before the body"
+}
+h
+function s() ( echo "subshell body" ); s
+function=3; echo "a variable named function: $function"
+""",
+        "here-strings": r"""
+v="a  b"; cat <<< $v; cat <<<"$v (q)"; cat <<< 'lit $v'
+read a b <<< "1 2"; echo "$b$a"
+tr a-z A-Z <<<abc; wc -l <<< "$(printf 'x\ny')"
+cat 3<<<three <&3; cat 4<<<four <&4
+cat 5<<EOF <&5
+five, a here-document on a descriptor
+EOF
+""",
+        "&>FILE, &>>FILE and |&": r"""
+sh -c 'echo out; echo err >&2; exit 3' &> /tmp/both; echo "rc $?"; cat /tmp/both
+sh -c 'echo again >&2' &>>/tmp/both; cat /tmp/both
+{ echo out; echo err >&2; } |& sed 's/^/| /'
+{ echo o; echo e >&2; } >/dev/null |& cat
+sleep 0.1 & wait; echo "a background job still is one"
+""",
+        "/dev/stdin, /dev/stdout, /dev/fd": r"""
+echo "from a pipe" | cat /dev/stdin
+printf 'fd three\n' > /tmp/three; exec 3</tmp/three; cat /dev/fd/3; exec 3<&-
+echo "to /dev/stderr" > /dev/stderr 2>&1
+echo "to /dev/stdout" > /dev/stdout
+""",
+    }
     bash = shutil.which("bash")
-    for name, script in scripts.items():
+    for name, script in [*scripts.items(), *agent_scripts.items(), *((f"{n} (sh -c)", s) for n, s in agent_scripts.items())]:
         (work / "case.sh").write_text(script)
-        ref = subprocess.run([bash, "-c", f"bash {work}/case.sh 2>&1"],
+        as_c = name.endswith("(sh -c)")
+        ref = subprocess.run([bash, "-c", f"bash -c \"$(cat {work}/case.sh)\" 2>&1" if as_c else f"bash {work}/case.sh 2>&1"],
                              capture_output=True, text=True, cwd="/tmp")
-        rc, out = guest(work, "sh /work/case.sh 2>&1")
+        rc, out = guest(work, "sh -c \"$(cat /work/case.sh)\" 2>&1" if as_c else "sh /work/case.sh 2>&1")
         # the messages a shell words its own way: as many of them, the rest the same
         # (dash, the host's sh, says "parameter not set" where bash and hush say "unbound variable")
         own = ("ambiguous redirect", "unbound variable|parameter not set")
         def count(text, m):
             return sum(text.count(w) for w in m.split("|"))
         mine = [l for l in out.splitlines() if not any(count(l, m) for m in own)]
-        want = [l for l in ref.stdout.splitlines() if not any(count(l, m) for m in own)]
+        # bash warns of a "DELIM)" line in $(...) and takes it as hush does
+        want = [l for l in ref.stdout.splitlines() if not any(count(l, m) for m in own)
+                and "warning: here-document at line" not in l]
         check(f"hush: {name}, as bash", mine == want and all(count(out, m) == count(ref.stdout, m) for m in own),
               f"--- hush\n{out}\n--- bash\n{ref.stdout}")
 

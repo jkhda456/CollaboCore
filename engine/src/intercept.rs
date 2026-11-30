@@ -28,6 +28,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 
+use crate::egress::Egress;
 use crate::http::Policy;
 
 const MAX_HEAD: usize = 64 * 1024;
@@ -53,6 +54,8 @@ pub struct Interceptor {
     unchecked: Arc<rustls::ClientConfig>,
     policy: Arc<RwLock<Policy>>,
     observer: Option<Observer>,
+    /// Where the real host is reached: this computer's network, or the VPN.
+    egress: Egress,
 }
 
 /// Makes (and keeps) a certificate for each host name the guest asks for.
@@ -102,7 +105,7 @@ fn validity() -> (time::OffsetDateTime, time::OffsetDateTime) {
 }
 
 impl Interceptor {
-    pub fn new(policy: Arc<RwLock<Policy>>, observer: Option<Observer>) -> Result<Arc<Interceptor>> {
+    pub fn new(policy: Arc<RwLock<Policy>>, observer: Option<Observer>, egress: Egress) -> Result<Arc<Interceptor>> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.distinguished_name.push(DnType::CommonName, "collaboCore sandbox session CA");
@@ -143,6 +146,7 @@ impl Interceptor {
             unchecked: Arc::new(unchecked),
             policy,
             observer,
+            egress,
         }))
     }
 
@@ -175,7 +179,7 @@ impl Interceptor {
         let tls = matches!(guest.peek(&mut first), Ok(1) if first[0] == 0x16);
         guest.set_read_timeout(Some(IDLE))?;
         if !tls {
-            return pass_through(guest, destination);
+            return pass_through(guest, destination, &self.egress);
         }
 
         let mut guest = rustls::StreamOwned::new(rustls::ServerConnection::new(self.server.clone())?, guest);
@@ -236,7 +240,7 @@ impl Interceptor {
 
         // To the real host, verified for the name the guest used.
         let upstream = (|| -> Result<_> {
-            let socket = TcpStream::connect_timeout(&destination, Duration::from_secs(10))?;
+            let mut socket = self.egress.connect(destination, Duration::from_secs(10))?;
             socket.set_read_timeout(Some(IDLE))?;
             let name = ServerName::try_from(host.clone())?;
             let client = if policy.skip_tls_verify { &self.unchecked } else { &self.client };
@@ -347,8 +351,8 @@ fn root_store() -> Result<rustls::RootCertStore> {
     Ok(store)
 }
 
-fn pass_through(guest: TcpStream, destination: SocketAddr) -> Result<()> {
-    let host = TcpStream::connect_timeout(&destination, Duration::from_secs(10))?;
+fn pass_through(guest: TcpStream, destination: SocketAddr, egress: &Egress) -> Result<()> {
+    let host = egress.connect(destination, Duration::from_secs(10))?;
     let (mut guest_in, mut host_out) = (guest.try_clone()?, host.try_clone()?);
     let upward = std::thread::spawn(move || {
         let _ = std::io::copy(&mut guest_in, &mut host_out);
