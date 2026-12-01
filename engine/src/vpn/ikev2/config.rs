@@ -292,7 +292,7 @@ fn duration(key: &str, value: &str) -> Result<Duration, String> {
 }
 
 /// A secret as strongSwan writes one: text, 0x hex or 0s base64.
-fn secret_bytes(value: &str) -> Vec<u8> {
+pub(crate) fn secret_bytes(value: &str) -> Vec<u8> {
     let value = unquote(value);
     if let Some(hex) = value.strip_prefix("0x") {
         if let Some(bytes) = (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>() {
@@ -361,7 +361,7 @@ fn selectors(value: &str) -> Result<Vec<Selector>, String> {
 /// A file the configuration names: absolute, or in one of `folders` (relative to the
 /// configuration's folder), or there itself; a missing absolute path is looked for by its name
 /// there too (a configuration copied from /etc/swanctl or /etc/ipsec.d).
-fn find_file(settings: &Settings, name: &str, folders: &[&str]) -> Result<PathBuf, String> {
+pub(crate) fn find_file(settings: &Settings, name: &str, folders: &[&str]) -> Result<PathBuf, String> {
     let path = Path::new(name);
     if path.is_absolute() && path.exists() {
         return Ok(path.to_path_buf());
@@ -381,12 +381,12 @@ fn find_file(settings: &Settings, name: &str, folders: &[&str]) -> Result<PathBu
     Err(format!("{name}: no such file (looked for {})", tried.join(", ")))
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The certificates in a PEM or DER file.
-fn certificates(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn certificates(path: &Path) -> Result<Vec<Vec<u8>>, String> {
     let bytes = read(path)?;
     if bytes.windows(11).any(|w| w == b"-----BEGIN ") {
         let certificates: Vec<Vec<u8>> =
@@ -401,7 +401,7 @@ fn certificates(path: &Path) -> Result<Vec<Vec<u8>>, String> {
 }
 
 /// The private key in a PEM or DER file.
-fn private_key(path: &Path) -> Result<PrivateKey, String> {
+pub(crate) fn private_key(path: &Path) -> Result<PrivateKey, String> {
     let bytes = read(path)?;
     let text = String::from_utf8_lossy(&bytes);
     if text.contains("ENCRYPTED") {
@@ -434,7 +434,7 @@ fn key_for(certificate: &[u8], keys: Vec<PrivateKey>) -> Option<PrivateKey> {
 
 /// A PKCS#12's credentials: this end's certificate chain (its own first, then the CAs that are
 /// not roots), its key, and the CA certificates in it.
-fn pkcs12_credentials(bytes: &[u8], password: &str, what: &str) -> Result<(Vec<Vec<u8>>, PrivateKey, Vec<Vec<u8>>), String> {
+pub(crate) fn pkcs12_credentials(bytes: &[u8], password: &str, what: &str) -> Result<(Vec<Vec<u8>>, PrivateKey, Vec<Vec<u8>>), String> {
     let contents = crate::vpn::pkcs12::read(bytes, password).map_err(|e| {
         if password.is_empty() && e.contains("password is wrong") {
             format!("{what}: the PKCS#12 has a password: give it (--vpn-password, launcher.conf vpn-password)")
@@ -824,7 +824,15 @@ fn swanctl(text: &str, settings: &Settings) -> Result<Draft, String> {
         for (key, value, line) in &remote.values {
             match key.as_str() {
                 "auth" => draft.remote_auth = value.clone(),
-                "id" => draft.remote_id = Some(value.clone()),
+                // ipsec.conf's convention taken here too: a % before the identity, not sent as
+                // IDr, only held by the server's certificate (the profiles convert.rs makes).
+                "id" => match value.strip_prefix('%').filter(|rest| !rest.starts_with("any")) {
+                    Some(rest) => {
+                        draft.send_remote_id = false;
+                        draft.remote_id = Some(rest.to_string());
+                    }
+                    None => draft.remote_id = Some(value.clone()),
+                },
                 "certs" => {
                     for name in list(value) {
                         draft.remote_certs.extend(certificates(&find_file(settings, &name, &["x509"]).map_err(|e| format!("line {line}: certs: {e}"))?)?);

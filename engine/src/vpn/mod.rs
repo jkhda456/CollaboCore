@@ -22,16 +22,34 @@
 //! protocols, each in its own module:
 //!
 //!   wireguard/  WireGuard, from a wg-quick file (wireguard-go's device, ported)
-//!   openvpn/    OpenVPN, from a .ovpn file (UDP or TCP, TLS on the control channel)
+//!   openvpn/    OpenVPN, from a .ovpn file (UDP or TCP, TLS on the control channel), also in
+//!               Tunnelblick's .tblk or Viscosity's .visc folder
 //!   ikev2/      IKEv2/IPsec, from strongSwan's swanctl.conf or ipsec.conf (ESP in UDP)
+//!   sstp/       SSTP (PPP in TLS), from a NetworkManager, Windows or pppd profile; PPP is
+//!               ppp.rs, the profiles' common parts profiles.rs and pppconfig.rs
+//!   l2tp/       L2TP/IPsec (IKEv1 with a pre-shared key, ESP in UDP, L2TP, PPP), from a
+//!               NetworkManager, Windows or Apple profile, or xl2tpd.conf / ipsec.conf
+//!   openconnect/  Cisco AnyConnect's SSL VPN as openconnect speaks it (CSTP in TLS), from a
+//!               NetworkManager, AnyConnect or Apple profile
+//!
+//! Other programs' profiles for the first three (NetworkManager's, Windows', Apple's, ChromeOS'
+//! .onc) are made into those files first (convert.rs).
+pub mod convert;
 pub mod dns;
 pub mod ikev2;
+pub mod l2tp;
 pub mod netstack;
+pub mod openconnect;
 pub mod openvpn;
 pub mod pkcs12;
 pub mod plist;
+pub mod ppp;
+pub mod pppconfig;
+pub mod profiles;
+pub mod sstp;
 pub mod wireguard;
 pub mod x509;
+pub mod xml;
 
 use std::fmt;
 use std::io;
@@ -286,6 +304,20 @@ impl Link {
     }
 }
 
+/// The public CAs a server is checked with when its profile names none: Mozilla's roots, or
+/// COLLABO_CORE_CA_FILE's instead (as for the request API and the TLS proxy).
+pub fn public_roots() -> Vec<rustls::pki_types::TrustAnchor<'static>> {
+    use rustls::pki_types::pem::PemObject;
+    match std::env::var_os("COLLABO_CORE_CA_FILE") {
+        None => webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        Some(path) => rustls::pki_types::CertificateDer::pem_file_iter(&path)
+            .map(|certificates| {
+                certificates.flatten().filter_map(|c| webpki::anchor_from_trusted_cert(&c).ok().map(|a| a.to_owned())).collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
 /// The IP packets a protocol carries, as the netstack hands them over.
 pub trait Tunnel: Send + Sync {
     /// One IP packet from this end, to send through the tunnel.
@@ -300,6 +332,9 @@ pub enum Kind {
     WireGuard,
     OpenVpn,
     Ikev2,
+    Sstp,
+    L2tp,
+    OpenConnect,
 }
 
 impl Kind {
@@ -308,6 +343,9 @@ impl Kind {
             Kind::WireGuard => "WireGuard",
             Kind::OpenVpn => "OpenVPN",
             Kind::Ikev2 => "IKEv2",
+            Kind::Sstp => "SSTP",
+            Kind::L2tp => "L2TP/IPsec",
+            Kind::OpenConnect => "OpenConnect",
         }
     }
 
@@ -315,6 +353,9 @@ impl Kind {
     /// `connections {`, ipsec.conf's `conn NAME` or `config setup`, an Apple .mobileconfig, a
     /// strongSwan .sswan.
     pub fn detect(text: &str) -> Option<Kind> {
+        if let Some(found) = profiles::detect(text) {
+            return found.ok();
+        }
         if ikev2::config::is_mobileconfig(text) || ikev2::config::is_sswan(text) {
             return Some(Kind::Ikev2);
         }
@@ -347,16 +388,43 @@ pub struct Settings {
     /// when the file does not name a file that has them.
     pub username: Option<String>,
     pub password: Option<String>,
+    /// The IPsec pre-shared key, when the file does not hold it (Windows' L2TP profiles).
+    pub psk: Option<String>,
     /// DNS servers to use instead of the tunnel's own.
     pub dns: Vec<IpAddr>,
 }
 
 impl Settings {
     pub fn from_file(path: &Path) -> Result<Settings> {
+        // A folder that is a profile: Tunnelblick's .tblk (Contents/Resources/NAME.ovpn, or the
+        // .ovpn at its top), Viscosity's .visc (config.conf): its OpenVPN file.
+        let file = if path.is_dir() { Self::profile_in(path)? } else { path.to_path_buf() };
+        let path = file.as_path();
         let bytes = std::fs::read(path).with_context(|| format!("reading the VPN configuration {}", path.display()))?;
-        // (A signed .mobileconfig is CMS around its XML: read as text, the XML is still there.)
-        let text = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        // (A signed .mobileconfig is CMS around its XML: read as text, the XML is still there. A
+        // phonebook Windows saved may be UTF-16.)
+        let text = profiles::decode(&bytes);
         Ok(Settings { text, path: Some(path.to_path_buf()), ..Settings::default() })
+    }
+
+    fn profile_in(folder: &Path) -> Result<PathBuf> {
+        let config = folder.join("config.conf");
+        if config.is_file() {
+            return Ok(config);
+        }
+        for dir in [folder.join("Contents").join("Resources"), folder.to_path_buf()] {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ovpn") || e.eq_ignore_ascii_case("conf")))
+                .collect();
+            found.sort();
+            if let Some(first) = found.into_iter().next() {
+                return Ok(first);
+            }
+        }
+        bail!("{}: a folder with no profile in it (a Tunnelblick .tblk holds a .ovpn, a Viscosity .visc config.conf)", folder.display())
     }
 
     /// The name of its file, or of its kind.
@@ -411,10 +479,17 @@ const TUNNEL_CONNECT: Duration = Duration::from_secs(60);
 
 impl Vpn {
     /// Reads the configuration and starts connecting; the tunnel comes up in the background.
-    pub fn start(settings: Settings, observer: Option<Observer>) -> Result<Arc<Vpn>> {
+    pub fn start(mut settings: Settings, observer: Option<Observer>) -> Result<Arc<Vpn>> {
+        // Another program's profile for WireGuard, OpenVPN or IKEv2: as their own file.
+        if let Some(text) = convert::convert(&settings.text, &settings).map_err(|e| anyhow::anyhow!("{}: {e}", settings.label()))? {
+            settings.text = text;
+        }
+        if let Some(Err(why)) = profiles::detect(&settings.text) {
+            bail!("{}: {why}", settings.label());
+        }
         let Some(kind) = Kind::detect(&settings.text) else {
             bail!(
-                "{}: not a WireGuard (wg-quick: [Interface], [Peer]), OpenVPN (.ovpn: client, remote) or IKEv2 (strongSwan's swanctl.conf: connections {{ }}, ipsec.conf: conn NAME) configuration",
+                "{}: not a WireGuard (wg-quick: [Interface], [Peer]), OpenVPN (.ovpn: client, remote), IKEv2 (strongSwan's swanctl.conf: connections {{ }}, ipsec.conf: conn NAME), SSTP (a NetworkManager .nmconnection, a Windows .pbk or ProfileXML, a pppd peers file running sstpc) L2TP/IPsec (those, an Apple .mobileconfig, xl2tpd.conf) or OpenConnect (a NetworkManager .nmconnection, a Cisco AnyConnect profile) configuration",
                 settings.label()
             );
         };
@@ -447,6 +522,18 @@ impl Vpn {
             Kind::Ikev2 => {
                 let config = ikev2::config::parse(&settings.text, &settings).map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
                 ikev2::Client::start(config, &settings, link.clone(), deliver)?
+            }
+            Kind::Sstp => {
+                let config = sstp::config::parse(&settings.text, &settings).map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
+                sstp::Client::start(config, &settings, link.clone(), deliver)?
+            }
+            Kind::L2tp => {
+                let config = l2tp::config::parse(&settings.text, &settings).map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
+                l2tp::Client::start(config, &settings, link.clone(), deliver)?
+            }
+            Kind::OpenConnect => {
+                let config = openconnect::config::parse(&settings.text, &settings).map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
+                openconnect::Client::start(config, &settings, link.clone(), deliver)?
             }
         };
         let _ = tunnel_slot.set(tunnel.clone());
@@ -492,15 +579,27 @@ impl Vpn {
     /// A TCP connection to `address` through the tunnel.
     pub fn connect(&self, address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
         let deadline = Instant::now() + timeout.max(TUNNEL_CONNECT);
-        let addressing = self.addressing(Instant::now() + WAIT_FOR_TUNNEL.min(timeout))?;
-        self.route(&addressing, address.ip())?;
-        self.netstack.connect(address, deadline).map_err(|error| match error.kind() {
-            io::ErrorKind::TimedOut => match self.link.status().0 {
-                Status::Up => error,
-                _ => io::Error::new(io::ErrorKind::TimedOut, format!("connection timed out: {}", self.link.why_not())),
-            },
-            _ => error,
-        })
+        loop {
+            let addressing = self.addressing(Instant::now() + WAIT_FOR_TUNNEL.min(timeout))?;
+            self.route(&addressing, address.ip())?;
+            match self.netstack.connect(address, deadline) {
+                Ok(stream) => return Ok(stream),
+                // The tunnel came back with another address while this connection was still
+                // being opened (a server that restarted gave a new one): opened again on it.
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted && error.to_string().contains("address changed") && Instant::now() < deadline => {
+                    self.link.wait(true, deadline);
+                }
+                Err(error) => {
+                    return Err(match error.kind() {
+                        io::ErrorKind::TimedOut => match self.link.status().0 {
+                            Status::Up => error,
+                            _ => io::Error::new(io::ErrorKind::TimedOut, format!("connection timed out: {}", self.link.why_not())),
+                        },
+                        _ => error,
+                    })
+                }
+            }
+        }
     }
 
     /// A name's addresses, from the tunnel's DNS servers (IPv4 only unless `ipv6`).
@@ -512,6 +611,8 @@ impl Vpn {
                 Kind::WireGuard => "wg-quick: DNS = ...",
                 Kind::OpenVpn => "the server pushes none: dhcp-option DNS",
                 Kind::Ikev2 => "the server gives none: its attributes' dns",
+                Kind::Sstp | Kind::L2tp => "the server gives none in IPCP",
+                Kind::OpenConnect => "the server gives none: X-CSTP-DNS",
             };
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} gives no DNS server ({hint}; --vpn-dns IP names one)", self.describe())));
         }
@@ -572,6 +673,23 @@ mod tests {
         }
         assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
         assert!(base64_decode("a*b").is_none());
+    }
+
+    #[test]
+    fn profile_folders() {
+        let dir = std::env::temp_dir().join(format!("collabo-tblk-{}", std::process::id()));
+        let resources = dir.join("Office.tblk/Contents/Resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::write(resources.join("Office.ovpn"), "client\nremote vpn.example.com 1194\n").unwrap();
+        let settings = Settings::from_file(&dir.join("Office.tblk")).unwrap();
+        assert_eq!(settings.path.as_deref(), Some(resources.join("Office.ovpn").as_path()));
+        assert_eq!(Kind::detect(&settings.text), Some(Kind::OpenVpn));
+        std::fs::create_dir_all(dir.join("Home.visc")).unwrap();
+        std::fs::write(dir.join("Home.visc/config.conf"), "remote home.example.com 1194\n").unwrap();
+        assert!(Settings::from_file(&dir.join("Home.visc")).unwrap().text.contains("home.example.com"));
+        std::fs::create_dir_all(dir.join("empty.tblk")).unwrap();
+        assert!(Settings::from_file(&dir.join("empty.tblk")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

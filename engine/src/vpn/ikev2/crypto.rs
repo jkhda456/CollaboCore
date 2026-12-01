@@ -655,6 +655,54 @@ impl BlockCipher {
     }
 }
 
+/// CBC with the IV given (IKEv1's messages: the IV is the chain's, not sent).
+pub struct Cbc(BlockCipher);
+
+impl Cbc {
+    /// AES (16, 24 or 32 bytes of key) or 3DES (24).
+    pub fn new(des3: bool, key: &[u8]) -> Cbc {
+        if des3 {
+            use des::cipher::KeyInit;
+            Cbc(BlockCipher::TripleDes(Box::new(des::TdesEde3::new_from_slice(key).unwrap())))
+        } else {
+            Cbc(BlockCipher::Aes(Aes::new(key)))
+        }
+    }
+
+    pub fn block_size(&self) -> usize {
+        self.0.size()
+    }
+
+    /// `plain`'s length a multiple of the block.
+    pub fn encrypt(&self, iv: &[u8], plain: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(plain.len());
+        let mut previous = iv.to_vec();
+        for chunk in plain.chunks(self.0.size()) {
+            let mut block: Vec<u8> = chunk.iter().zip(&previous).map(|(a, b)| a ^ b).collect();
+            self.0.encrypt(&mut block);
+            out.extend_from_slice(&block);
+            previous = block;
+        }
+        out
+    }
+
+    pub fn decrypt(&self, iv: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
+        let size = self.0.size();
+        if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(size) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(ciphertext.len());
+        let mut previous = iv;
+        for chunk in ciphertext.chunks(size) {
+            let mut block = chunk.to_vec();
+            self.0.decrypt(&mut block);
+            out.extend(block.iter().zip(previous).map(|(a, b)| a ^ b));
+            previous = chunk;
+        }
+        Some(out)
+    }
+}
+
 enum Encryption {
     Cbc(BlockCipher),
     Aead { key: LessSafeKey, salt: [u8; 4] },

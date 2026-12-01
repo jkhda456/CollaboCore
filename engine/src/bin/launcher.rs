@@ -52,7 +52,7 @@ const VALUE_KEYS: &[&str] = &[
     "kernel", "initramfs", "python-image", "tools-image", "addon-dir", "cpus", "mount", "cwd",
     "arg", "allow", "deny", "private-networks", "secret", "allow-header", "addon", "addon-config", "gui-config", "log-network", "log-exec", "log-file",
     "log-exec-kinds", "log-max-size", "log-rotate", "serial", "vpn", "vpn-dns", "vpn-user",
-    "vpn-password",
+    "vpn-password", "vpn-psk",
 ];
 /// Engine options that are flags.
 const FLAG_KEYS: &[&str] = &["no-network", "allow-loopback", "skip-tls-verify", "log-requests", "no-raw", "no-preempt"];
@@ -323,7 +323,7 @@ fn shown(args: &[String]) -> String {
             _ => false,
         };
         let text = match arg.split_once('=') {
-            _ if out.last().map(String::as_str) == Some("--vpn-password") => "…".to_string(),
+            _ if matches!(out.last().map(String::as_str), Some("--vpn-password" | "--vpn-psk")) => "…".to_string(),
             Some((name, _)) if secret => format!("{name}=…"),
             _ => arg.clone(),
         };
@@ -667,8 +667,8 @@ mod tests {
             .map(String::from)
             .into();
         assert_eq!(shown(&args), "--secret api.x:authorization=… --addon-config agent:apiKey=… --addon-config agent:model=m");
-        let args: Vec<String> = ["--vpn-user", "me", "--vpn-password", "pa ss=word"].map(String::from).into();
-        assert_eq!(shown(&args), "--vpn-user me --vpn-password …");
+        let args: Vec<String> = ["--vpn-user", "me", "--vpn-password", "pa ss=word", "--vpn-psk", "k"].map(String::from).into();
+        assert_eq!(shown(&args), "--vpn-user me --vpn-password … --vpn-psk …");
     }
 
     #[test]

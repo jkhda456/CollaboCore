@@ -481,7 +481,7 @@ impl webpki::ExtendedKeyUsageValidator for IkeUsage {
 impl Trust {
     pub fn new(cacerts: &[Vec<u8>]) -> Result<Trust, String> {
         if cacerts.is_empty() {
-            return Ok(Trust { anchors: webpki_roots::TLS_SERVER_ROOTS.to_vec(), hashes: Vec::new(), system: true });
+            return Ok(Trust { anchors: crate::vpn::public_roots(), hashes: Vec::new(), system: true });
         }
         let mut anchors = Vec::new();
         let mut hashes = Vec::new();

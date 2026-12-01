@@ -4,10 +4,12 @@
 //!   framing     EAP-TLS's flags (RFC 5216 §3.1): Start, More fragments, Length; this end's
 //!               messages cut at 1024 bytes (strongSwan's fragment_size), each next fragment
 //!               sent when the server acknowledges the last (an empty request), the server's
-//!               fragments acknowledged with an empty response; PEAP and TTLS carry their
-//!               version in the flags: 0 (a server's Start may offer a higher one, answered
-//!               with 0, PEAP's negotiation); the length is put in unfragmented messages too
-//!               except for PEAP (strongSwan's include_length)
+//!               fragments acknowledged with an empty response (SoftEther's acknowledgement,
+//!               a request without even the flags, taken too while this end has more to
+//!               send, as pppd does); PEAP and TTLS carry their version in the flags: 0 (a
+//!               server's Start may offer a higher one, answered with 0, PEAP's negotiation);
+//!               the length is put in unfragmented messages too except for PEAP (strongSwan's
+//!               include_length)
 //!   EAP-TLS     the TLS handshake with this end's certificate (RFC 5216); TLS 1.3 (RFC 9190)
 //!               with the server's one-byte "protected success indication", without which
 //!               there is no MSK (strongSwan's rule)
@@ -227,7 +229,14 @@ impl TlsMethod {
         if self.messages > MAX_MESSAGES {
             return Step::Failure(format!("{}: the server sent more than {MAX_MESSAGES} messages", self.name()));
         }
-        let Some(&flags) = data.first() else { return Step::Failure(format!("a truncated {} message", self.name())) };
+        let Some(&flags) = data.first() else {
+            // No flags at all: SoftEther acknowledges a fragment so (pppd takes any request
+            // then as the acknowledgement it waits for).
+            if !self.outgoing.is_empty() {
+                return Step::Respond(self.fragment(identifier));
+            }
+            return Step::Failure(format!("a truncated {} message", self.name()));
+        };
         // The server's Start offers its highest version (this end answers with 0); after it,
         // 0 it is.
         if self.kind != TYPE_TLS && flags & 0x07 != 0 && flags & FLAG_START == 0 {

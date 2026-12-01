@@ -12,7 +12,8 @@ the other implementations:
     TCP/IP stack, so no root): the handshake with a preshared key, the guest's sockets (wget by
     address and by a name the tunnel's DNS answers, a large download, an upload through a TCP
     echo, ping), the request API (hfetch), DNS over TCP when the answer is truncated, nothing
-    outside AllowedIPs and no name from this computer's resolver, the policy still deciding
+    outside AllowedIPs and no name from this computer's resolver, NetworkManager's, Apple's and
+    ChromeOS' profiles of the same tunnel, the policy still deciding
     (--deny, --allow by name, loopback), a peer that restarts, a peer that is not there, a file
     written wrong, and the app's network.vpn (--stdio);
   - IKEv2/IPsec, against strongSwan's charon itself (tests/vpn/build-strongswan.sh: its
@@ -21,20 +22,40 @@ the other implementations:
     EAP-MSCHAPv2 and a wrong password, the server's INVALID_KE_PAYLOAD, traffic selectors,
     fragmented IKE_AUTH both ways, rekeying from both sides (with PFS), a server that restarts
     (DPD), reauthentication, the Delete on exit, a .sswan with a PKCS#12 and a .mobileconfig,
-    servers that must not be accepted (another CA, another name) and files written wrong; then
+    servers that must not be accepted (another CA, another name) and files written wrong, and
+    Windows' phonebook and ProfileXML, NetworkManager's and ChromeOS' profiles; then
     two authentication rounds, EAP-TLS, PEAP and EAP-TTLS over TLS 1.2 and 1.3, EAP-only,
     REDIRECT (of a session, and in IKE_SA_INIT with a forged one ignored), and MOBIKE (a NAT's
-    new mapping, the server found at another address) with relays playing NATs and gateways.
+    new mapping, the server found at another address) with relays playing NATs and gateways;
+  - SSTP, against SoftEther's vpnserver (tests/vpn/build-softether.sh; SecureNAT, its user-mode
+    NAT and DHCP, is the network behind it, so no root): NetworkManager's profile with MS-CHAPv2
+    (by address, 3 MB, the tunnel's DNS, ping), a wrong password, PAP when MS-CHAPv2 is refused,
+    EAP-TLS with a client certificate, the server's certificate (another CA, ignore-cert-warn,
+    another name), an HTTP proxy, a Windows phonebook and ProfileXML, a pppd peers file running
+    sstpc, a server that restarts, and the call's end on exit;
+  - L2TP/IPsec, against the same SoftEther (tests/vpn/portshim.c gives it UDP 500, 4500 and 1701
+    on unprivileged ports): NetworkManager's profile (IKEv1 Main and Quick Mode with a pre-shared
+    key, ESP in UDP, MS-CHAPv2; by address, 3 MB, DNS, ping), named proposals (3DES), a wrong key
+    and a wrong password, L2TP without IPsec, a Windows phonebook and ProfileXML, an Apple
+    .mobileconfig, xl2tpd.conf and ipsec.conf, rekeying both SAs, a server that restarts, and the
+    Deletes on exit;
+  - OpenConnect, against ocserv (tests/vpn/get-ocserv.sh; tunshim gives it a tun device and a uid
+    of 0, wgpeer -tunfd the network behind it): NetworkManager's profile with its saved login fields
+    (by address, by the pushed DNS, 4 MB, ping, the split route, the BYE), a wrong password, the
+    server's certificate (another CA, pinned two ways), a client certificate, Cisco's AnyConnect
+    profile and Apple's, a server that restarts, and a rekey as a new tunnel.
 
   python3 tests/test_vpn.py   engine/target/release/collabo-core-engine and the build's images,
                               or the runtime COLLABO_RUNTIME names
 
-COLLABO_VPN_ONLY=ikev2 (or wireguard, openvpn; with commas) runs only those protocols' tests;
+COLLABO_VPN_ONLY=ikev2 (or wireguard, openvpn, sstp, l2tp, openconnect; with commas) runs only those protocols' tests;
 COLLABO_IKE_CASES=rounds,eap-tls,peap,ttls,eap-only,redirect,mobike only those later IKEv2 ones.
 Needs Go (COLLABO_GO, ~/.cache/collabo-vpn-test/go/bin/go or go on PATH; it fetches gVisor the
 first time) and a wireguard-go checkout (WIREGUARD_GO, default ~/workspace/original/wireguard-go),
 and Python's cryptography for the keys; for IKEv2 strongSwan built into
-~/.cache/collabo-vpn-test/strongswan; each part is skipped without what it needs.
+~/.cache/collabo-vpn-test/strongswan, for SSTP and L2TP SoftEther built into ~/.cache/collabo-vpn-test/softether-build,
+for OpenConnect ocserv unpacked into ~/.cache/collabo-vpn-test/debs/oc/root (tests/vpn/get-ocserv.sh);
+each part is skipped without what it needs.
 """
 import base64
 import hashlib
@@ -62,7 +83,7 @@ else:
 CACHE = Path.home() / ".cache" / "collabo-vpn-test"
 
 failures = 0
-# COLLABO_VPN_ONLY=ikev2 (or wireguard, openvpn; several with commas): only those protocols' tests.
+# COLLABO_VPN_ONLY=ikev2 (or wireguard, openvpn, sstp, l2tp, openconnect; several with commas): only those protocols' tests.
 ONLY = [p for p in os.environ.get("COLLABO_VPN_ONLY", "").lower().split(",") if p]
 
 
@@ -191,10 +212,30 @@ if want("wireguard"):
         check("hello from wireguard-go, you are 10.66.0.2\nname=0" in out and 'Dns { host: "web.vpn.test", addresses: ["10.66.0.1"]' in err,
               "wget by a name the tunnel's DNS server answers", out + log_lines(err))
         check("big=0" in out and f"{expected}  /tmp/big" in out, f"an {size // 1_000_000} MB download arrives whole ({elapsed:.1f} s for the whole script)", out)
+
         sums = [line.split()[0] for line in out.splitlines() if line.endswith("/tmp/up") or line.endswith("/tmp/down")]
         check(len(sums) == 2 and sums[0] == sums[1], "1.5 MB through the peer's TCP echo comes back the same", out)
         check("2 packets received" in out and "ping=0" in out and "Ping { ip: \"10.66.0.1\", rtt: Some(" in err, "ping through the tunnel", out + log_lines(err))
         check("collabo-core: VPN" not in err, "exec stays quiet about a VPN that came up", log_lines(err, "collabo-core:"))
+
+        # Other programs' profiles of the same tunnel: NetworkManager's keyfile, the WireGuard app's
+        # .mobileconfig payload, ChromeOS' .onc.
+        (work / "wg0.nmconnection").write_text(
+            f"[connection]\nid=wg0\nuuid=8a4b0f4e-0000-4000-8000-000000000010\ntype=wireguard\ninterface-name=wg0\n\n[wireguard]\nprivate-key={ENGINE_KEY}\n\n"
+            f"[wireguard-peer.{PEER_PUBLIC}]\nendpoint=127.0.0.1:{PORT}\npreshared-key={PSK}\npreshared-key-flags=0\nallowed-ips=10.66.0.0/16;\n\n"
+            "[ipv4]\naddress1=10.66.0.2/32\ndns=10.66.0.1;\nmethod=manual\n\n[ipv6]\naddr-gen-mode=default\nmethod=disabled\n")
+        wg_quick = (work / "wg0.conf").read_text()
+        (work / "wg0.mobileconfig").write_text(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>PayloadContent</key><array><dict>"
+            "<key>PayloadType</key><string>com.apple.vpn.managed</string><key>VPNType</key><string>VPN</string><key>VPNSubType</key><string>com.wireguard.ios</string>"
+            f"<key>VendorConfig</key><dict><key>WgQuickConfig</key><string>{wg_quick}</string></dict></dict></array>"
+            "<key>PayloadType</key><string>Configuration</string></dict></plist>\n")
+        (work / "wg0.onc").write_text(json.dumps({"Type": "UnencryptedConfiguration", "NetworkConfigurations": [{"GUID": "wg0", "Name": "wg0", "Type": "VPN", "VPN": {
+            "Type": "WireGuard", "WireGuard": {"PrivateKey": ENGINE_KEY, "IPAddresses": ["10.66.0.2/32"], "Peers": [
+                {"PublicKey": PEER_PUBLIC, "PresharedKey": PSK, "AllowedIPs": "10.66.0.0/16", "Endpoint": f"127.0.0.1:{PORT}"}]}}}]}))
+        for name in ("wg0.nmconnection", "wg0.mobileconfig", "wg0.onc"):
+            code, out, err = guest("wget -q -T 10 -O - http://10.66.0.1/; echo wget=$?", "--vpn", str(work / name))
+            check("you are 10.66.0.2\nwget=0" in out, f"WireGuard from {name.split('.')[1]}'s profile", out + log_lines(err))
 
         # --- what does not go through it ------------------------------------------------------------
         code, out, err = guest("wget -q -T 10 -O - http://1.1.1.1/; echo outside=$?; nslookup example.com; echo dns=$?; "
@@ -455,6 +496,16 @@ else:
               "the server negotiated AES-256-GCM with a peer id, TLS 1.3 and keys from TLS's exporter", log[-1500:])
         check("outside=1" in out and "1.1.1.1 is outside the VPN (it carries 10.9.0.0/24" in err and "10.8.0.0/24" in log_lines(err, "1.1.1.1"),
               "an address the server does not route is refused, not sent around the tunnel", log_lines(err, "1.1.1.1"))
+
+        # The same server from NetworkManager-openvpn's keyfile (its files beside it).
+        (ow / "nm-client.crt").write_text(CLIENT_CERT)
+        (ow / "nm-client.key").write_text(CLIENT_KEY)
+        (ow / "office.nmconnection").write_text(
+            "[connection]\nid=office\nuuid=8a4b0f4e-0000-4000-8000-000000000011\ntype=vpn\n\n[vpn]\nservice-type=org.freedesktop.NetworkManager.openvpn\n"
+            f"remote=127.0.0.1:{server.port}:udp\nconnection-type=tls\nca={ow / 'ca.crt'}\ncert={ow / 'nm-client.crt'}\nkey={ow / 'nm-client.key'}\n"
+            f"ta={ow / 'ta.key'}\nta-dir=1\nremote-cert-tls=server\nverify-x509-name=name:server\ndev=tun\n\n[ipv4]\nmethod=auto\n")
+        code, out, err = guest("wget -q -T 15 -O - http://10.8.0.1/; echo wget=$?", "--vpn", str(ow / "office.nmconnection"))
+        check("you are 10.8.0.2\nwget=0" in out, "OpenVPN from NetworkManager-openvpn's profile (ca, cert, key, ta with its direction)", out + log_lines(err))
         check("VPN OpenVPN (client.ovpn): up" not in err, "exec stays quiet about it", log_lines(err, "collabo-core:"))
         server.stop()
 
@@ -1099,6 +1150,30 @@ else:
             check("you are 10.66.10." in out and "name=0" in out and "authentication of 'alice' with EAP successful" in log
                   and "selected proposal: IKE:AES_CBC_256/HMAC_SHA2_256_128/PRF_HMAC_SHA2_256/MODP_2048" in log,
                   "a .mobileconfig profile (EAP-MSCHAPv2, its root CA payload, Apple's algorithms)", out + log_lines(err) + log[-2000:])
+
+            # Windows' phonebook and ProfileXML (EAP-MSCHAPv2; the server checked with the public
+            # roots, here COLLABO_CORE_CA_FILE, for the name it is reached by), NetworkManager-
+            # strongswan's keyfile, ChromeOS' .onc: each made into a swanctl.conf.
+            (iw / "root.pem").write_text(ROOT_PEM)
+            (iw / "work.pbk").write_text("[Work]\r\nEncoding=1\r\nType=2\r\nVpnStrategy=7\r\nAuthRestrictions=128\r\nCustomAuthKey=26\r\nMEDIA=rastapi\r\n"
+                                         "Port=VPN2-0\r\nDevice=WAN Miniport (IKEv2)\r\nDEVICE=vpn\r\nPhoneNumber=127.0.0.1\r\n", encoding="utf-16")
+            (iw / "work.xml").write_text("<VPNProfile><NativeProfile><Servers>127.0.0.1</Servers><NativeProtocolType>Ikev2</NativeProtocolType><Authentication>"
+                                         "<UserMethod>Eap</UserMethod><Eap><Configuration>&lt;EapHostConfig&gt;&lt;EapMethod&gt;&lt;Type&gt;26&lt;/Type&gt;&lt;/EapMethod&gt;"
+                                         "&lt;/EapHostConfig&gt;</Configuration></Eap></Authentication></NativeProfile></VPNProfile>")
+            (iw / "work.nmconnection").write_text(
+                "[connection]\nid=work\nuuid=8a4b0f4e-0000-4000-8000-000000000012\ntype=vpn\n\n[vpn]\nservice-type=org.freedesktop.NetworkManager.strongswan\n"
+                f"address=127.0.0.1\ncertificate={iw / 'root.pem'}\nmethod=eap\nuser=alice\nvirtual=yes\nencap=no\nipcomp=no\nproposal=no\npassword-flags=0\n\n"
+                "[vpn-secrets]\npassword=s3cret pass\n")
+            (iw / "work.onc").write_text(json.dumps({"Type": "UnencryptedConfiguration", "NetworkConfigurations": [{"GUID": "w", "Name": "Work", "Type": "VPN", "VPN": {
+                "Type": "IPsec", "Host": "127.0.0.1", "IPsec": {"IKEVersion": 2, "AuthenticationType": "EAP", "ServerCAPEMs": [ROOT_PEM],
+                                                                  "EAP": {"Outer": "EAP-MSCHAPv2", "Identity": "alice", "Password": "s3cret pass"}}}}]}))
+            windows = ["--vpn-user", "alice", "--vpn-password", "s3cret pass"]
+            for name, options in (("work.pbk", windows), ("work.xml", windows), ("work.nmconnection", []), ("work.onc", [])):
+                port_500 = Port500(server)
+                code, out, err = guest_env("wget -q -T 15 -O - http://web.vpn.test/; echo name=$?", dict(port_500.env(), COLLABO_CORE_CA_FILE=str(iw / "root.pem")),
+                                           "--vpn", str(iw / name), *options)
+                port_500.close()
+                check("you are 10.66.10." in out and "name=0" in out, f"IKEv2 with EAP-MSCHAPv2 from {name}", out + log_lines(err) + server.logged()[-1500:])
             server.stop()
 
             # Servers that must not be accepted.
@@ -1304,6 +1379,623 @@ else:
             server.stop()
         shutil.rmtree(iw, ignore_errors=True)
 
+
+# --- SSTP, against SoftEther's vpnserver ------------------------------------------------------------
+SOFTETHER = CACHE / "softether-build"
+
+
+def own_address():
+    """This computer's address on its network (what SecureNAT's NAT reaches it at), or None."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))
+            address = probe.getsockname()[0]
+        except OSError:
+            return None
+    return None if address.startswith("127.") else address
+
+
+class SoftEther:
+    """SoftEther's vpnserver (tests/vpn/build-softether.sh) from a folder of its own, its listener on
+    port 5555, set up with vpncmd: the test CA's server certificate, SecureNAT (192.168.30.0/24, its
+    NAT out to this computer), users, L2TP/IPsec with a pre-shared key. SSTP is on by default."""
+
+    def __init__(self, shim=None, ports=None):
+        self.dir = Path(tempfile.mkdtemp(prefix="collabo-se-"))
+        for name in ("vpnserver", "vpncmd", "hamcore.se2", "libcedar.so", "libmayaqua.so"):
+            if (SOFTETHER / name).exists():
+                shutil.copy(SOFTETHER / name, self.dir / name)
+        self.env = dict(os.environ, LD_LIBRARY_PATH=str(self.dir))
+        if shim and ports:
+            # tests/vpn/portshim.c: IPsec's 500, 4500 and L2TP's 1701 where no root is needed.
+            self.env.update(LD_PRELOAD=str(shim), COLLABO_PORT_MAP=",".join(f"{a}:{b}" for a, b in ports.items()))
+        self.process = None
+
+    def start(self):
+        # (execsvc watches over a child that is the server, and starts it again when it dies: the
+        # process group is what stop() ends.)
+        self.process = subprocess.Popen([str(self.dir / "vpnserver"), "execsvc"], cwd=self.dir, env=self.env,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", 5555), timeout=1).close()
+                time.sleep(1)
+                return self
+            except OSError:
+                time.sleep(0.3)
+        raise RuntimeError("vpnserver did not listen on 5555")
+
+    def cmd(self, *args, hub=True):
+        command = [str(self.dir / "vpncmd"), "localhost:5555", "/SERVER"] + (["/HUB:DEFAULT"] if hub else []) + ["/CMD", *args]
+        done = subprocess.run(command, cwd=self.dir, env=self.env, capture_output=True, text=True, timeout=60)
+        if "The command completed successfully." not in done.stdout:
+            raise RuntimeError(f"vpncmd {' '.join(args)}: {done.stdout[-1500:]}")
+        return done.stdout
+
+    def stop(self):
+        if self.process:
+            try:
+                os.killpg(self.process.pid, 9)
+            except OSError:
+                pass
+            self.process.wait()
+            self.process = None
+            # Until the listener is gone.
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    socket.create_connection(("127.0.0.1", 5555), timeout=1).close()
+                    time.sleep(0.2)
+                except OSError:
+                    break
+
+    def logged(self):
+        return "".join(path.read_text(errors="replace") for path in sorted((self.dir / "server_log").glob("*.log")))
+
+
+if not (want("sstp") or want("l2tp")):
+    pass
+elif not (SOFTETHER / "vpnserver").exists() or not compiler:
+    print(f"skip SSTP and L2TP: no SoftEther vpnserver in {SOFTETHER} (tests/vpn/build-softether.sh builds one) or no C compiler")
+elif not own_address():
+    print("skip SSTP and L2TP: this computer has no address but loopback (SecureNAT's NAT reaches the test's web server there)")
+else:
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    import ipaddress
+
+    sw = Path(tempfile.mkdtemp(prefix="collabo-sstp-"))
+    subprocess.run([compiler, "-shared", "-fPIC", "-O2", "-o", str(sw / "portshim.so"), str(ROOT / "tests/vpn/portshim.c"), "-ldl"], check=True)
+    PORTS = {500: free_udp_port(), 4500: free_udp_port(), 1701: free_udp_port()}
+    # Where the engine finds them (the shim's ports).
+    L2TP_ENV = {"COLLABO_IKE_PORTS": f"{PORTS[500]}:{PORTS[4500]}", "COLLABO_L2TP_PORT": str(PORTS[1701])}
+    now = datetime.datetime.now(datetime.timezone.utc)
+    OWN = own_address()
+
+    def se_name(cn):
+        return x509.Name([x509.NameAttribute(NameOID.ORGANIZATION_NAME, "collaboCore test"), x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+    def se_key_pem(key):
+        # SoftEther reads the traditional RSA form.
+        return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()).decode()
+
+    def se_ca(cn):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cert = (x509.CertificateBuilder().subject_name(se_name(cn)).issuer_name(se_name(cn)).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=30))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+                .sign(key, hashes.SHA256()))
+        return key, cert
+
+    def se_leaf(ca, cn, names=(), ips=(), usage=ExtendedKeyUsageOID.SERVER_AUTH):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        sans = [x509.DNSName(n) for n in names] + [x509.IPAddress(ipaddress.ip_address(i)) for i in ips]
+        builder = (x509.CertificateBuilder().subject_name(se_name(cn)).issuer_name(ca[1].subject).public_key(key.public_key())
+                   .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=30))
+                   .add_extension(x509.ExtendedKeyUsage([usage]), critical=False))
+        if sans:
+            builder = builder.add_extension(x509.SubjectAlternativeName(sans), critical=False)
+        return key, builder.sign(ca[0], hashes.SHA256())
+
+    def pem(cert):
+        return cert.public_bytes(serialization.Encoding.PEM).decode()
+
+    CA = se_ca("SSTP Test CA")
+    OTHER_CA = se_ca("Another CA")
+    SERVER = se_leaf(CA, "localhost", names=["localhost"], ips=["127.0.0.1"])
+    BOB = se_leaf(CA, "bob", usage=ExtendedKeyUsageOID.CLIENT_AUTH)
+    (sw / "ca.pem").write_text(pem(CA[1]))
+    (sw / "other-ca.pem").write_text(pem(OTHER_CA[1]))
+    (sw / "server.pem").write_text(pem(SERVER[1]))
+    (sw / "server.key").write_text(se_key_pem(SERVER[0]))
+    (sw / "bob.pem").write_text(pem(BOB[1]))
+    (sw / "bob.key").write_text(se_key_pem(BOB[0]))
+
+    # What the guest fetches through the tunnel: this computer's web server, reached by SecureNAT's NAT.
+    www = sw / "www"
+    www.mkdir()
+    (www / "index.html").write_text("hello through sstp\n")
+    big = bytes(i % 251 for i in range(3_000_000))
+    (www / "big").write_bytes(big)
+    SSTP_BIG = hashlib.md5(big).hexdigest()
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(www), **kwargs)
+
+        def log_message(self, *args):
+            pass
+
+    web = http.server.ThreadingHTTPServer(("0.0.0.0", 0), Quiet)
+    WEB = web.server_address[1]
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    HOSTNAME = socket.gethostname()
+    SSTP_BASICS = (f"wget -q -T 20 -O - http://{OWN}:{WEB}/; echo wget=$?; wget -q -T 60 -O /tmp/big http://{OWN}:{WEB}/big; echo big=$?; md5sum /tmp/big;"
+                   f" nslookup {HOSTNAME} >/dev/null; echo name=$?; ping -c 2 -W 3 192.168.30.1 >/dev/null; echo ping=$?")
+
+    def sstp_basics(what, out, err, server):
+        ok = "hello through sstp\nwget=0" in out and f"{SSTP_BIG}  /tmp/big" in out and "name=0" in out and "ping=0" in out
+        check(ok, what, out + log_lines(err) + "\n--- server ---\n" + server.logged()[-1500:])
+
+    def nm(name, vpn, secrets="password=secret\n", extra=""):
+        text = (f"[connection]\nid={name}\nuuid=8a4b0f4e-0000-4000-8000-000000000001\ntype=vpn\n\n[vpn]\nservice-type=org.freedesktop.NetworkManager.sstp\n"
+                f"{vpn}password-flags=0\n\n[vpn-secrets]\n{secrets}\n[ipv4]\nmethod=auto\n{extra}")
+        path = sw / f"{name}.nmconnection"
+        path.write_text(text)
+        return str(path)
+
+    def sstp_guest(script, *options, env=None, timeout=300):
+        run = subprocess.run(ENGINE[:1] + ["exec"] + ENGINE[1:] + ["--log-network", "-", *options, "--cwd", "/tmp", "--", "sh", "-c", script],
+                             capture_output=True, timeout=timeout, env=dict(os.environ, **(env or {})))
+        return run.returncode, run.stdout.decode(errors="replace"), run.stderr.decode(errors="replace")
+
+    def l2tp_nm(name, vpn, secrets="password=secret\nipsec-psk=l2tp key\n"):
+        text = (f"[connection]\nid={name}\nuuid=8a4b0f4e-0000-4000-8000-000000000002\ntype=vpn\n\n[vpn]\nservice-type=org.freedesktop.NetworkManager.l2tp\n"
+                f"gateway=127.0.0.1\nuser=alice\npassword-flags=0\nipsec-psk-flags=0\n{vpn}\n[vpn-secrets]\n{secrets}\n[ipv4]\nmethod=auto\n")
+        path = sw / f"{name}.nmconnection"
+        path.write_text(text)
+        return str(path)
+
+    def l2tp_cases(server):
+        quick = dict(L2TP_ENV, COLLABO_IKE_RETRANSMIT="1,1.0,2")
+        fetch = f"wget -q -T 20 -O - http://{OWN}:{WEB}/; echo wget=$?"
+
+        # NetworkManager-l2tp's profile: IKEv1 Main Mode with the key, ESP in UDP (transport mode),
+        # L2TP, PPP's MS-CHAPv2 and IPCP; NetworkManager-l2tp's proposals, SoftEther's choice.
+        code, out, err = sstp_guest(SSTP_BASICS, "--vpn", l2tp_nm("work", "ipsec-enabled=yes\n"), env=L2TP_ENV)
+        sstp_basics("L2TP/IPsec (NetworkManager profile, a pre-shared key, MS-CHAPv2): by address, 3 MB, the tunnel's DNS, ping", out, err, server)
+        log = server.logged()
+        check("ISAKMP SA AES_CBC_256/SHA2_256/MODP_2048" in err and "ESP AES_CBC_256/HMAC_SHA1_96 in UDP" in err and "authenticated (MS-CHAPv2)" in err,
+              "Main Mode AES-256/SHA-256/MODP-2048, ESP AES-256/SHA-1 in UDP, MS-CHAPv2", log_lines(err, "[vpn]"))
+        check("A new IKE SA (Main Mode) is created" in log and "This IPsec SA is established" in log and "SID-ALICE-[L2TP]" in log,
+              "the server saw Main Mode, Quick Mode and an L2TP session of alice", log[-2000:])
+
+        # The proposals a profile names (3DES, MODP-1024, as old servers want).
+        code, out, err = sstp_guest(fetch, "--vpn", l2tp_nm("des", "ipsec-enabled=yes\nipsec-ike=3des-sha1-modp1024!\nipsec-esp=3des-sha1!\n"), env=L2TP_ENV)
+        check("hello through sstp\nwget=0" in out and "ISAKMP SA 3DES_CBC/SHA1/MODP_1024" in err and "ESP 3DES_CBC/HMAC_SHA1_96" in err,
+              "ipsec-ike / ipsec-esp: 3DES, SHA-1, MODP-1024", out + log_lines(err))
+
+        # A wrong key, a wrong password: stopped, with why.
+        code, out, err = sstp_guest("true", "--vpn", l2tp_nm("wrongkey", "ipsec-enabled=yes\n", secrets="password=secret\nipsec-psk=wrong\n"), env=quick)
+        check("the pre-shared key is not the server's" in err and "connecting again" not in err, "a wrong pre-shared key: stopped, and why", log_lines(err))
+        code, out, err = sstp_guest(fetch, "--vpn", l2tp_nm("wrongpw", "ipsec-enabled=yes\n", secrets="password=wrong\nipsec-psk=l2tp key\n"), env=L2TP_ENV)
+        check("wget=1" in out and "refused the user name or password (MS-CHAPv2" in err and "connecting again" not in err,
+              "a wrong password: refused (MS-CHAPv2), and stopped", out + log_lines(err))
+
+        # L2TP without IPsec (ipsec-enabled not set), SoftEther's raw L2TP.
+        code, out, err = sstp_guest(fetch, "--vpn", l2tp_nm("raw", ""), env=L2TP_ENV)
+        check("hello through sstp\nwget=0" in out and "without IPsec" in err and "IKEv1" not in err, "L2TP without IPsec (UDP 1701 in the clear)", out + log_lines(err))
+
+        # Windows' phonebook and ProfileXML, Apple's profile; xl2tpd.conf and ipsec.conf.
+        (sw / "work.pbk").write_text("[Work]\r\nEncoding=1\r\nType=2\r\nVpnStrategy=3\r\nAuthRestrictions=512\r\nMEDIA=rastapi\r\nPort=VPN2-0\r\n"
+                                     "Device=WAN Miniport (L2TP)\r\nDEVICE=vpn\r\nPhoneNumber=127.0.0.1\r\nUsePreSharedKey=1\r\n", encoding="utf-16")
+        code, out, err = sstp_guest(fetch, "--vpn", str(sw / "work.pbk"), "--vpn-user", "alice", "--vpn-password", "secret", "--vpn-psk", "l2tp key", env=L2TP_ENV)
+        check("hello through sstp\nwget=0" in out, "a Windows phonebook (VpnStrategy 3; --vpn-psk)", out + log_lines(err))
+        (sw / "work.xml").write_text("<VPNProfile><NativeProfile><Servers>127.0.0.1</Servers><NativeProtocolType>L2tp</NativeProtocolType>"
+                                     "<L2tpPsk>l2tp key</L2tpPsk><Authentication><UserMethod>Mschapv2</UserMethod></Authentication></NativeProfile></VPNProfile>")
+        code, out, err = sstp_guest(fetch, "--vpn", str(sw / "work.xml"), "--vpn-user", "alice", "--vpn-password", "secret", env=L2TP_ENV)
+        check("hello through sstp\nwget=0" in out, "a Windows VPNv2 ProfileXML (NativeProtocolType L2tp, L2tpPsk)", out + log_lines(err))
+        secret = base64.b64encode(b"l2tp key").decode()
+        (sw / "work.mobileconfig").write_text(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\"><dict><key>PayloadContent</key><array><dict><key>PayloadType</key><string>com.apple.vpn.managed</string>"
+            "<key>PayloadIdentifier</key><string>test.l2tp</string><key>UserDefinedName</key><string>Work</string><key>VPNType</key><string>L2TP</string>"
+            "<key>PPP</key><dict><key>CommRemoteAddress</key><string>127.0.0.1</string><key>AuthName</key><string>alice</string>"
+            "<key>AuthPassword</key><string>secret</string></dict><key>IPSec</key><dict><key>AuthenticationMethod</key><string>SharedSecret</string>"
+            f"<key>SharedSecret</key><data>{secret}</data></dict></dict></array><key>PayloadType</key><string>Configuration</string>"
+            "<key>PayloadVersion</key><integer>1</integer></dict></plist>\n")
+        code, out, err = sstp_guest(fetch, "--vpn", str(sw / "work.mobileconfig"), env=L2TP_ENV)
+        check("hello through sstp\nwget=0" in out, "an Apple .mobileconfig (VPNType L2TP, SharedSecret)", out + log_lines(err))
+        linux = sw / "linux"
+        linux.mkdir(exist_ok=True)
+        (linux / "xl2tpd.conf").write_text("[global]\nport = 1701\n\n[lac work]\nlns = 127.0.0.1\nppp debug = yes\npppoptfile = options.l2tpd.client\nlength bit = yes\n")
+        (linux / "options.l2tpd.client").write_text("ipcp-accept-local\nipcp-accept-remote\nrefuse-eap\nrequire-mschap-v2\nnoccp\nnoauth\nmtu 1280\nmru 1280\n"
+                                                    "noipdefault\ndefaultroute\nusepeerdns\nconnect-delay 5000\nname alice\npassword secret\n")
+        (linux / "ipsec.conf").write_text("config setup\n\nconn %default\n  ikelifetime=60m\n  keylife=20m\n  rekeymargin=3m\n  keyingtries=1\n  keyexchange=ikev1\n  authby=secret\n"
+                                          "  ike=aes128-sha1-modp2048!\n  esp=aes128-sha1!\n\nconn work\n  keyexchange=ikev1\n  left=%defaultroute\n  auto=add\n"
+                                          "  authby=secret\n  type=transport\n  leftprotoport=17/1701\n  rightprotoport=17/1701\n  right=127.0.0.1\n")
+        (linux / "ipsec.secrets").write_text(": PSK \"l2tp key\"\n")
+        for entry in ("xl2tpd.conf", "ipsec.conf"):
+            code, out, err = sstp_guest(fetch, "--vpn", str(linux / entry), env=L2TP_ENV)
+            check("hello through sstp\nwget=0" in out and "ISAKMP SA AES_CBC_128/SHA1/MODP_2048" in err,
+                  f"Linux's own files from {entry}: xl2tpd.conf, its pppoptfile, ipsec.conf and ipsec.secrets", out + log_lines(err))
+
+        # Rekeying: ESP's lifetime 40 s (Quick Mode again at 20 s), ISAKMP's 70 s (Main Mode again at 35 s).
+        before = server.logged()
+        code, out, err = sstp_guest(f"{fetch}; sleep 45; wget -q -T 20 -O - http://{OWN}:{WEB}/; echo again=$?", "--vpn",
+                                    l2tp_nm("rekey", "ipsec-enabled=yes\nipsec-salifetime=40s\nipsec-ikelifetime=70s\n"), env=L2TP_ENV)
+        log = server.logged()[len(before):]
+        check("wget=0" in out and "again=0" in out and "ESP SA renewed" in err and "ISAKMP SA renewed" in err
+              and log.count("A new IKE SA (Main Mode) is created") >= 2 and log.count("The client initiates a QuickMode negotiation") >= 3,
+              "rekeying: Quick Mode before ESP's lifetime ends, Main Mode before the ISAKMP SA's, the traffic going on", out + log_lines(err) + log[-1500:])
+
+        # The server restarts: PPP's echoes notice, the engine connects again.
+        process = subprocess.Popen(ENGINE[:1] + ["exec"] + ENGINE[1:] + ["--log-network", "-", "--vpn", l2tp_nm("restart", "ipsec-enabled=yes\nlcp-echo-interval=2\nlcp-echo-failure=3\n"),
+                                   "--cwd", "/tmp", "--", "sh", "-c", f"{fetch}; echo first-done >&2; sleep 8; wget -q -T 90 -O - http://{OWN}:{WEB}/; echo second=$?"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ, **L2TP_ENV))
+        seen = []
+        for line in process.stderr:
+            seen.append(line)
+            if "first-done" in line:
+                break
+        server.stop()
+        server.start()
+        out, rest = process.communicate(timeout=240)
+        err = "".join(seen) + rest
+        check("wget=0" in out and "second=0" in out and "connecting again" in err, "the server restarts: PPP's echoes notice, the engine connects again", out + log_lines(err))
+
+        # On exit: PPP's Terminate, L2TP's CDN and StopCCN, IKE's Deletes.
+        before = server.logged()
+        code, out, err = sstp_guest("true", "--vpn", l2tp_nm("work", "ipsec-enabled=yes\n"), env=L2TP_ENV)
+        time.sleep(1)
+        log = server.logged()[len(before):]
+        check("This IPsec SA is deleted" in log and "This IKE SA is deleted" in log and "The PPP session is disconnected" in log,
+              "on exit the server hears PPP, L2TP and IKE end", log[-1500:])
+
+    BASE = f"gateway=localhost:5555\nuser=alice\nca-cert={sw / 'ca.pem'}\n"
+    server = None
+    try:
+        server = SoftEther(sw / "portshim.so", PORTS).start()
+        server.cmd("ServerCertSet", f"/LOADCERT:{sw / 'server.pem'}", f"/LOADKEY:{sw / 'server.key'}", hub=False)
+        server.cmd("VpnAzureSetEnable", "no", hub=False)
+        server.cmd("SecureNatEnable")
+        server.cmd("UserCreate", "alice", "/GROUP:none", "/REALNAME:none", "/NOTE:none")
+        server.cmd("UserPasswordSet", "alice", "/PASSWORD:secret")
+        server.cmd("UserCreate", "bob", "/GROUP:none", "/REALNAME:none", "/NOTE:none")
+        server.cmd("UserCertSet", "bob", f"/LOADCERT:{sw / 'bob.pem'}")
+        server.cmd("IPsecEnable", "/L2TP:yes", "/L2TPRAW:yes", "/ETHERIP:no", "/PSK:l2tp key", "/DEFAULTHUB:DEFAULT", hub=False)
+        # Saved now (it saves on its own only every few minutes): a restart keeps all this.
+        server.cmd("Flush", hub=False)
+
+        if want("sstp"):
+            # NetworkManager's profile, MS-CHAPv2 (SoftEther asks for EAP first; the engine Naks it for
+            # MS-CHAPv2 as Windows would), the crypto binding, IPCP's address and DNS server.
+            code, out, err = sstp_guest(SSTP_BASICS, "--vpn", nm("office", BASE))
+            sstp_basics("SSTP (NetworkManager profile, MS-CHAPv2): by address, 3 MB, the tunnel's DNS, ping", out, err, server)
+            check("authenticated (MS-CHAPv2)" in err and "address 192.168.30." in err, "MS-CHAPv2, and SecureNAT's address over IPCP", log_lines(err, "[vpn]"))
+            log = server.logged()
+            check("[SSTP]" in log and "SID-ALICE-[SSTP]" in log, "the server saw an SSTP PPP session of alice", log[-1500:])
+
+            # A wrong password: the server's MS-CHAPv2 failure, and no retrying.
+            code, out, err = sstp_guest(f"wget -q -T 10 -O - http://{OWN}:{WEB}/; echo wget=$?", "--vpn", nm("wrong", BASE, secrets="password=wrong\n"))
+            check("wget=1" in out and "refused the user name or password (MS-CHAPv2" in err and "connecting again" not in err,
+                  "a wrong password: refused (MS-CHAPv2), and the engine stops", out + log_lines(err))
+
+            # MS-CHAPv2 refused by the profile: SoftEther falls back to PAP.
+            code, out, err = sstp_guest(f"wget -q -T 20 -O - http://{OWN}:{WEB}/; echo wget=$?", "--vpn", nm("pap", BASE + "refuse-mschapv2=yes\n"))
+            check("hello through sstp\nwget=0" in out and "authenticated (PAP)" in err, "refuse-mschapv2: PAP, as SoftEther offers next", out + log_lines(err))
+
+            # EAP-TLS: bob's certificate (connection-type tls), SoftEther's certificate checked with the CA.
+            tls = (f"gateway=localhost:5555\nca-cert={sw / 'ca.pem'}\nconnection-type=tls\ntls-identity=bob\ntls-user-cert={sw / 'bob.pem'}\n"
+                   f"tls-user-key={sw / 'bob.key'}\ntls-ca-cert={sw / 'ca.pem'}\n")
+            code, out, err = sstp_guest(f"wget -q -T 20 -O - http://{OWN}:{WEB}/; echo wget=$?", "--vpn", nm("eaptls", tls, secrets=""))
+            check("hello through sstp\nwget=0" in out and "authenticated (EAP (EAP-TLS" in err, "EAP-TLS with a client certificate", out + log_lines(err) + server.logged()[-1500:])
+
+            # The server's certificate: another CA refused; ignore-cert-warn takes it; a name it does not hold.
+            code, out, err = sstp_guest(f"wget -q -T 10 -O - http://{OWN}:{WEB}/; echo wget=$?", "--vpn",
+                                        nm("otherca", f"gateway=localhost:5555\nuser=alice\nca-cert={sw / 'other-ca.pem'}\n"))
+            check("wget=1" in out and "invalid peer certificate" in err, "a server certificate from another CA is refused", out + log_lines(err))
+            code, out, err = sstp_guest(f"wget -q -T 20 -O - http://{OWN}:{WEB}/; echo wget=$?", "--vpn",
+                                        nm("ignore", f"gateway=localhost:5555\nuser=alice\nca-cert={sw / 'other-ca.pem'}\nignore-cert-warn=yes\n"))
+            check("hello through sstp\nwget=0" in out, "ignore-cert-warn=yes: taken all the same (sstpc --cert-warn)", out + log_lines(err))
+            code, out, err = sstp_guest(f"wget -q -T 10 -O - http://{OWN}:{WEB}/; echo wget=$?", "--vpn",
+                                        nm("badname", f"gateway=127.0.0.2:5555\nuser=alice\nca-cert={sw / 'ca.pem'}\n"))
+            check("wget=1" in out and 'certificate not valid for name "127.0.0.2"' in err, "a server certificate for another name is refused", out + log_lines(err))
+
+            # Through an HTTP proxy (CONNECT).
+            connects = []
+
+            class Proxy(http.server.BaseHTTPRequestHandler):
+                def do_CONNECT(self):
+                    connects.append((self.path, self.headers.get("Proxy-Authorization")))
+                    host, port = self.path.rsplit(":", 1)
+                    upstream = socket.create_connection((host, int(port)))
+                    self.send_response(200, "Connection established")
+                    self.end_headers()
+                    self.wfile.flush()
+                    def pump(a, b):
+                        try:
+                            while data := a.recv(65536):
+                                b.sendall(data)
+                        except OSError:
+                            pass
+                        for sock in (a, b):
+                            try:
+                                sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                    threading.Thread(target=pump, args=(upstream, self.connection), daemon=True).start()
+                    pump(self.connection, upstream)
+
+                def log_message(self, *args):
+                    pass
+
+            proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            code, out, err = sstp_guest(f"wget -q -T 20 -O - http://{OWN}:{WEB}/; echo wget=$?", "--vpn",
+                                        nm("proxy", BASE + f"proxy-server=127.0.0.1\nproxy-port={proxy.server_address[1]}\nproxy-user=p\n", secrets="password=secret\nproxy-password=pp\n"))
+            check("hello through sstp\nwget=0" in out and connects and connects[0] == ("localhost:5555", "Basic " + base64.b64encode(b"p:pp").decode()),
+                  "through an HTTP proxy's CONNECT (with its user and password)", out + str(connects) + log_lines(err))
+            proxy.shutdown()
+
+            # Windows' phonebook and ProfileXML (the CA from COLLABO_CORE_CA_FILE, the credentials apart),
+            # and a pppd peers file running sstpc.
+            (sw / "office.pbk").write_text("[Office]\r\nEncoding=1\r\nPBVersion=8\r\nType=2\r\nVpnStrategy=5\r\nAuthRestrictions=512\r\nMEDIA=rastapi\r\n"
+                                           "Port=VPN2-0\r\nDevice=WAN Miniport (SSTP)\r\nDEVICE=vpn\r\nPhoneNumber=localhost:5555\r\n", encoding="utf-16")
+            code, out, err = sstp_guest(f"wget -q -T 20 -O - http://{OWN}:{WEB}/; echo wget=$?", "--vpn", str(sw / "office.pbk"), "--vpn-user", "alice",
+                                        "--vpn-password", "secret", env={"COLLABO_CORE_CA_FILE": str(sw / "ca.pem")})
+            check("hello through sstp\nwget=0" in out and "authenticated (MS-CHAPv2)" in err, "a Windows phonebook (UTF-16, VpnStrategy 5, MS-CHAPv2 only)", out + log_lines(err))
+            (sw / "office.xml").write_text("<VPNProfile><ProfileName>Office</ProfileName><NativeProfile><Servers>localhost:5555;Office</Servers>"
+                                           "<NativeProtocolType>Sstp</NativeProtocolType><Authentication><UserMethod>Mschapv2</UserMethod></Authentication>"
+                                           "<RoutingPolicyType>ForceTunnel</RoutingPolicyType></NativeProfile></VPNProfile>")
+            code, out, err = sstp_guest(f"wget -q -T 20 -O - http://{OWN}:{WEB}/; echo wget=$?", "--vpn", str(sw / "office.xml"), "--vpn-user", "alice",
+                                        "--vpn-password", "secret", env={"COLLABO_CORE_CA_FILE": str(sw / "ca.pem")})
+            check("hello through sstp\nwget=0" in out, "a Windows VPNv2 ProfileXML (NativeProtocolType Sstp)", out + log_lines(err))
+            (sw / "chap-secrets").write_text("# client server secret IP\nalice * secret *\n")
+            (sw / "office-peers").write_text(f"remotename office\nlinkname office\nipparam office\n"
+                                             f"pty \"sstpc --ipparam office --nolaunchpppd --ca-cert {sw / 'ca.pem'} localhost:5555\"\n"
+                                             "name alice\nplugin sstp-pppd-plugin.so\nsstp-sock /var/run/sstpc/sstpc-office\nusepeerdns\nrefuse-eap\nnoauth\nmtu 1350\n")
+            code, out, err = sstp_guest(f"wget -q -T 20 -O - http://{OWN}:{WEB}/; echo wget=$?", "--vpn", str(sw / "office-peers"))
+            check("hello through sstp\nwget=0" in out, "a pppd peers file running sstpc (the password in chap-secrets beside it)", out + log_lines(err))
+
+            # The server restarts: the engine connects again by itself.
+            process = subprocess.Popen(ENGINE[:1] + ["exec"] + ENGINE[1:] + ["--log-network", "-", "--vpn", nm("office", BASE), "--cwd", "/tmp", "--", "sh", "-c",
+                                       f"wget -q -T 20 -O - http://{OWN}:{WEB}/; echo first=$?; echo first-done >&2; sleep 8;"
+                                       f" wget -q -T 60 -O - http://{OWN}:{WEB}/; echo second=$?"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            seen = []
+            for line in process.stderr:
+                seen.append(line)
+                if "first-done" in line:
+                    break
+            server.stop()
+            server.start()
+            out, rest = process.communicate(timeout=180)
+            err = "".join(seen) + rest
+            check("first=0" in out and "second=0" in out and "connecting again" in err, "the server restarts: the engine connects again", out + log_lines(err))
+
+            # On exit the engine ends PPP and the call: the server lets the session go at once.
+            before = server.logged()
+            code, out, err = sstp_guest("true", "--vpn", nm("office", BASE))
+            time.sleep(1)
+            log = server.logged()[len(before):]
+            check("Session deleted" in log and "PPP session is disconnected" in log, "on exit the server hears the call end", log[-1500:])
+        if want("l2tp"):
+            l2tp_cases(server)
+    finally:
+        if server:
+            server.stop()
+            shutil.rmtree(server.dir, ignore_errors=True)
+        shutil.rmtree(sw, ignore_errors=True)
+
+# --- OpenConnect, against ocserv ----------------------------------------------------------------
+# ocserv as the distribution packages it (tests/vpn/get-ocserv.sh unpacks it), unprivileged:
+# tests/vpn/tunshim.c gives it its tun device and a uid of 0 (it will not start otherwise; with
+# run-as-user this user it never acts as root), wgpeer -tunfd puts the services (10.66.0.1) behind.
+OCSERV_ROOT = CACHE / "debs/oc/root"
+if not want("openconnect"):
+    pass
+elif not (OCSERV_ROOT / "usr/sbin/ocserv").exists() or not compiler:
+    print(f"skip OpenConnect: no ocserv in {OCSERV_ROOT} (tests/vpn/get-ocserv.sh unpacks it) or no C compiler")
+else:
+    import datetime
+    import getpass
+    import grp
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    import ipaddress
+
+    cw = Path(tempfile.mkdtemp(prefix="collabo-oc-"))
+    subprocess.run([compiler, "-shared", "-fPIC", "-O2", "-o", str(cw / "tunshim.so"), str(ROOT / "tests/vpn/tunshim.c"), "-ldl"], check=True)
+    oc_now = datetime.datetime.now(datetime.timezone.utc)
+    OC_LIBS = str(OCSERV_ROOT / "usr/lib/x86_64-linux-gnu")
+
+    def oc_name(cn):
+        return x509.Name([x509.NameAttribute(NameOID.ORGANIZATION_NAME, "collaboCore test"), x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+    def oc_ca(cn):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cert = (x509.CertificateBuilder().subject_name(oc_name(cn)).issuer_name(oc_name(cn)).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(oc_now - datetime.timedelta(days=1)).not_valid_after(oc_now + datetime.timedelta(days=30))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+                .sign(key, hashes.SHA256()))
+        return key, cert
+
+    def oc_leaf(ca, cn, server):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        builder = (x509.CertificateBuilder().subject_name(oc_name(cn)).issuer_name(ca[1].subject).public_key(key.public_key())
+                   .serial_number(x509.random_serial_number()).not_valid_before(oc_now - datetime.timedelta(days=1)).not_valid_after(oc_now + datetime.timedelta(days=30))
+                   .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH if server else ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False))
+        if server:
+            builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+        return key, builder.sign(ca[0], hashes.SHA256())
+
+    def oc_pem(cert):
+        return cert.public_bytes(serialization.Encoding.PEM).decode()
+
+    def oc_key(key):
+        return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+
+    OC_CA = oc_ca("OpenConnect Test CA")
+    OC_OTHER = oc_ca("Another CA")
+    OC_SERVER = oc_leaf(OC_CA, "localhost", True)
+    OC_CLIENT = oc_leaf(OC_CA, "carol", False)
+    for name, text in (("ca.pem", oc_pem(OC_CA[1])), ("other-ca.pem", oc_pem(OC_OTHER[1])), ("server.pem", oc_pem(OC_SERVER[1])), ("server.key", oc_key(OC_SERVER[0])),
+                       ("carol.pem", oc_pem(OC_CLIENT[1])), ("carol.key", oc_key(OC_CLIENT[0]))):
+        (cw / name).write_text(text)
+    spki = OC_SERVER[1].public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    OC_PIN = "pin-sha256:" + base64.b64encode(hashlib.sha256(spki).digest()).decode()
+    OC_SHA1 = "sha1:" + hashlib.sha1(OC_SERVER[1].public_bytes(serialization.Encoding.DER)).hexdigest()
+    done = subprocess.run([str(OCSERV_ROOT / "usr/bin/ocpasswd"), "-c", str(cw / "ocpasswd"), "alice"], input="secret\nsecret\n",
+                          capture_output=True, text=True, env=dict(os.environ, LD_LIBRARY_PATH=OC_LIBS))
+    if done.returncode != 0:
+        raise RuntimeError("ocpasswd: " + done.stderr)
+    OC_PORT = free_udp_port()
+
+    class OcServer:
+        """ocserv on 127.0.0.1:OC_PORT (TCP; no UDP: no DTLS), the pool 10.66.10.0/24, the route 10.66.0.0/16."""
+
+        def __init__(self, extra=""):
+            self.extra = extra
+            self.processes = []
+
+        def start(self):
+            for old in cw.glob("ocserv.sock*"):
+                old.unlink()
+            (cw / "ocserv.conf").write_text(
+                f'auth = "plain[passwd={cw / "ocpasswd"}]"\nenable-auth = "certificate"\ntcp-port = {OC_PORT}\nsocket-file = {cw / "ocserv.sock"}\n'
+                f"pid-file = {cw / 'ocserv.pid'}\nserver-cert = {cw / 'server.pem'}\nserver-key = {cw / 'server.key'}\nca-cert = {cw / 'ca.pem'}\n"
+                f"cert-user-oid = 2.5.4.3\nrun-as-user = {getpass.getuser()}\nrun-as-group = {grp.getgrgid(os.getgid()).gr_name}\n"
+                "isolate-workers = false\nmax-clients = 16\nmax-same-clients = 4\nkeepalive = 32400\ndpd = 90\nmobile-dpd = 1800\ntry-mtu-discovery = false\n"
+                'tls-priorities = "NORMAL:%SERVER_PRECEDENCE:%COMPAT:-VERS-SSL3.0"\nauth-timeout = 240\nmin-reauth-time = 1\nmax-ban-score = 0\n'
+                "cookie-timeout = 300\ndeny-roaming = false\nrekey-time = 172800\nrekey-method = ssl\nuse-occtl = false\ndevice = vpns\npredictable-ips = true\n"
+                "default-domain = vpn.test\nipv4-network = 10.66.10.0\nipv4-netmask = 255.255.255.0\ndns = 10.66.0.1\nroute = 10.66.0.0/255.255.0.0\n"
+                f"ping-leases = false\ncisco-client-compat = true\ndtls-legacy = true\n{self.extra}\n")
+            a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            stack = subprocess.Popen([str(peer_binary), "-tunfd", str(a.fileno()), "-addr", "10.66.0.1"], pass_fds=[a.fileno()],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            stack.stdout.readline()
+            env = dict(os.environ, LD_LIBRARY_PATH=OC_LIBS, LD_PRELOAD=str(cw / "tunshim.so"), COLLABO_TUN_FD=str(b.fileno()), COLLABO_FAKE_ROOT="1")
+            self.log = open(cw / "ocserv.log", "a")
+            server = subprocess.Popen([str(OCSERV_ROOT / "usr/sbin/ocserv"), "-f", "-d", "2", "-c", str(cw / "ocserv.conf")], pass_fds=[b.fileno()], env=env,
+                                      stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
+            a.close()
+            b.close()
+            self.processes = [stack, server]
+            for _ in range(100):
+                time.sleep(0.1)
+                try:
+                    socket.create_connection(("127.0.0.1", OC_PORT), timeout=1).close()
+                    return self
+                except OSError:
+                    pass
+            raise RuntimeError("ocserv did not start:\n" + self.logged()[-2000:])
+
+        def stop(self):
+            for process in self.processes:
+                try:
+                    os.killpg(process.pid, 9)
+                except OSError:
+                    process.kill()
+                process.wait()
+            self.processes = []
+
+        def logged(self):
+            return (cw / "ocserv.log").read_text(errors="replace")
+
+    def oc_nm(name, vpn, secrets="form:main:username=alice\nform:main:password=secret\n"):
+        path = cw / f"{name}.nmconnection"
+        path.write_text(f"[connection]\nid={name}\nuuid=8a4b0f4e-0000-4000-8000-000000000003\ntype=vpn\n\n[vpn]\nservice-type=org.freedesktop.NetworkManager.openconnect\n"
+                        f"protocol=anyconnect\ngateway=localhost:{OC_PORT}\n{vpn}\n[vpn-secrets]\n{secrets}\n[ipv4]\nmethod=auto\n")
+        return str(path)
+
+    def oc_guest(script, *options, env=None, timeout=300):
+        run = subprocess.run(ENGINE[:1] + ["exec"] + ENGINE[1:] + ["--log-network", "-", *options, "--cwd", "/tmp", "--", "sh", "-c", script],
+                             capture_output=True, timeout=timeout, env=dict(os.environ, **(env or {})))
+        return run.returncode, run.stdout.decode(errors="replace"), run.stderr.decode(errors="replace")
+
+    OC_BASICS = ("wget -q -T 15 -O - http://10.66.0.1/; echo wget=$?; wget -q -T 15 -O - http://web.vpn.test/; echo name=$?;"
+                 " wget -q -T 60 -O /tmp/big 'http://10.66.0.1/bytes?n=4000000'; md5sum /tmp/big; ping -c 1 -W 3 10.66.0.1; echo ping=$?;"
+                 " wget -q -T 10 -O - http://1.1.1.1/; echo outside=$?")
+    OC_BIG = hashlib.md5(bytes(i % 251 for i in range(4_000_000))).hexdigest()
+    OC_FETCH = "wget -q -T 20 -O - http://10.66.0.1/; echo wget=$?"
+    CA_LINE = f"cacert={cw / 'ca.pem'}\n"
+    oc = None
+    try:
+        oc = OcServer().start()
+
+        # NetworkManager-openconnect's profile with its saved form fields: the XML login (username,
+        # then password), CONNECT, CSTP; the split route, the pushed DNS.
+        code, out, err = oc_guest(OC_BASICS, "--vpn", oc_nm("office", CA_LINE))
+        check("hello from wireguard-go, you are 10.66.10." in out and "\nwget=0" in out and "\nname=0" in out and f"{OC_BIG}  /tmp/big" in out and "ping=0" in out,
+              "OpenConnect (NetworkManager profile, the login's saved fields): by address, by the pushed DNS, 4 MB, ping", out + log_lines(err) + oc.logged()[-1500:])
+        check("outside=1" in out and "1.1.1.1 is outside the VPN" in err, "an address outside the server's split route is refused", log_lines(err, "1.1.1.1"))
+        log = oc.logged()
+        check("main[alice]" in log and "user logged in" in log and "received BYE packet" in log, "the server logged alice in, and heard the BYE on exit", log[-1500:])
+
+        # A wrong password: refused, stopped.
+        code, out, err = oc_guest(OC_FETCH, "--vpn", oc_nm("wrong", CA_LINE, "form:main:username=alice\nform:main:password=wrong\n"))
+        check("wget=1" in out and "password was refused" in err and "connecting again" not in err, "a wrong password: refused, and the engine stops", out + log_lines(err))
+
+        # The server's certificate: another CA refused; a pin (public key, or the certificate's
+        # SHA-1) taken without the CA.
+        code, out, err = oc_guest(OC_FETCH, "--vpn", oc_nm("otherca", f"cacert={cw / 'other-ca.pem'}\n"))
+        check("wget=1" in out and "invalid peer certificate" in err, "a server certificate from another CA is refused", out + log_lines(err))
+        for pin in (OC_PIN, OC_SHA1):
+            code, out, err = oc_guest(OC_FETCH, "--vpn", oc_nm("pinned", f"cacert={cw / 'other-ca.pem'}\n", f"form:main:username=alice\nform:main:password=secret\ngwcert={pin}\n"))
+            check("wget=0" in out, f"the server certificate pinned (gwcert {pin.split(':')[0]}), the CA aside", out + log_lines(err))
+
+        # A client certificate (authtype cert): ocserv's certificate login, no password.
+        code, out, err = oc_guest(OC_FETCH, "--vpn", oc_nm("cert", CA_LINE + f"authtype=cert\nusercert={cw / 'carol.pem'}\nuserkey={cw / 'carol.key'}\n", ""))
+        check("wget=0" in out and "main[carol]" in oc.logged(), "a client certificate: logged in as its CN, no password", out + log_lines(err) + oc.logged()[-1200:])
+
+        # Cisco's AnyConnect profile and Apple's: the credentials from the launcher, the CA from
+        # COLLABO_CORE_CA_FILE.
+        (cw / "office.xml").write_text(f'<?xml version="1.0" encoding="UTF-8"?>\n<AnyConnectProfile xmlns="http://schemas.xmlsoap.org/encoding/">\n'
+                                       f"<ClientInitialization><UseStartBeforeLogon>false</UseStartBeforeLogon></ClientInitialization>\n"
+                                       f"<ServerList><HostEntry><HostName>Office</HostName><HostAddress>localhost:{OC_PORT}</HostAddress></HostEntry></ServerList>\n</AnyConnectProfile>\n")
+        code, out, err = oc_guest(OC_FETCH, "--vpn", str(cw / "office.xml"), "--vpn-user", "alice", "--vpn-password", "secret", env={"COLLABO_CORE_CA_FILE": str(cw / "ca.pem")})
+        check("wget=0" in out, "a Cisco AnyConnect profile (--vpn-user, --vpn-password)", out + log_lines(err))
+        (cw / "office.mobileconfig").write_text(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>PayloadContent</key><array><dict>"
+            "<key>PayloadType</key><string>com.apple.vpn.managed</string><key>VPNType</key><string>VPN</string><key>VPNSubType</key><string>com.cisco.anyconnect</string>"
+            f"<key>VPN</key><dict><key>RemoteAddress</key><string>localhost:{OC_PORT}</string><key>AuthName</key><string>alice</string>"
+            "<key>AuthPassword</key><string>secret</string><key>AuthenticationMethod</key><string>Password</string></dict></dict></array>"
+            "<key>PayloadType</key><string>Configuration</string></dict></plist>\n")
+        code, out, err = oc_guest(OC_FETCH, "--vpn", str(cw / "office.mobileconfig"), env={"COLLABO_CORE_CA_FILE": str(cw / "ca.pem")})
+        check("wget=0" in out, "an Apple .mobileconfig (VPNSubType com.cisco.anyconnect)", out + log_lines(err))
+
+        # The server restarts: its new instance refuses the old cookie, the engine logs in again.
+        process = subprocess.Popen(ENGINE[:1] + ["exec"] + ENGINE[1:] + ["--log-network", "-", "--vpn", oc_nm("office", CA_LINE), "--cwd", "/tmp", "--", "sh", "-c",
+                                   f"{OC_FETCH}; echo first-done >&2; sleep 8; wget -q -T 60 -O - http://10.66.0.1/; echo second=$?"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        seen = []
+        for line in process.stderr:
+            seen.append(line)
+            if "first-done" in line:
+                break
+        oc.stop()
+        oc.start()
+        out, rest = process.communicate(timeout=240)
+        err = "".join(seen) + rest
+        check("wget=0" in out and "second=0" in out and "connecting again" in err, "the server restarts: the engine connects (and logs in) again", out + log_lines(err))
+
+        # Rekeying as a new tunnel (X-CSTP-Rekey-Method new-tunnel): CONNECT again with the cookie.
+        oc.stop()
+        oc = OcServer("rekey-time = 20\nrekey-method = new-tunnel\n").start()
+        code, out, err = oc_guest(f"{OC_FETCH}; sleep 30; wget -q -T 30 -O - http://10.66.0.1/; echo again=$?", "--vpn", oc_nm("office", CA_LINE))
+        check("wget=0" in out and "again=0" in out and "rekeying (a new tunnel)" in err, "a rekey: a new tunnel with the same cookie, the traffic going on", out + log_lines(err))
+    finally:
+        if oc:
+            oc.stop()
+        shutil.rmtree(cw, ignore_errors=True)
 
 print("PASS" if failures == 0 else f"{failures} FAILED")
 sys.exit(1 if failures else 0)

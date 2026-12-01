@@ -14,6 +14,9 @@
 //!     URL, as a Telegram bot's token does): the guest's settings get a placeholder instead, and
 //!     the host puts the key in its place in the URLs of https requests to that service's host
 //!   * lets the guest set the request headers the description names (`extraAllowedHeaders`)
+//!   * writes the description itself (`<name>.json` as it is, with its `name`) to
+//!     /etc/collabo/addon-info/<name>.json, for the programs in the guest that tell what is on (the
+//!     agent's system prompt); not beside the settings, where every file stands for an add-on's own
 //!
 //! `<name>.json`:
 //!   {"name", "description", "extraAllowedHeaders": [...],
@@ -75,7 +78,7 @@ pub fn resolve(dir: Option<&Path>, requested: Option<&Value>) -> Result<Resolved
     let dir = dir.ok_or("this runtime has no add-ons (no --addon-dir)")?;
 
     let mut resolved = Resolved::default();
-    let mut settings_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for (name, mut settings) in requested {
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || name.is_empty() {
             return Err(format!("addons: \"{name}\" is not an add-on name"));
@@ -103,12 +106,17 @@ pub fn resolve(dir: Option<&Path>, requested: Option<&Value>) -> Result<Resolved
         resolved.secrets.extend(url_secrets(&name, &meta, &mut settings)?);
         resolved.layers.push(crate::image_fs::Layer::File(image));
         let text = serde_json::to_vec_pretty(&Value::Object(settings)).expect("settings serialize");
-        settings_files.push((format!("etc/collabo/addons/{name}.json"), text));
+        files.push((format!("etc/collabo/addons/{name}.json"), text));
+        let mut info = meta;
+        info.entry("name").or_insert_with(|| json!(name));
+        let text = serde_json::to_vec_pretty(&Value::Object(info)).expect("description serializes");
+        files.push((format!("etc/collabo/addon-info/{name}.json"), text));
         resolved.names.push(name);
     }
 
-    let mut entries: Vec<(&str, Option<&[u8]>)> = vec![("etc", None), ("etc/collabo", None), ("etc/collabo/addons", None)];
-    entries.extend(settings_files.iter().map(|(path, data)| (path.as_str(), Some(data.as_slice()))));
+    let mut entries: Vec<(&str, Option<&[u8]>)> =
+        vec![("etc", None), ("etc/collabo", None), ("etc/collabo/addons", None), ("etc/collabo/addon-info", None)];
+    entries.extend(files.iter().map(|(path, data)| (path.as_str(), Some(data.as_slice()))));
     resolved.layers.push(crate::image_fs::Layer::Bytes(crate::protocol::cpio_overlay(&entries)));
     Ok(resolved)
 }
@@ -274,6 +282,33 @@ mod tests {
         let settings: Map<String, Value> =
             serde_json::from_value(json!({"provider": "openai", "baseUrl": "http://localhost:11434/v1"})).unwrap();
         assert!(api_key_secret("x", &meta(), &settings, "k").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_description_goes_to_the_guest_beside_the_settings() {
+        let dir = std::env::temp_dir().join(format!("collabo-addons-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tool.cpio"), b"").unwrap();
+        std::fs::write(dir.join("tool.json"), br#"{"description": "tool: does things"}"#).unwrap();
+        std::fs::write(dir.join("bare.cpio"), b"").unwrap();
+        let resolved = resolve(Some(&dir), Some(&json!({"tool": {"mode": "fast"}, "bare": true}))).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let Some(crate::image_fs::Layer::Bytes(overlay)) = resolved.layers.last() else { panic!("no settings overlay") };
+        // The newc entries: name, then data, each padded to 4 bytes.
+        let mut files = std::collections::BTreeMap::new();
+        let mut at = 0;
+        while at + 110 <= overlay.len() {
+            let field = |i: usize| usize::from_str_radix(std::str::from_utf8(&overlay[at + 6 + i * 8..at + 14 + i * 8]).unwrap(), 16).unwrap();
+            let (size, name_len) = (field(6), field(11));
+            let name = std::str::from_utf8(&overlay[at + 110..at + 110 + name_len - 1]).unwrap().to_string();
+            let data = (at + 110 + name_len + 3) & !3;
+            files.insert(name, overlay[data..data + size].to_vec());
+            at = (data + size + 3) & !3;
+        }
+        let read = |path: &str| serde_json::from_slice::<Value>(&files[path]).unwrap();
+        assert_eq!(read("etc/collabo/addons/tool.json"), json!({"mode": "fast"}));
+        assert_eq!(read("etc/collabo/addon-info/tool.json"), json!({"name": "tool", "description": "tool: does things"}));
+        assert_eq!(read("etc/collabo/addon-info/bare.json"), json!({"name": "bare"}));
     }
 
     #[test]

@@ -819,8 +819,10 @@ mod tests {
         let b_link = Link::new(None);
         let to_a = Mutex::new(to_a);
         let to_b = Mutex::new(to_b);
-        let a = Device::start(config::parse(&a_text).unwrap(), &settings, a_link.clone(), Arc::new(move |p| to_a.lock().unwrap().send(p).unwrap())).unwrap();
+        // b first: a's first handshake initiation must find b's port open (else the next one
+        // comes 5 s later, REKEY_TIMEOUT, past this test's wait).
         let b = Device::start(config::parse(&b_text).unwrap(), &settings, b_link.clone(), Arc::new(move |p| to_b.lock().unwrap().send(p).unwrap())).unwrap();
+        let a = Device::start(config::parse(&a_text).unwrap(), &settings, a_link.clone(), Arc::new(move |p| to_a.lock().unwrap().send(p).unwrap())).unwrap();
         let (status, detail) = {
             a_link.wait(true, Instant::now() + Duration::from_secs(5));
             a_link.status()

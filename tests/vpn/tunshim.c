@@ -7,11 +7,12 @@
  * tun0). The interface ioctls a program then makes on an ordinary socket for that name (its MTU,
  * its flags, its index: strongSwan's tun_device.c) succeed without touching anything. Whatever is
  * at the other end of the pair (tests/vpn/wgpeer -tunfd) is the network behind the server. Run
- * openvpn with --ifconfig-noexec --route-noexec --disable-dco, charon with kernel-libipsec:
- * nothing else of the host's network is touched.
+ * openvpn with --ifconfig-noexec --route-noexec --disable-dco, charon with kernel-libipsec, ocserv
+ * with isolate-workers = false: nothing else of the host's network is touched.
  *
- * COLLABO_FAKE_ROOT=1 also makes geteuid() 0: strongSwan built without capability support takes
- * only root to have CAP_NET_ADMIN, which kernel-libipsec asks for (and needs for nothing here).
+ * COLLABO_FAKE_ROOT=1 also makes geteuid() and getuid() 0: strongSwan built without capability
+ * support takes only root to have CAP_NET_ADMIN, which kernel-libipsec asks for (and needs for
+ * nothing here); ocserv will not start but as root (and then, with no run-as-user, stays as it is).
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -32,6 +33,14 @@ uid_t geteuid(void) {
     static uid_t (*real)(void);
     if (getenv("COLLABO_FAKE_ROOT")) return 0;
     if (!real) real = dlsym(RTLD_NEXT, "geteuid");
+    return real();
+}
+
+/* (ocserv asks getuid() before it starts.) */
+uid_t getuid(void) {
+    static uid_t (*real)(void);
+    if (getenv("COLLABO_FAKE_ROOT")) return 0;
+    if (!real) real = dlsym(RTLD_NEXT, "getuid");
     return real();
 }
 

@@ -99,9 +99,21 @@ still decides what may go, and nothing goes around the tunnel):
                             one (strongSwan's swanctl.conf: connections { ... } with
                             secrets { ... }, ipsec.conf with ipsec.secrets beside it, or a
                             .sswan / .mobileconfig profile; a pre-shared key, certificates,
-                            EAP-MSCHAPv2, EAP-TLS, PEAP or EAP-TTLS; ESP in UDP). Names
+                            EAP-MSCHAPv2, EAP-TLS, PEAP or EAP-TTLS; ESP in UDP), or an
+                            SSTP one (PPP in TLS: a NetworkManager .nmconnection, a Windows
+                            rasphone.pbk entry or VPNv2 ProfileXML, a pppd peers file running
+                            sstpc; MS-CHAPv2, CHAP, PAP or EAP-TLS), or an L2TP/IPsec one
+                            (IKEv1 with a pre-shared key, ESP in UDP, L2TP, PPP: those
+                            profiles, Apple's .mobileconfig, xl2tpd.conf with ipsec.conf and
+                            ipsec.secrets beside it), or an OpenConnect one (Cisco
+                            AnyConnect's SSL VPN: a NetworkManager .nmconnection, an
+                            AnyConnect profile .xml, Apple's .mobileconfig). Other programs'
+                            profiles of these are taken too: NetworkManager's .nmconnection
+                            (WireGuard, OpenVPN, strongSwan), Windows' rasphone.pbk and
+                            ProfileXML (IKEv2), Apple's (WireGuard, OpenVPN Connect), ChromeOS'
+                            .onc (OpenVPN, IKEv2, L2TP/IPsec, WireGuard). Names
                             are asked of the tunnel's DNS servers (DNS =, the pushed
-                            dhcp-option DNS, the IKE server's) through it, and an address
+                            dhcp-option DNS, the IKE server's, IPCP's, X-CSTP-DNS) through it, and an address
                             outside what it carries (AllowedIPs, the pushed routes and
                             redirect-gateway, the server's traffic selectors) is refused. Only
                             this computer's own services (--allow-loopback) are still reached
@@ -110,10 +122,13 @@ still decides what may go, and nothing goes around the tunnel):
   --vpn-dns IP              a DNS server to ask through the tunnel instead of the
                             configuration's own (repeatable)
   --vpn-user NAME           the user name for a server that asks (OpenVPN's auth-user-pass
-                            without a file; IKEv2's EAP identity)
+                            without a file; IKEv2's EAP identity; PPP's, which Windows'
+                            profiles do not hold)
   --vpn-password TEXT       its password, also a profile's PKCS#12 one (never logged;
                             launcher.conf can take it from the environment: vpn-password =
                             ${VPN_PASSWORD})
+  --vpn-psk TEXT            the IPsec pre-shared key, for a profile that does not hold it
+                            (Windows keeps L2TP's apart; never logged)
 
 Logs (none by default; FILE is appended to, each line after its UTC time; - is stderr):
   --log-network FILE        the network log: every request the guest makes ([network])
@@ -172,7 +187,7 @@ const TAKES_VALUE: &[&str] = &[
     "--python-image", "--tools-image", "--addon-dir", "--addon", "--addon-config", "--gui-config", "--kernel",
     "--initramfs", "--cpus", "--mount", "--allow", "--deny", "--private-networks", "--secret", "--allow-header", "--cwd", "--arg",
     "--log-network", "--log-exec", "--log-file", "--log-exec-kinds", "--log-max-size", "--log-rotate", "--serial",
-    "--vpn", "--vpn-dns", "--vpn-user", "--vpn-password",
+    "--vpn", "--vpn-dns", "--vpn-user", "--vpn-password", "--vpn-psk",
 ];
 
 /// Bytes of a URL a network log line keeps.
@@ -587,6 +602,7 @@ fn main() -> Result<()> {
     let mut vpn_dns: Vec<std::net::IpAddr> = Vec::new();
     let mut vpn_user: Option<String> = None;
     let mut vpn_password: Option<String> = None;
+    let mut vpn_psk: Option<String> = None;
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if wants_help(&argv) {
@@ -670,6 +686,7 @@ fn main() -> Result<()> {
             "--vpn" => vpn_file = Some(argv.next().context("--vpn needs a configuration file (wg0.conf)")?),
             "--vpn-user" => vpn_user = Some(argv.next().context("--vpn-user needs a user name")?),
             "--vpn-password" => vpn_password = Some(argv.next().context("--vpn-password needs the password")?),
+            "--vpn-psk" => vpn_psk = Some(argv.next().context("--vpn-psk needs the pre-shared key")?),
             "--vpn-dns" => {
                 let server = argv.next().context("--vpn-dns needs an IP address")?;
                 vpn_dns.push(server.parse().with_context(|| format!("--vpn-dns {server}: not an IP address"))?);
@@ -774,6 +791,7 @@ fn main() -> Result<()> {
             settings.dns = vpn_dns;
             settings.username = vpn_user;
             settings.password = vpn_password;
+            settings.psk = vpn_psk;
             let log = request_log.clone();
             let label = settings.label();
             let observer: vpn::Observer = Arc::new(move |event: vpn::Event| {
