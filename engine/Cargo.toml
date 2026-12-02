@@ -1,6 +1,6 @@
 [package]
 name = "collabo-core-engine"
-version = "0.2.20"
+version = "0.2.21"
 edition = "2021"
 description = "collaboCore sandbox engine: runs the WebAssembly Linux kernel with wasmtime"
 license = "MIT"
@@ -49,12 +49,13 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 
 # The host side of the guest's ping (icmp.rs): an ICMP datagram socket, or IcmpSendEcho; the host
 # terminal in raw mode (main.rs): termios, or the console modes; the serial ports lent to the guest
-# (serial.rs): termios and modem ioctls, or the COM port functions and the registry's list.
+# (serial.rs): termios and modem ioctls, or the COM port functions and the registry's list; the
+# DNS servers the guest's resolver asks (dns.rs): resolv.conf, or the network adapters' list.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_System_Console", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_IO"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_IO"] }
 
 # wasmtime with engine/patches/wasmtime-37.0.3-*.patch applied (a trap in a program that has
 # loaded libraries aborted the engine; the warnings it gave here, fixed): engine/crates, made by

@@ -5,6 +5,7 @@ mod addons;
 mod agent;
 mod console;
 mod devicetree;
+mod dns;
 mod dylink;
 mod egress;
 mod fs;

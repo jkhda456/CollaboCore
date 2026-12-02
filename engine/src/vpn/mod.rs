@@ -604,7 +604,39 @@ impl Vpn {
 
     /// A name's addresses, from the tunnel's DNS servers (IPv4 only unless `ipv6`).
     pub fn resolve(&self, name: &str, ipv6: bool) -> io::Result<Vec<IpAddr>> {
-        let addressing = self.addressing(Instant::now() + WAIT_FOR_TUNNEL)?;
+        let (addressing, servers) = self.dns(Instant::now() + WAIT_FOR_TUNNEL)?;
+        let ipv6 = ipv6 && addressing.addresses.iter().any(|address| address.address.is_ipv6());
+        self.resolver.resolve(&self.netstack, &servers, &addressing.search, name, ipv6).map_err(|error| match self.link.status().0 {
+            Status::Up => error,
+            _ if error.kind() == io::ErrorKind::TimedOut || error.to_string().contains("timed out") => {
+                io::Error::new(io::ErrorKind::TimedOut, format!("{error} ({})", self.link.why_not()))
+            }
+            _ => error,
+        })
+    }
+
+    /// The DNS servers names are asked of (--vpn-dns's, else the tunnel's), each one checked to
+    /// be inside the tunnel.
+    pub fn dns_servers(&self) -> io::Result<Vec<IpAddr>> {
+        self.dns(Instant::now() + WAIT_FOR_TUNNEL).map(|(_, servers)| servers)
+    }
+
+    /// One DNS question to `to` through the tunnel (over UDP) and the datagram that answers it,
+    /// by `deadline`: the guest's questions to its resolver that are not for addresses, and
+    /// those it puts to a server of its own choosing.
+    pub fn dns_exchange(&self, to: SocketAddr, query: &[u8], deadline: Instant) -> io::Result<Vec<u8>> {
+        let addressing = self.addressing(Instant::now() + WAIT_FOR_TUNNEL.min(deadline.saturating_duration_since(Instant::now())))?;
+        self.route(&addressing, to.ip())?;
+        let parsed = crate::dns::Message::parse(query).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
+        let reply = self.netstack.exchange(to, query.to_vec(), deadline)?;
+        match parsed.answered_by(&reply) {
+            true => Ok(reply),
+            false => Err(io::Error::new(io::ErrorKind::InvalidData, format!("{to} sent something that does not answer the question"))),
+        }
+    }
+
+    fn dns(&self, deadline: Instant) -> io::Result<(Addressing, Vec<IpAddr>)> {
+        let addressing = self.addressing(deadline)?;
         let servers: Vec<IpAddr> = if self.resolver.servers.is_empty() { addressing.dns.clone() } else { self.resolver.servers.clone() };
         if servers.is_empty() {
             let hint = match self.kind {
@@ -619,14 +651,7 @@ impl Vpn {
         for server in &servers {
             self.route(&addressing, *server).map_err(|e| io::Error::new(e.kind(), format!("the DNS server {e}")))?;
         }
-        let ipv6 = ipv6 && addressing.addresses.iter().any(|address| address.address.is_ipv6());
-        self.resolver.resolve(&self.netstack, &servers, &addressing.search, name, ipv6).map_err(|error| match self.link.status().0 {
-            Status::Up => error,
-            _ if error.kind() == io::ErrorKind::TimedOut || error.to_string().contains("timed out") => {
-                io::Error::new(io::ErrorKind::TimedOut, format!("{error} ({})", self.link.why_not()))
-            }
-            _ => error,
-        })
+        Ok((addressing, servers))
     }
 
     /// One echo request through the tunnel: its round trip, or None without a reply.

@@ -18,6 +18,9 @@
 #   smbclient 4.25  Samba's SMB/CIFS client: SMB1, SMB2 and SMB3 (signing, encryption; QUIC is in
 #                   it too), NTLMSSP logins (Heimdal's Kerberos is in it), DCE/RPC (share lists),
 #                   tar (libarchive), over GnuTLS 3.8 (Samba's crypto); build-samba.sh says how
+#   bind      9.20  BIND's DNS tools: dig, host, nslookup, delv, nsupdate, mdig (one program, the
+#                   others links to it), with DNS over TLS and HTTPS (dig +tls, +https), DNSSEC
+#                   validation (delv), over libuv, liburcu, nghttp2; build-bind.sh says how
 #   gui             the display for GUI programs: `gui` (server and command line, Rust),
 #                   libcollabo-gui and gui-demo (C); our own, in gui/ (gui/README.md)
 #   rust            our Rust reimplementations, in rust/ (rust/README.md): xz, zstd, lz4, 7z and
@@ -31,7 +34,7 @@
 # patches; distro has no screen or Subversion, so their patches are ours (patches/screen-nofork.patch,
 # patches/apr-wasm.patch), and file's fork is ours to replace (patches/file-nofork.patch). OpenSSL, zlib, ncurses and SQLite are the static libraries
 # python/build-deps.sh builds (python/deps), so the python step comes first. Stages skip when their output exists; FORCE=stage[,stage] redoes
-# them.   stages: curl dropbear git screen openssl sqlite file column perl svn smbclient gui rust ripgrep cpio (gui and rust always run: cargo
+# them.   stages: curl dropbear git screen openssl sqlite file column perl svn smbclient bind gui rust ripgrep cpio (gui and rust always run: cargo
 # and the compiles are incremental)
 set -euo pipefail
 
@@ -416,6 +419,13 @@ if stage smbclient "$STAGE/usr/bin/smbclient"; then
     bash "$N/build-samba.sh"
 fi
 
+STEP=bind  # BIND's tools, what they need in build/bind-deps; build-bind.sh has the steps and their
+           # reasons (liburcu and libuv for WebAssembly, static libraries, one program)
+if stage bind "$STAGE/usr/bin/dig"; then
+  STAGE="$STAGE" FORCE="$([[ "$FORCE" == *",bind,"* ]] && echo urcu,libuv,nghttp2,bind-src,bind-configure || true)" \
+    bash "$N/build-bind.sh"
+fi
+
 STEP=gui
 echo "== gui"
 STAGE="$STAGE" bash "$N/gui/build.sh"
@@ -471,6 +481,8 @@ echo "== cpio"   # always: packing takes a second
     $(for p in $SVN_PROGRAMS; do [[ $p == svn ]] || echo "--link usr/bin/$p=svn"; done) \
     --file usr/bin/smbclient="$STAGE/usr/bin/smbclient" \
     --dir var/lock/samba --dir var/cache/samba --dir var/lib/samba \
+    --file usr/bin/dig="$STAGE/usr/bin/dig" \
+    $(for n in host nslookup delv nsupdate mdig; do echo "--link usr/bin/$n=dig"; done) \
     --tree usr/share/terminfo="$DEPS/share/terminfo" \
     --file etc/ssl/cert.pem="$CACERT" \
     --etc "$N/etc"

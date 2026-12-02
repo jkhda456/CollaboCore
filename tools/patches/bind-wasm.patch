@@ -1,0 +1,28 @@
+BIND 9.20 for collaboCore's guest (WebAssembly Linux, musl): its libraries static (the tools are
+one program; configure otherwise refuses), ...
+
+diff -ruN a/configure b/configure
+--- a/configure	2026-12-02 13:27:11.164979031 +0000
++++ b/configure	2026-12-02 13:27:11.191912738 +0000
+@@ -17743,7 +17743,7 @@
+ DLOPEN_LIBS="$lt_cv_dlopen_libs"
+ 
+ 
+-if test "$enable_static" != "no" && test "$enable_developer" != "yes"
++if test "$enable_static" != "no" && test "$enable_developer" != "yes" && test "$host_cpu" != "wasm32"
+ then :
+   as_fn_error $? "Static linking is not supported as it disables dlopen() and certain security features (e.g. RELRO, ASLR)" "$LINENO" 5
+ fi
+diff -ruN a/configure.ac b/configure.ac
+--- a/configure.ac	2026-12-02 13:27:11.165753493 +0000
++++ b/configure.ac	2026-12-02 13:27:11.188842944 +0000
+@@ -111,7 +111,8 @@
+ DLOPEN_LIBS="$lt_cv_dlopen_libs"
+ AC_SUBST(DLOPEN_LIBS)
+ 
+-AS_IF([test "$enable_static" != "no" && test "$enable_developer" != "yes"],
++# collaboCore: the guest (WebAssembly) links its tools statically, BIND's as one program.
++AS_IF([test "$enable_static" != "no" && test "$enable_developer" != "yes" && test "$host_cpu" != "wasm32"],
+       [AC_MSG_ERROR([Static linking is not supported as it disables dlopen() and certain security features (e.g. RELRO, ASLR)])])
+ 
+ 

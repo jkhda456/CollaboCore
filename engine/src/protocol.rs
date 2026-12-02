@@ -522,9 +522,15 @@ impl Server {
                     let mut fields = Map::new();
                     fields.insert("via".into(), json!("net"));
                     match event {
-                        net::Event::Dns { host, addresses, blocked, reason } => {
+                        net::Event::Dns { host, addresses, blocked, reason, record, server } => {
                             fields.insert("kind".into(), json!("dns"));
                             fields.insert("host".into(), json!(host));
+                            if record != "A" {
+                                fields.insert("type".into(), json!(record));
+                            }
+                            if let Some(server) = server {
+                                fields.insert("server".into(), json!(server));
+                            }
                             if !addresses.is_empty() {
                                 fields.insert("addresses".into(), json!(addresses));
                             }

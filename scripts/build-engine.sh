@@ -163,6 +163,8 @@ if [[ -f "$ROOT/tools/out/tools.cpio" ]]; then
   # smbclient: Samba, the copies it builds (Heimdal, popt, ngtcp2, QUIC), GnuTLS and what is under
   # it, libarchive, as tools/build-samba.sh left them
   for file in "$B"/smbclient/licenses/*; do [[ -f "$file" ]] && cp "$file" "$OUT/licenses/"; done
+  # BIND's tools: BIND, libuv, liburcu, nghttp2, as tools/build-bind.sh left them
+  for file in "$B"/bind/licenses/*; do [[ -f "$file" ]] && cp "$file" "$OUT/licenses/"; done
   for file in "$B"/gui/licenses/*; do [[ -f "$file" ]] && cp "$file" "$OUT/licenses/"; done
   # The openssl command is OpenSSL's (listed above); the Rust tools list their crates.
   for file in "$B"/rust/licenses/*; do [[ -f "$file" ]] && cp "$file" "$OUT/licenses/"; done

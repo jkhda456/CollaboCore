@@ -1,0 +1,167 @@
+liburcu for WebAssembly (collaboCore's wasm32 Linux guest): arch/wasm.h and uatomic/wasm.h, the
+generic definitions over the compiler's builtins (configure --enable-compiler-atomic-builtins), and
+installed with the other headers; the mmap allocator of the lock-free hash table left out (no
+mmap; a 32-bit architecture uses the order allocator). The guest's kernel has no membarrier:
+urcu-memb falls back to memory barriers on the read side by itself.
+
+diff -ruN a/include/Makefile.am b/include/Makefile.am
+--- a/include/Makefile.am	2026-12-02 13:20:34.234992863 +0000
++++ b/include/Makefile.am	2026-12-02 13:20:34.241452058 +0000
+@@ -18,6 +18,7 @@
+ 	urcu/arch/nios2.h \
+ 	urcu/arch/ppc.h \
+ 	urcu/arch/riscv.h \
++	urcu/arch/wasm.h \
+ 	urcu/arch/s390.h \
+ 	urcu/arch/sparc64.h \
+ 	urcu/arch/tile.h \
+@@ -81,6 +82,7 @@
+ 	urcu/uatomic/nios2.h \
+ 	urcu/uatomic/ppc.h \
+ 	urcu/uatomic/riscv.h \
++	urcu/uatomic/wasm.h \
+ 	urcu/uatomic/s390.h \
+ 	urcu/uatomic/sparc64.h \
+ 	urcu/uatomic/tile.h \
+diff -ruN a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in	2026-12-02 13:20:34.235020766 +0000
++++ b/include/Makefile.in	2026-12-02 13:20:34.243912623 +0000
+@@ -347,6 +347,7 @@
+ 	urcu/arch/nios2.h \
+ 	urcu/arch/ppc.h \
+ 	urcu/arch/riscv.h \
++	urcu/arch/wasm.h \
+ 	urcu/arch/s390.h \
+ 	urcu/arch/sparc64.h \
+ 	urcu/arch/tile.h \
+@@ -410,6 +411,7 @@
+ 	urcu/uatomic/nios2.h \
+ 	urcu/uatomic/ppc.h \
+ 	urcu/uatomic/riscv.h \
++	urcu/uatomic/wasm.h \
+ 	urcu/uatomic/s390.h \
+ 	urcu/uatomic/sparc64.h \
+ 	urcu/uatomic/tile.h \
+diff -ruN a/include/urcu/arch/wasm.h b/include/urcu/arch/wasm.h
+--- a/include/urcu/arch/wasm.h	1970-01-01 00:00:00.000000000 +0000
++++ b/include/urcu/arch/wasm.h	2026-12-02 13:20:21.560420092 +0000
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#ifndef _URCU_ARCH_WASM_H
++#define _URCU_ARCH_WASM_H
++
++/*
++ * arch/wasm.h: definitions for WebAssembly (wasm32 with the threads proposal: shared memory,
++ * sequentially consistent atomics and atomic.fence), as collaboCore's guest runs it on Linux.
++ * Nothing of its own: the generic definitions over the compiler's builtins.
++ */
++
++#include <urcu/compiler.h>
++#include <urcu/config.h>
++#include <urcu/syscall-compat.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <stdlib.h>
++#include <sys/time.h>
++
++/*
++ * On Linux, define the membarrier system call number if not yet available in
++ * the system headers.
++ */
++#if (defined(__linux__) && !defined(__NR_membarrier))
++#define __NR_membarrier		283
++#endif
++
++#ifdef __cplusplus
++}
++#endif
++
++#include <urcu/arch/generic.h>
++
++#endif /* _URCU_ARCH_WASM_H */
+diff -ruN a/include/urcu/arch.h b/include/urcu/arch.h
+--- a/include/urcu/arch.h	2026-12-02 13:20:09.062930334 +0000
++++ b/include/urcu/arch.h	2026-12-02 13:20:21.578931690 +0000
+@@ -157,6 +157,11 @@
+ #define URCU_ARCH_LOONGARCH 1
+ #include <urcu/arch/loongarch.h>
+ 
++#elif defined(__wasm__)
++
++#define URCU_ARCH_WASM 1
++#include <urcu/arch/wasm.h>
++
+ #else
+ #error "Cannot build: unrecognized architecture, see <urcu/arch.h>."
+ #endif
+diff -ruN a/include/urcu/uatomic/wasm.h b/include/urcu/uatomic/wasm.h
+--- a/include/urcu/uatomic/wasm.h	1970-01-01 00:00:00.000000000 +0000
++++ b/include/urcu/uatomic/wasm.h	2026-12-02 13:20:21.566420274 +0000
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#ifndef _URCU_ARCH_UATOMIC_WASM_H
++#define _URCU_ARCH_UATOMIC_WASM_H
++
++/*
++ * Atomics for WebAssembly: the generic ones (wasm has 8, 16, 32 and 64-bit atomic operations;
++ * a long is 32 bits on wasm32).
++ */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define UATOMIC_HAS_ATOMIC_BYTE
++#define UATOMIC_HAS_ATOMIC_SHORT
++#define UATOMIC_HAS_ATOMIC_INT
++#if (CAA_BITS_PER_LONG == 64)
++#define UATOMIC_HAS_ATOMIC_LLONG
++#endif
++
++#ifdef __cplusplus
++}
++#endif
++
++#include <urcu/uatomic/generic.h>
++
++#endif /* _URCU_ARCH_UATOMIC_WASM_H */
+diff -ruN a/include/urcu/uatomic.h b/include/urcu/uatomic.h
+--- a/include/urcu/uatomic.h	2026-12-02 13:20:09.062832658 +0000
++++ b/include/urcu/uatomic.h	2026-12-02 13:20:21.578979321 +0000
+@@ -97,6 +97,8 @@
+ #include <urcu/uatomic/riscv.h>
+ #elif defined(URCU_ARCH_LOONGARCH)
+ #include <urcu/uatomic/loongarch.h>
++#elif defined(URCU_ARCH_WASM)
++#include <urcu/uatomic/wasm.h>
+ #else
+ #error "Cannot build: unrecognized architecture, see <urcu/arch.h>."
+ #endif
+diff -ruN a/src/rculfhash-mm-mmap.c b/src/rculfhash-mm-mmap.c
+--- a/src/rculfhash-mm-mmap.c	2026-12-02 13:25:06.619583732 +0000
++++ b/src/rculfhash-mm-mmap.c	2026-12-02 13:25:06.632409848 +0000
+@@ -6,6 +6,13 @@
+  * mmap/reservation based memory management for Lock-Free RCU Hash Table
+  */
+ 
++/*
++ * WebAssembly has no mmap, and on a 32-bit architecture rculfhash.c's
++ * get_mm_type() never picks this allocator (the order allocator serves):
++ * nothing of it there.
++ */
++#ifndef __wasm__
++
+ #include <unistd.h>
+ #include <stdio.h>
+ #include <errno.h>
+@@ -199,3 +206,5 @@
+ 	.free_bucket_table = cds_lfht_free_bucket_table,
+ 	.bucket_at = bucket_at,
+ };
++
++#endif /* !__wasm__ */

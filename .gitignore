@@ -49,21 +49,10 @@ flutter/collabo_core_demo/**/ephemeral/
 .DS_Store
 __pycache__/
 .deploy-target
-<<<<<<< Updated upstream
-/addons
-/docs
-/engine/guest
-/engine/images
-/engine/kernel
-/engine/licenses
-readme.detail.md
-/runtime/collabo-core-linux-x64
-/runtime/collabo-core-win-x64
-/web/app
-/web/static
-/web/vendor
-/build.py
-=======
->>>>>>> Stashed changes
 /.github
 /tools/rust/target
+/tests
+tests
+static
+addons
+docs

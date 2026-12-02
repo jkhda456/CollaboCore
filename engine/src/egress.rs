@@ -10,7 +10,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::vpn::Vpn;
 
@@ -51,6 +51,36 @@ impl Egress {
                 Ok(found)
             }
             Egress::Vpn(vpn) => vpn.resolve(name, ipv6),
+        }
+    }
+
+    /// Where the guest's resolver sends the questions it does not answer from `resolve`: this
+    /// computer's DNS servers, or the VPN's.
+    pub fn dns_servers(&self) -> io::Result<Vec<SocketAddr>> {
+        match self {
+            Egress::Host => Ok(crate::dns::system_servers()),
+            Egress::Vpn(vpn) => Ok(vpn.dns_servers()?.into_iter().map(|ip| SocketAddr::new(ip, crate::dns::PORT)).collect()),
+        }
+    }
+
+    /// One DNS question to `server` and its answer, over UDP or TCP, by `deadline`.
+    pub fn dns_exchange(&self, server: SocketAddr, query: &[u8], tcp: bool, deadline: Instant) -> io::Result<Vec<u8>> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "no time left"));
+        }
+        if tcp {
+            let mut stream = self.connect(server, left)?;
+            let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            stream.set_read_timeout(Some(left))?;
+            stream.set_write_timeout(Some(left))?;
+            let answer = crate::dns::exchange_stream(&mut stream, query)?;
+            let _ = stream.shutdown(Shutdown::Both);
+            return Ok(answer);
+        }
+        match self {
+            Egress::Vpn(vpn) if !is_loopback(server.ip()) => vpn.dns_exchange(server, query, deadline),
+            _ => crate::dns::exchange_udp(server, query, deadline),
         }
     }
 
