@@ -56,3 +56,8 @@ tests
 static
 addons
 docs
+guest
+images
+kernel
+/readme.detail.md
+/build.py
