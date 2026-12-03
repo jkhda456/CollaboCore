@@ -40,9 +40,9 @@ pub fn command(args: &[String], place: &Place) -> Result<i32, String> {
 
 /// One add-on of the release.
 #[derive(Debug, PartialEq)]
-struct Asset {
-    name: String,
-    size: u64,
+pub(crate) struct Asset {
+    pub(crate) name: String,
+    pub(crate) size: u64,
     url: String,
 }
 
@@ -69,12 +69,12 @@ fn assets(release: &serde_json::Value) -> Result<Vec<Asset>, String> {
     Ok(assets)
 }
 
-fn release(repo: &str) -> Result<Vec<Asset>, String> {
+pub(crate) fn release(repo: &str) -> Result<Vec<Asset>, String> {
     assets(&crate::fetch::release(repo, "addons-repo")?).map_err(|e| format!("{repo}: {e}"))
 }
 
 /// The add-ons in the folder: its `<name>.cpio` files.
-fn installed(dir: &Path) -> Vec<String> {
+pub(crate) fn installed(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -111,7 +111,7 @@ fn list(place: &Place) -> Result<i32, String> {
     Ok(0)
 }
 
-fn get(names: &[String], place: &Place) -> Result<i32, String> {
+pub(crate) fn get(names: &[String], place: &Place) -> Result<i32, String> {
     let assets = release(&place.repo)?;
     let mut wanted: Vec<&Asset> = Vec::new();
     for name in names {

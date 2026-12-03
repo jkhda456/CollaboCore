@@ -15,12 +15,12 @@ use crate::addons::Place;
 const MARK: &str = "# (--addons disable)";
 
 /// A line and its end: `\n`, `\r\n`, or nothing for a last line without one.
-struct Line {
-    text: String,
-    end: String,
+pub(crate) struct Line {
+    pub(crate) text: String,
+    pub(crate) end: String,
 }
 
-fn lines(text: &str) -> Vec<Line> {
+pub(crate) fn lines(text: &str) -> Vec<Line> {
     text.split_inclusive('\n')
         .map(|line| {
             let text = line.trim_end_matches(['\r', '\n']);
@@ -29,18 +29,18 @@ fn lines(text: &str) -> Vec<Line> {
         .collect()
 }
 
-fn joined(lines: &[Line]) -> String {
+pub(crate) fn joined(lines: &[Line]) -> String {
     lines.iter().map(|line| format!("{}{}", line.text, line.end)).collect()
 }
 
 /// A `key = value` line's key and value, its comment cut off.
-fn setting(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn setting(line: &str) -> Option<(&str, &str)> {
     let (key, value) = crate::strip_comment(line).trim().split_once('=')?;
     Some((key.trim(), value.trim()))
 }
 
 /// What a commented-out line says after its `#`s.
-fn commented(line: &str) -> Option<&str> {
+pub(crate) fn commented(line: &str) -> Option<&str> {
     line.trim_start().strip_prefix('#').map(|rest| rest.trim_start_matches('#'))
 }
 
@@ -53,22 +53,38 @@ fn is_config(line: &str, name: &str) -> bool {
 }
 
 /// A setting of `name` that `disable` commented out, as it was.
-fn restored(line: &str, name: &str) -> Option<String> {
+pub(crate) fn restored(line: &str, name: &str) -> Option<String> {
     let setting = commented(line)?.trim_end().strip_suffix(MARK)?.trim();
     is_config(setting, name).then(|| setting.to_string())
 }
 
 /// Where a line goes at the end of the Add-ons block: after its last line that is not blank.
 fn addons_block_end(lines: &[Line]) -> Option<usize> {
+    block_end(lines, "add-ons")
+}
+
+/// Where a line goes at the end of the block whose `# --- Name ---` header holds `name` (any
+/// case): after its last line that is not blank. None when the file has no such block.
+pub(crate) fn block_end(lines: &[Line], name: &str) -> Option<usize> {
     let header = |line: &Line| commented(&line.text).is_some_and(|rest| rest.trim_start().starts_with("---"));
-    let start = lines.iter().position(|line| header(line) && line.text.to_ascii_lowercase().contains("add-ons"))?;
+    let start = lines.iter().position(|line| header(line) && line.text.to_ascii_lowercase().contains(name))?;
     let end = lines[start + 1..].iter().position(header).map_or(lines.len(), |i| start + 1 + i);
     let last = (start..end).rev().find(|&i| !lines[i].text.trim().is_empty()).unwrap_or(start);
     Some(last + 1)
 }
 
+/// Puts `text` in as a line before line `at`, with the file's line ends (a last line without one
+/// gets one first).
+pub(crate) fn insert_line(lines: &mut Vec<Line>, at: usize, text: String) {
+    let end = if lines.iter().any(|line| line.end == "\r\n") { "\r\n" } else { "\n" };
+    if at > 0 && lines[at - 1].end.is_empty() {
+        lines[at - 1].end = end.to_string();
+    }
+    lines.insert(at, Line { text, end: end.to_string() });
+}
+
 /// The conf with `name` on, and what changed (nothing: it was on).
-fn turn_on(text: &str, name: &str) -> (String, Vec<String>) {
+pub(crate) fn turn_on(text: &str, name: &str) -> (String, Vec<String>) {
     let mut lines = lines(text);
     let mut done = Vec::new();
     for (i, line) in lines.iter_mut().enumerate() {
@@ -82,15 +98,11 @@ fn turn_on(text: &str, name: &str) -> (String, Vec<String>) {
             lines[i].text = commented(&lines[i].text).unwrap().trim_start().to_string();
             done.push(format!("line {}: uncommented {}", i + 1, lines[i].text.trim_end()));
         } else {
-            let end = if lines.iter().any(|line| line.end == "\r\n") { "\r\n" } else { "\n" };
             let (at, place) = match addons_block_end(&lines) {
                 Some(at) => (at, "at the end of the Add-ons block"),
                 None => (lines.len(), "at the end"),
             };
-            if at > 0 && lines[at - 1].end.is_empty() {
-                lines[at - 1].end = end.to_string();
-            }
-            lines.insert(at, Line { text: format!("addon = {name}"), end: end.to_string() });
+            insert_line(&mut lines, at, format!("addon = {name}"));
             done.push(format!("line {}: added addon = {name} ({place})", at + 1));
         }
     }
@@ -98,7 +110,7 @@ fn turn_on(text: &str, name: &str) -> (String, Vec<String>) {
 }
 
 /// The conf with `name` off, and what changed (nothing: it was off).
-fn turn_off(text: &str, name: &str) -> (String, Vec<String>) {
+pub(crate) fn turn_off(text: &str, name: &str) -> (String, Vec<String>) {
     let mut lines = lines(text);
     let mut done = Vec::new();
     for (i, line) in lines.iter_mut().enumerate() {
@@ -115,7 +127,7 @@ fn turn_off(text: &str, name: &str) -> (String, Vec<String>) {
 }
 
 /// An add-on's name as the add-on folder has it (`<name>.cpio`).
-fn valid(name: &str) -> bool {
+pub(crate) fn valid(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 

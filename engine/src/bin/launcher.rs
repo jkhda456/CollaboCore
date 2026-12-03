@@ -30,20 +30,31 @@
 //! platform. `launcher --update` downloads this platform's archive of the latest collaboCore
 //! release when it is newer; `--update --apply` puts it in place of this runtime (update.rs).
 //! `update-repo` in launcher.conf names another release.
+//!
+//! `launcher --wizard` sets up the add-ons, the agent's model connection, the network and the
+//! machine on one screen and writes them into the conf (wizard.rs); `launcher` alone shows it by
+//! itself in a terminal when no add-on is on, unless the conf says `launcher-wizard = no`.
 
 #[path = "launcher/addons.rs"]
 mod addons;
 #[path = "launcher/archive.rs"]
 mod archive;
+#[path = "launcher/confedit.rs"]
+mod confedit;
 #[path = "launcher/fetch.rs"]
 mod fetch;
 #[path = "../platform.rs"]
 mod platform;
 #[path = "launcher/switch.rs"]
 mod switch;
+#[path = "launcher/term.rs"]
+mod term;
 #[path = "launcher/update.rs"]
 mod update;
+#[path = "launcher/wizard.rs"]
+mod wizard;
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -91,6 +102,11 @@ Usage:
   launcher --update ... --force           the same when the release is not newer; --apply even
                                           with files that are not what manifest.json lists
                                           (another sha256: a warning names them)
+  launcher --wizard                       set up the add-ons, the agent's model (Anthropic, OpenAI,
+                                          Ollama, LM Studio, llama.cpp, any OpenAI-compatible
+                                          server), the network and the machine on one screen
+                                          (arrow keys) and save them into launcher.conf; `launcher`
+                                          alone shows it in a terminal when no add-on is on
   launcher --version                      the version (the engine's) and the platform
   launcher --help                         this text; bin/collabo-core-engine --help has the options
 
@@ -105,6 +121,7 @@ launcher.conf (beside this program): `key = value` per line, `#` for comments.
                       the latest release of jkhda456/CollaboAddons)
   update-repo = URL   the GitHub release --update uses, likewise (default: the latest release
                       of jkhda456/CollaboCore)
+  launcher-wizard = no  never show the setup wizard by itself (--wizard still does)
   ~ is the home folder, ${NAME} an environment variable; relative host paths are relative to
   the config file's folder, and a mount's missing host folder there is made.
 ";
@@ -126,10 +143,24 @@ struct Conf {
     addons_repo: Option<String>,
     /// `update-repo = URL`: the release `--update` downloads.
     update_repo: Option<String>,
+    /// `launcher-wizard`: whether `launcher` shows the setup wizard by itself (no add-on on).
+    wizard: bool,
+}
+
+impl Conf {
+    /// What no conf at all says.
+    fn defaults() -> Conf {
+        Conf { python: true, tools: true, wizard: true, ..Conf::default() }
+    }
+
+    /// Whether it turns an add-on on.
+    fn has_addon(&self) -> bool {
+        self.args.iter().any(|arg| arg == "--addon" || arg == "--addon-config")
+    }
 }
 
 fn parse_conf(text: &str, base: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Conf, String> {
-    let mut conf = Conf { python: true, tools: true, ..Conf::default() };
+    let mut conf = Conf::defaults();
     for (index, line) in text.lines().enumerate() {
         let at = |message: String| format!("line {}: {message}", index + 1);
         let line = strip_comment(line).trim();
@@ -142,6 +173,7 @@ fn parse_conf(text: &str, base: &Path, env: &dyn Fn(&str) -> Option<String>) -> 
         match key {
             "python" => conf.python = yes(&value).map_err(at)?,
             "tools" => conf.tools = yes(&value).map_err(at)?,
+            "launcher-wizard" => conf.wizard = yes(&value).map_err(at)?,
             "command" => conf.command = split_words(&value).map_err(at)?,
             "app" => conf.app = Some(resolve(&value, base)),
             "bin" => conf.bin = Some(resolve(&value, base)),
@@ -347,10 +379,11 @@ struct Options<'a> {
 enum Own {
     Addons,
     Update,
+    Wizard,
 }
 
-/// `--dry-run` and `--config FILE` (or `--config=FILE`), in either order, then `--addons` or
-/// `--update` and its arguments, or the engine's.
+/// `--dry-run` and `--config FILE` (or `--config=FILE`), in either order, then `--addons`,
+/// `--update` or `--wizard` and its arguments, or the engine's.
 fn launcher_options(mut args: &[String]) -> Result<Options<'_>, String> {
     let (mut dry_run, mut config) = (false, None);
     loop {
@@ -358,6 +391,7 @@ fn launcher_options(mut args: &[String]) -> Result<Options<'_>, String> {
             Some("--dry-run") => (dry_run, args) = (true, &args[1..]),
             Some("--addons") => return Ok(Options { dry_run, config, command: Some(Own::Addons), rest: &args[1..] }),
             Some("--update") => return Ok(Options { dry_run, config, command: Some(Own::Update), rest: &args[1..] }),
+            Some("--wizard") => return Ok(Options { dry_run, config, command: Some(Own::Wizard), rest: &args[1..] }),
             Some("--config") => {
                 let file = args.get(1).ok_or("--config needs a file")?;
                 (config, args) = (Some(PathBuf::from(file)), &args[2..]);
@@ -388,17 +422,54 @@ fn run() -> Result<i32, String> {
     let manifest = std::fs::read_to_string(base.join("manifest.json"))
         .map_err(|e| format!("{}: {e} (the launcher belongs in a runtime folder)", base.join("manifest.json").display()))?;
 
-    // launcher.conf beside this program may be missing; a file --config names may not.
+    // launcher.conf beside this program may be missing; a file --config names may not (but
+    // --wizard makes it).
     let named = config.is_some();
     let conf_path = config.unwrap_or_else(|| base.join(DEFAULT_CONF));
     let conf_path = conf_path.canonicalize().unwrap_or(conf_path);
     let conf_dir = conf_path.parent().unwrap_or(&base).to_path_buf();
-    let conf = match std::fs::read_to_string(&conf_path) {
+    let load = || match std::fs::read_to_string(&conf_path) {
         Ok(text) => parse_conf(&text, &conf_dir, &|name| std::env::var(name).ok())
-            .map_err(|e| format!("{} {e}", if named { conf_path.display().to_string() } else { DEFAULT_CONF.into() }))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !named => Conf { python: true, tools: true, ..Conf::default() },
-        Err(e) => return Err(format!("{}: {e}", conf_path.display())),
+            .map_err(|e| format!("{} {e}", if named { conf_path.display().to_string() } else { DEFAULT_CONF.into() })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !named => Ok(Conf::defaults()),
+        Err(e) => Err(format!("{}: {e}", conf_path.display())),
     };
+    // --wizard opens a conf the launcher cannot read too, saying what is wrong with it.
+    let (mut conf, problem) = match load() {
+        Ok(conf) => (conf, None),
+        Err(problem) if own == Some(Own::Wizard) => (Conf::defaults(), Some(problem)),
+        Err(problem) => return Err(problem),
+    };
+
+    // The setup wizard: asked for, or by itself when `launcher` alone starts in a terminal with
+    // no add-on on (and no command), unless launcher-wizard = no.
+    let first_run = own.is_none()
+        && !dry_run
+        && extra.is_empty()
+        && conf.wizard
+        && conf.command.is_empty()
+        && !conf.has_addon()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    if own == Some(Own::Wizard) || first_run {
+        if let Some(arg) = extra.first().filter(|_| own == Some(Own::Wizard)) {
+            return Err(format!("--wizard takes no arguments, not {arg}"));
+        }
+        let entry = entry_args(&manifest, conf.python, conf.tools, conf.app.as_deref())?;
+        let place = addons::Place {
+            repo: conf.addons_repo.clone().unwrap_or_else(|| addons::DEFAULT_REPO.into()),
+            dir: addon_dir(entry.iter().chain(&conf.args), &base),
+            licenses: conf.app.clone().unwrap_or_else(|| base.join("app")).join("licenses"),
+            conf: conf_path.clone(),
+        };
+        let mode = if first_run { wizard::Mode::FirstRun } else { wizard::Mode::Asked };
+        match wizard::run(&place, mode, problem)? {
+            wizard::Outcome::Start => conf = load()?,
+            wizard::Outcome::Exit => return Ok(0),
+            wizard::Outcome::Quit => return Ok(130),
+        }
+    }
+    let extra: &[String] = if own == Some(Own::Wizard) { &[] } else { extra };
     let entry = entry_args(&manifest, conf.python, conf.tools, conf.app.as_deref())?;
     if own == Some(Own::Update) {
         let place = update::Place {
@@ -573,6 +644,19 @@ mod tests {
     }
 
     #[test]
+    fn the_wizard_shows_by_itself_unless_the_conf_says_no() {
+        let base = Path::new("/rt");
+        let none = parse_conf("", base, &env).unwrap();
+        assert!(none.wizard && !none.has_addon());
+        assert!(!parse_conf("launcher-wizard = no\n", base, &env).unwrap().wizard);
+        assert!(parse_conf("addon = agent\n", base, &env).unwrap().has_addon());
+        assert!(parse_conf("addon-config = agent:model=m\n", base, &env).unwrap().has_addon());
+        // the runtime's own conf: no add-on on, the wizard not turned off
+        let own = parse_conf(include_str!("../../launcher.conf"), base, &env).unwrap();
+        assert!(own.wizard && !own.has_addon());
+    }
+
+    #[test]
     fn conf_mistakes_name_their_line() {
         let base = Path::new("/rt");
         assert!(parse_conf("x = 1\n", base, &env).unwrap_err().contains("line 1: unknown key x"));
@@ -634,6 +718,9 @@ mod tests {
         let update = args(&["--dry-run", "--update", "--apply"]);
         let options = launcher_options(&update).unwrap();
         assert_eq!((options.command, options.rest), (Some(Own::Update), &update[2..]));
+        let wizard = args(&["--config", "c", "--wizard"]);
+        let options = launcher_options(&wizard).unwrap();
+        assert_eq!((options.command, options.config, options.rest), (Some(Own::Wizard), Some(PathBuf::from("c")), &[][..]));
         assert!(launcher_options(&args(&["--config"])).unwrap_err().contains("needs a file"));
     }
 
