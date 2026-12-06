@@ -5,8 +5,15 @@
 //! `<name>.json` and `licenses/*`. `get` always downloads the release's current zip again and
 //! puts `<name>.*` in the add-on folder and each `licenses/FILE` in app/licenses as
 //! `addon-<name>-FILE`, replacing what was there; there are no versions to choose from.
+//!
+//! Then (unless `--no-compile`) it compiles the add-on's programs into its cpio file, as
+//! `compile NAME...` does: the engine's `compile` command (engine/src/precompile.rs) with the
+//! conf's preemption setting, so that their first run in the guest does not wait for the compiler
+//! (a minute and more for the wpe add-on's browser). The download replaced the file, and the
+//! compiled programs of the version before went with it.
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::archive::{central_directory, extract};
 use crate::fetch::megabytes;
@@ -24,17 +31,43 @@ pub struct Place {
     pub licenses: PathBuf,
     /// The conf the launcher reads (launcher.conf or --config's), which enable and disable edit.
     pub conf: PathBuf,
+    /// What compiles add-ons' programs ahead; none: they are not.
+    pub compiler: Option<Compiler>,
+    /// The add-ons the conf turns on, which `compile` alone compiles.
+    pub on: Vec<String>,
 }
 
-/// `launcher --addons [list | get NAME... | enable NAME... | disable NAME...]`.
+/// The engine, run to compile an add-on's programs into its image.
+pub struct Compiler {
+    pub engine: PathBuf,
+    /// As the conf has the machine run: compiled code is only used with the same setting.
+    pub preempt: bool,
+}
+
+/// `launcher --addons [list | get [--no-compile] NAME... | compile [NAME...] | enable NAME... |
+/// disable NAME...]`.
 pub fn command(args: &[String], place: &Place) -> Result<i32, String> {
     match args.first().map(String::as_str) {
         None | Some("list") if args.len() <= 1 => list(place),
-        Some("get") if args.len() > 1 => get(&args[1..], place),
+        Some("get") => {
+            let names: Vec<String> = args[1..].iter().filter(|a| *a != "--no-compile").cloned().collect();
+            if names.is_empty() {
+                return Err("--addons get needs the name of an add-on (launcher --addons list)".into());
+            }
+            if let Some(option) = names.iter().find(|name| name.starts_with('-')) {
+                return Err(format!("--addons get takes --no-compile and names, not {option}"));
+            }
+            let compile = !args[1..].iter().any(|a| a == "--no-compile");
+            get_then(&names, place, compile)
+        }
+        Some("compile") => compile_named(&args[1..], place),
         Some("enable") if args.len() > 1 => crate::switch::switch(&args[1..], true, place),
         Some("disable") if args.len() > 1 => crate::switch::switch(&args[1..], false, place),
-        Some(sub @ ("get" | "enable" | "disable")) => Err(format!("--addons {sub} needs the name of an add-on (launcher --addons list)")),
-        _ => Err(format!("--addons takes list, get NAME..., enable NAME... or disable NAME..., not {}", args.join(" "))),
+        Some(sub @ ("enable" | "disable")) => Err(format!("--addons {sub} needs the name of an add-on (launcher --addons list)")),
+        _ => Err(format!(
+            "--addons takes list, get NAME..., compile [NAME...], enable NAME... or disable NAME..., not {}",
+            args.join(" ")
+        )),
     }
 }
 
@@ -85,33 +118,113 @@ pub(crate) fn installed(dir: &Path) -> Vec<String> {
     names
 }
 
-/// The release's add-ons, those in the folder marked, then those only in the folder.
-fn listing(assets: &[Asset], installed: &[String]) -> String {
+/// The release's add-ons, those in the folder marked (and whether their programs are compiled),
+/// then those only in the folder.
+fn listing(assets: &[Asset], installed: &[String], compiled: &dyn Fn(&str) -> Option<&'static str>) -> String {
     let width = assets.iter().map(|a| a.name.len()).chain(installed.iter().map(String::len)).max().unwrap_or(0);
+    let state = |name: &str| compiled(name).map_or(String::new(), |state| format!(", {state}"));
     let mut out = String::new();
     for asset in assets {
-        let mark = if installed.contains(&asset.name) { "  installed" } else { "" };
+        let mark = if installed.contains(&asset.name) { format!("  installed{}", state(&asset.name)) } else { String::new() };
         out += &format!("  {:width$}  {:>9}{mark}\n", asset.name, megabytes(asset.size));
     }
     let own: Vec<&String> = installed.iter().filter(|name| !assets.iter().any(|a| &a.name == *name)).collect();
     if !own.is_empty() {
         out += "\nOnly in this runtime (not in the repository):\n";
         for name in own {
-            out += &format!("  {name}\n");
+            out += &match compiled(name) {
+                Some(state) => format!("  {name:width$}  {:>9}  {state}\n", ""),
+                None => format!("  {name}\n"),
+            };
         }
     }
     out
+}
+
+/// Whether the add-on's programs are compiled into its image, for this runtime as the conf has it.
+fn compiled_state(place: &Place, name: &str) -> Option<&'static str> {
+    let file = File::open(place.dir.join(format!("{name}.cpio"))).ok()?;
+    let stamp = crate::compiled_image::Stamp::read(&file)?;
+    let preempt = place.compiler.as_ref().is_none_or(|c| c.preempt);
+    Some(if stamp.engine != env!("CARGO_PKG_VERSION") {
+        "compiled for another engine"
+    } else if stamp.preempt != preempt {
+        "compiled for the other no-preempt setting"
+    } else {
+        "compiled"
+    })
 }
 
 fn list(place: &Place) -> Result<i32, String> {
     let assets = release(&place.repo)?;
     println!("Add-ons in {}", place.repo);
     println!("(installed: {}; launcher --addons get NAME downloads one)\n", place.dir.display());
-    print!("{}", listing(&assets, &installed(&place.dir)));
+    print!("{}", listing(&assets, &installed(&place.dir), &|name| compiled_state(place, name)));
     Ok(0)
 }
 
+/// `compile [NAME...]`: those add-ons' programs compiled into their images, or those of the ones
+/// the conf turns on.
+fn compile_named(names: &[String], place: &Place) -> Result<i32, String> {
+    if let Some(option) = names.iter().find(|name| name.starts_with('-')) {
+        return Err(format!("--addons compile takes names, not {option}"));
+    }
+    let names: Vec<String> = if names.is_empty() { place.on.clone() } else { names.to_vec() };
+    if names.is_empty() {
+        return Err(format!("no add-on is on in {}: name the ones to compile (launcher --addons compile NAME)", place.conf.display()));
+    }
+    let here = installed(&place.dir);
+    for name in &names {
+        if !here.contains(name) {
+            let known = if here.is_empty() { "none".to_string() } else { here.join(", ") };
+            return Err(format!("no add-on {name} in {} (there are: {known}; launcher --addons get {name} downloads it)", place.dir.display()));
+        }
+    }
+    compile(&names, place)
+}
+
+/// Runs the engine's `compile` on the add-ons' images; its exit status.
+pub(crate) fn compile(names: &[String], place: &Place) -> Result<i32, String> {
+    let compiler = place.compiler.as_ref().ok_or("this launcher has no engine to compile with")?;
+    let mut command = Command::new(&compiler.engine);
+    command.arg("compile");
+    if !compiler.preempt {
+        command.arg("--no-preempt");
+    }
+    command.args(names.iter().map(|name| place.dir.join(format!("{name}.cpio"))));
+    let status = command.status().map_err(|e| format!("{}: {e}", compiler.engine.display()))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Downloads the add-ons, then compiles their programs (a compile that fails only says so: they
+/// compile at their first run then, as before).
 pub(crate) fn get(names: &[String], place: &Place) -> Result<i32, String> {
+    get_then(names, place, true)
+}
+
+fn get_then(names: &[String], place: &Place, compile_them: bool) -> Result<i32, String> {
+    let names = download_all(names, place)?;
+    if compile_them && place.compiler.is_some() {
+        let failed = match compile(&names, place) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!("launcher: {error}");
+                true
+            }
+        };
+        if failed {
+            eprintln!(
+                "launcher: not all of it compiled ahead; what did not compiles at its first run (launcher --addons compile {} tries again)",
+                names.join(" ")
+            );
+        }
+    }
+    Ok(0)
+}
+
+/// Downloads and installs the add-ons; their names as the release has them.
+fn download_all(names: &[String], place: &Place) -> Result<Vec<String>, String> {
     let assets = release(&place.repo)?;
     let mut wanted: Vec<&Asset> = Vec::new();
     for name in names {
@@ -126,13 +239,13 @@ pub(crate) fn get(names: &[String], place: &Place) -> Result<i32, String> {
         }
     }
     std::fs::create_dir_all(&place.dir).map_err(|e| format!("making {}: {e}", place.dir.display()))?;
-    for asset in wanted {
+    for asset in &wanted {
         let part = place.dir.join(format!(".{}-wasm.zip.part", asset.name));
         let result = download(asset, &part).and_then(|()| install(&part, &asset.name, place));
         let _ = std::fs::remove_file(&part);
         result?;
     }
-    Ok(0)
+    Ok(wanted.iter().map(|asset| asset.name.clone()).collect())
 }
 
 fn download(asset: &Asset, to: &Path) -> Result<(), String> {
@@ -239,8 +352,13 @@ mod tests {
     #[test]
     fn listing_marks_installed_and_own_add_ons() {
         let asset = |name: &str| Asset { name: name.into(), size: 1_500_000, url: String::new() };
-        let text = listing(&[asset("nmap"), asset("node")], &["mine".into(), "node".into()]);
-        assert_eq!(text, "  nmap     1.5 MB\n  node     1.5 MB  installed\n\nOnly in this runtime (not in the repository):\n  mine\n");
+        let compiled = |name: &str| (name == "node" || name == "own").then_some("compiled");
+        let text = listing(&[asset("nmap"), asset("node")], &["mine".into(), "node".into(), "own".into()], &compiled);
+        assert_eq!(
+            text,
+            "  nmap     1.5 MB\n  node     1.5 MB  installed, compiled\n\nOnly in this runtime (not in the repository):\n  \
+             mine\n  own              compiled\n"
+        );
     }
 
     #[test]
@@ -276,7 +394,14 @@ mod tests {
             eprintln!("no zip command; skipped");
             return;
         }
-        let place = Place { repo: String::new(), dir: dir.join("addons"), licenses: dir.join("licenses"), conf: dir.join("launcher.conf") };
+        let place = Place {
+            repo: String::new(),
+            dir: dir.join("addons"),
+            licenses: dir.join("licenses"),
+            conf: dir.join("launcher.conf"),
+            compiler: None,
+            on: Vec::new(),
+        };
         std::fs::create_dir_all(&place.dir).unwrap();
         std::fs::create_dir_all(&place.licenses).unwrap();
         std::fs::write(place.licenses.join("addon-demo-stale.txt"), b"old").unwrap();

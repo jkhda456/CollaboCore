@@ -22,7 +22,9 @@
 //!
 //! `launcher --addons list` lists the add-ons of the add-on repository's latest release (marking
 //! those in the add-on folder, and naming those only there), `launcher --addons get NAME...`
-//! downloads them into it again (addons.rs). `addons-repo = URL` (or `OWNER/REPO`) in launcher.conf
+//! downloads them into it again (addons.rs) and compiles their programs into their images with
+//! the engine (`collabo-core-engine compile`, engine/src/precompile.rs), which `launcher --addons
+//! compile [NAME...]` does alone. `addons-repo = URL` (or `OWNER/REPO`) in launcher.conf
 //! names another repository. `launcher --addons enable|disable NAME...` turns add-ons on and off
 //! in the conf it reads, uncommenting or commenting out their lines (switch.rs).
 //!
@@ -39,6 +41,10 @@
 mod addons;
 #[path = "launcher/archive.rs"]
 mod archive;
+// (the launcher only reads stamps)
+#[allow(dead_code)]
+#[path = "../compiled_image.rs"]
+mod compiled_image;
 #[path = "launcher/confedit.rs"]
 mod confedit;
 #[path = "launcher/fetch.rs"]
@@ -85,7 +91,14 @@ Usage:
   launcher --config FILE                  read FILE instead of launcher.conf (with --dry-run too;
                                           both go before the engine options)
   launcher --addons [list]                the add-ons in the add-on repository (and which are here)
-  launcher --addons get NAME...           download those add-ons (always the latest) into this runtime
+  launcher --addons get NAME...           download those add-ons (always the latest) into this runtime,
+                                          then compile their programs into them as compile does
+                                          (--no-compile: not)
+  launcher --addons compile [NAME...]     compile the add-ons' programs ahead (the ones on in
+                                          launcher.conf when none is named), into their own
+                                          .cpio files: their first run then waits for no
+                                          compiler. Only for this computer and this engine; a
+                                          download replaces it, an --update needs it again
   launcher --addons enable NAME...        turn add-ons on in launcher.conf (or --config's file):
                                           `# addon = NAME` uncommented, else `addon = NAME` added
                                           at the end of its `# --- Add-ons ---` block (or file)
@@ -156,6 +169,22 @@ impl Conf {
     /// Whether it turns an add-on on.
     fn has_addon(&self) -> bool {
         self.args.iter().any(|arg| arg == "--addon" || arg == "--addon-config")
+    }
+
+    /// The add-ons it turns on (`addon = NAME`, `addon-config = NAME:...`), each once.
+    fn addons_on(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for pair in self.args.windows(2) {
+            let name = match pair[0].as_str() {
+                "--addon" => pair[1].as_str(),
+                "--addon-config" => pair[1].split(':').next().unwrap_or(""),
+                _ => continue,
+            };
+            if !name.is_empty() && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+        names
     }
 }
 
@@ -345,6 +374,27 @@ fn addon_dir<'a>(args: impl Iterator<Item = &'a String>, base: &Path) -> PathBuf
     resolve(dir, base)
 }
 
+/// The engine program: `collabo-core-engine` in `bin = DIR`, else in bin beside the launcher.
+fn engine_program(conf: &Conf, base: &Path) -> PathBuf {
+    let bin = conf.bin.clone().unwrap_or_else(|| base.join("bin"));
+    bin.join(if cfg!(windows) { "collabo-core-engine.exe" } else { "collabo-core-engine" })
+}
+
+/// Where `--addons` and the wizard find add-ons, put them, and compile them.
+fn addon_place(conf: &Conf, entry: &[String], base: &Path, conf_path: &Path) -> addons::Place {
+    addons::Place {
+        repo: conf.addons_repo.clone().unwrap_or_else(|| addons::DEFAULT_REPO.into()),
+        dir: addon_dir(entry.iter().chain(&conf.args), base),
+        licenses: conf.app.clone().unwrap_or_else(|| base.join("app")).join("licenses"),
+        conf: conf_path.to_path_buf(),
+        compiler: Some(addons::Compiler {
+            engine: engine_program(conf, base),
+            preempt: !conf.args.iter().any(|arg| arg == "--no-preempt"),
+        }),
+        on: conf.addons_on(),
+    }
+}
+
 /// For --dry-run: a --secret's value, and anything in `--addon-config NAME:apiKey=`, hidden.
 fn shown(args: &[String]) -> String {
     let mut out: Vec<String> = Vec::new();
@@ -456,12 +506,7 @@ fn run() -> Result<i32, String> {
             return Err(format!("--wizard takes no arguments, not {arg}"));
         }
         let entry = entry_args(&manifest, conf.python, conf.tools, conf.app.as_deref())?;
-        let place = addons::Place {
-            repo: conf.addons_repo.clone().unwrap_or_else(|| addons::DEFAULT_REPO.into()),
-            dir: addon_dir(entry.iter().chain(&conf.args), &base),
-            licenses: conf.app.clone().unwrap_or_else(|| base.join("app")).join("licenses"),
-            conf: conf_path.clone(),
-        };
+        let place = addon_place(&conf, &entry, &base, &conf_path);
         let mode = if first_run { wizard::Mode::FirstRun } else { wizard::Mode::Asked };
         match wizard::run(&place, mode, problem)? {
             wizard::Outcome::Start => conf = load()?,
@@ -480,17 +525,10 @@ fn run() -> Result<i32, String> {
         return update::command(extra, &place);
     }
     if own == Some(Own::Addons) {
-        let place = addons::Place {
-            repo: conf.addons_repo.clone().unwrap_or_else(|| addons::DEFAULT_REPO.into()),
-            dir: addon_dir(entry.iter().chain(&conf.args), &base),
-            licenses: conf.app.clone().unwrap_or_else(|| base.join("app")).join("licenses"),
-            conf: conf_path.clone(),
-        };
-        return addons::command(extra, &place);
+        return addons::command(extra, &addon_place(&conf, &entry, &base, &conf_path));
     }
     let args = engine_args(entry, &conf, extra);
-    let bin = conf.bin.clone().unwrap_or_else(|| base.join("bin"));
-    let engine = bin.join(if cfg!(windows) { "collabo-core-engine.exe" } else { "collabo-core-engine" });
+    let engine = engine_program(&conf, &base);
 
     if dry_run {
         println!("{} {}", engine.display(), shown(&args));
@@ -651,6 +689,8 @@ mod tests {
         assert!(!parse_conf("launcher-wizard = no\n", base, &env).unwrap().wizard);
         assert!(parse_conf("addon = agent\n", base, &env).unwrap().has_addon());
         assert!(parse_conf("addon-config = agent:model=m\n", base, &env).unwrap().has_addon());
+        let on = parse_conf("addon = wpe\naddon-config = agent:model=m\naddon = agent\n", base, &env).unwrap();
+        assert_eq!(on.addons_on(), ["wpe", "agent"]);
         // the runtime's own conf: no add-on on, the wizard not turned off
         let own = parse_conf(include_str!("../../launcher.conf"), base, &env).unwrap();
         assert!(own.wizard && !own.has_addon());

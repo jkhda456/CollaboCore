@@ -538,6 +538,24 @@ const CPU_THREAD_STACK: usize = MAX_WASM_STACK + (8 << 20);
 /// signal to a loop that makes no syscalls, and of the scheduler taking its cpu back.
 const EPOCH_TICK: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// The engine's settings: every machine's, and `compile`'s (precompile.rs), whose programs are
+/// only used by an engine with the same compile settings (program_cache::settings_name).
+pub fn engine_config(preempt: bool) -> Config {
+    let mut config = Config::new();
+    // Guest programs are compiled with LLVM's setjmp/longjmp lowering, which uses the
+    // exception-handling instructions.
+    config.wasm_threads(true).wasm_simd(true).wasm_bulk_memory(true).wasm_exceptions(true);
+    // Guest programs that recurse deeply (a JavaScript engine's interpreter, say) need more
+    // than wasmtime's 512 KiB of native stack, or a deep call traps and takes the whole
+    // machine down. CPU threads are spawned with room for it (CPU_THREAD_STACK).
+    config.max_wasm_stack(MAX_WASM_STACK);
+    // WebAssembly has no asynchronous trap: without a check compiled into loops and calls, a
+    // program that makes no syscalls never gives the kernel its cpu back, nor takes a signal
+    // (not even SIGKILL). The check is a load and a compare; a thread bumps the epoch.
+    config.epoch_interruption(preempt);
+    config
+}
+
 /// A new store's tick (with preemption): every store gets it, the kernel's code passes through
 /// it unchanged.
 fn with_ticks(mut store: Store<HostState>, preempt: bool) -> Store<HostState> {
@@ -550,19 +568,8 @@ fn with_ticks(mut store: Store<HostState>, preempt: bool) -> Store<HostState> {
 
 impl Machine {
     pub fn boot(options: BootOptions) -> Result<Machine> {
-        let mut config = Config::new();
-        // Guest programs are compiled with LLVM's setjmp/longjmp lowering, which uses the
-        // exception-handling instructions.
-        config.wasm_threads(true).wasm_simd(true).wasm_bulk_memory(true).wasm_exceptions(true);
-        // Guest programs that recurse deeply (a JavaScript engine's interpreter, say) need more
-        // than wasmtime's 512 KiB of native stack, or a deep call traps and takes the whole
-        // machine down. CPU threads are spawned with room for it (CPU_THREAD_STACK).
-        config.max_wasm_stack(MAX_WASM_STACK);
-        // WebAssembly has no asynchronous trap: without a check compiled into loops and calls, a
-        // program that makes no syscalls never gives the kernel its cpu back, nor takes a signal
-        // (not even SIGKILL). The check is a load and a compare; a thread bumps the epoch.
-        config.epoch_interruption(options.preempt);
-        let engine = Engine::new(&config)?;
+        let engine = Engine::new(&engine_config(options.preempt))?;
+        crate::program_cache::check_images(&engine);
         if options.preempt {
             let ticks = engine.weak();
             std::thread::Builder::new().name("epoch".into()).spawn(move || loop {

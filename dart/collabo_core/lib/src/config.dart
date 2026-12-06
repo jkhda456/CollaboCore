@@ -116,6 +116,7 @@ class AgentSettings {
     this.telegramApiUrl,
     this.telegramMaxFileMB,
     this.autoMemoryEnabled,
+    this.waitForServerSeconds,
   });
 
   /// Anthropic's API (or a gateway that speaks it).
@@ -185,6 +186,12 @@ class AgentSettings {
   /// their index in each session's prompt, as Claude Code keeps them); on when null.
   final bool? autoMemoryEnabled;
 
+  /// When the model's server does not answer at start (started with the sandbox, a local LLM
+  /// still loading its model): ask it again every so many seconds and start once it answers,
+  /// instead of failing. Off (fail at once) when null or 0. `agent --wait-for-server [SECONDS]`
+  /// does the same for one run.
+  final num? waitForServerSeconds;
+
   Map<String, Object?> toJson() => {
         'provider': provider,
         if (baseUrl != null) 'baseUrl': baseUrl,
@@ -202,6 +209,7 @@ class AgentSettings {
         if (telegramApiUrl != null) 'telegramApiUrl': telegramApiUrl,
         if (telegramMaxFileMB != null) 'telegramMaxFileMB': telegramMaxFileMB,
         if (autoMemoryEnabled != null) 'autoMemoryEnabled': autoMemoryEnabled,
+        if (waitForServerSeconds != null) 'waitForServerSeconds': waitForServerSeconds,
       };
 
   @override

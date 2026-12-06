@@ -130,10 +130,11 @@ fn is_user_trap(error: &anyhow::Error) -> bool {
 }
 
 /// Says on the host's stderr why a guest program ended (the guest itself sees SIGSEGV): the
-/// trap, then the innermost frames of the program, repeats (a runaway recursion) collapsed.
+/// trap, then the innermost frames of the program, repeats (a runaway recursion) collapsed. While
+/// the guest has the terminal, once it has given it back (host_notice).
 fn report_user_trap(error: &anyhow::Error) {
     if error.chain().any(|cause| cause.is::<UncaughtException>()) {
-        eprintln!("[collabo-core] a guest program threw an exception nothing caught and was ended (SIGSEGV)");
+        crate::host_notice("[collabo-core] a guest program threw an exception nothing caught and was ended (SIGSEGV)".into());
         return;
     }
     let causes: Vec<String> = error.chain().skip(1).map(|cause| cause.to_string()).collect();
@@ -161,7 +162,7 @@ fn report_user_trap(error: &anyhow::Error) {
             text.push_str("\n    ...");
         }
     }
-    eprintln!("{text}");
+    crate::host_notice(text);
 }
 
 fn copy_bytes(to: &SharedMemory, to_at: u32, from: &SharedMemory, from_at: u32, length: u32) -> i32 {
@@ -225,7 +226,7 @@ pub fn compile_end(caller: &mut Caller<'_, HostState>, rlimit_pages: u32) -> Res
         return Ok(ENOEXEC);
     };
     if !shared || maximum == 0 {
-        eprintln!("[collabo-core] the guest program needs a shared memory with a maximum (shared={shared}, max={maximum})");
+        crate::host_notice(format!("[collabo-core] the guest program needs a shared memory with a maximum (shared={shared}, max={maximum})"));
         return Ok(ENOEXEC);
     }
     // The same program is spawned over and over (every shell command is busybox again), and
@@ -244,14 +245,14 @@ pub fn compile_end(caller: &mut Caller<'_, HostState>, rlimit_pages: u32) -> Res
         None => match compile_waiting(caller, bytes, key)? {
             Some(Ok(module)) => module,
             Some(Err(error)) => {
-                eprintln!("[collabo-core] the guest program does not compile: {error:?}");
+                crate::host_notice(format!("[collabo-core] the guest program does not compile: {error:?}"));
                 return Ok(ENOEXEC);
             }
             None => return Ok(EINTR),
         },
     };
     if !imports_supported(&module) {
-        eprintln!("[collabo-core] the guest program imports something the sandbox does not provide");
+        crate::host_notice("[collabo-core] the guest program imports something the sandbox does not provide".into());
         return Ok(ENOEXEC);
     }
     let maximum = maximum.min(rlimit_pages as u64);
@@ -261,7 +262,7 @@ pub fn compile_end(caller: &mut Caller<'_, HostState>, rlimit_pages: u32) -> Res
     let memory = match SharedMemory::new(&engine, wasmtime::MemoryType::shared(minimum as u32, maximum as u32)) {
         Ok(memory) => memory,
         Err(error) => {
-            eprintln!("[collabo-core] the guest program's memory ({minimum}..{maximum} pages) could not be allocated: {error}");
+            crate::host_notice(format!("[collabo-core] the guest program's memory ({minimum}..{maximum} pages) could not be allocated: {error}"));
             return Ok(ENOMEM);
         }
     };

@@ -3,6 +3,7 @@
 //! control protocol the Flutter/Dart package speaks (protocol.rs).
 mod addons;
 mod agent;
+mod compiled_image;
 mod console;
 mod devicetree;
 mod dns;
@@ -22,6 +23,7 @@ mod sshagent;
 mod module_info;
 mod net;
 mod platform;
+mod precompile;
 mod program_cache;
 mod user;
 mod virtio;
@@ -46,6 +48,13 @@ Usage:
                                                  its exit status (125: it could not be run)
   collabo-core-engine --stdio [IMAGES]           the control protocol on stdin/stdout, for an app
                                                  (the app describes the sandbox in `start`)
+  collabo-core-engine compile [--no-preempt] IMAGE...
+                                                 compile the programs in cpio images (an add-on's)
+                                                 ahead, into the image files themselves: a
+                                                 machine booting with one maps them instead of
+                                                 compiling at their first run (only for this
+                                                 computer and engine; --no-preempt for machines
+                                                 that run with it)
   collabo-core-engine --help                     this text
   collabo-core-engine --version                  the version and platform (launcher --version too)
 
@@ -295,6 +304,35 @@ fn parse_mount(spec: &str, index: usize) -> Result<fs::Share> {
 }
 
 /// This process's terminal in raw mode while the guest's console owns it; restored on exit.
+/// Notices for this terminal's user held while the guest has it raw.
+static HELD_NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Says something to the person at this terminal on stderr: why a guest program was ended, say.
+/// While the guest has the terminal raw (its shell, a full-screen program in it), a line written
+/// in between lands in the middle of what the guest draws (a trap's report garbled the agent's
+/// screen, and came out as a staircase, raw output turning no \n into \r\n); the guest learns
+/// of it its own way (SIGSEGV), so the notice is held and said once the terminal is given back
+/// ([`host_tty::restore`]). Any other time it is said at once.
+pub(crate) fn host_notice(text: String) {
+    let mut held = HELD_NOTICES.lock().unwrap();
+    if host_tty::active() {
+        held.push(text);
+    } else {
+        eprintln!("{text}");
+    }
+}
+
+/// The notices held while the terminal was raw (it is not any more).
+fn say_held_notices() {
+    let held = std::mem::take(&mut *HELD_NOTICES.lock().unwrap());
+    if !held.is_empty() {
+        eprintln!("[collabo-core] while the guest had this terminal:");
+        for text in held {
+            eprintln!("{text}");
+        }
+    }
+}
+
 #[cfg(unix)]
 mod host_tty {
     use std::sync::Mutex;
@@ -320,10 +358,13 @@ mod host_tty {
     }
 
     pub fn restore() {
-        if let Some(termios) = SAVED.lock().unwrap().take() {
+        // (taken first: the lock is not held while the held notices are said)
+        let saved = SAVED.lock().unwrap().take();
+        if let Some(termios) = saved {
             super::reset_keyboard_modes();
             // SAFETY: the settings tcgetattr gave back.
             unsafe { libc::tcsetattr(0, libc::TCSANOW, &termios) };
+            super::say_held_notices();
         }
     }
 
@@ -394,7 +435,9 @@ mod host_tty {
     }
 
     pub fn restore() {
-        if let Some((in_mode, out_mode, in_cp, out_cp)) = SAVED.lock().unwrap().take() {
+        // (taken first: the lock is not held while the held notices are said)
+        let saved = SAVED.lock().unwrap().take();
+        if let Some((in_mode, out_mode, in_cp, out_cp)) = saved {
             // While the console still takes escape sequences.
             super::reset_keyboard_modes();
             // SAFETY: the settings the console gave back.
@@ -406,6 +449,7 @@ mod host_tty {
                 SetConsoleCP(in_cp);
                 SetConsoleOutputCP(out_cp);
             }
+            super::say_held_notices();
         }
     }
 
@@ -617,6 +661,9 @@ fn main() -> Result<()> {
     if argv.is_empty() {
         eprint!("{USAGE}");
         exit(2);
+    }
+    if argv[0] == "compile" {
+        exit(precompile::command(&argv[1..])?);
     }
     let mut argv = argv.into_iter();
     while let Some(argument) = argv.next() {

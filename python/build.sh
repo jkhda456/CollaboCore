@@ -15,6 +15,8 @@
 #     builds one, named <module>.cpython-313.so); the standard library's own stay built in; a
 #     module's methods and getters called with the parameters they have, whatever their flags say
 #     (patches/cpython-call-trampoline.patch)
+#   * every type slot's function of the type its slot calls it with: WebAssembly traps where native
+#     ABIs let a mismatch pass (patches/cpython-methodcaller-clear.patch)
 #
 # Mirrors distro/distro/python/package.nix, without Nix and without root: stock clang-19 via
 # userspace/bin/wasm-cc (see docs/note.md) and a host CPython of the same minor version for the
@@ -90,6 +92,16 @@ fi
 grep -q _PyWasm_TrampolineCall "$SRC/Objects/methodobject.c" \
   || { echo "error: the call trampoline patch is not in the source tree" >&2; exit 1; }
 
+# Ours: operator.methodcaller's tp_clear was declared void where its slot returns int; the garbage
+# collector's call trapped at interpreter exit (`import sqlalchemy`, then SIGSEGV on the way out).
+methodcaller_patched() { grep -B1 '^methodcaller_clear(' "$SRC/Modules/_operator.c" | grep -q '^static int'; }
+if ! methodcaller_patched; then
+  echo "== patch: cpython-methodcaller-clear"
+  (cd "$SRC" && patch -p1 --forward --no-backup-if-mismatch < "$P/patches/cpython-methodcaller-clear.patch" >> "$P/patch.log" 2>&1) \
+    || { cat "$P/patch.log"; exit 1; }
+fi
+methodcaller_patched || { echo "error: the methodcaller_clear patch is not in the source tree" >&2; exit 1; }
+
 # The Rust extension modules join the interpreter's table of built-in modules, under the names
 # their packages import them by. (makesetup's Setup files cannot name a dotted module.)
 python3 - "$SRC/Modules/config.c.in" <<'PY'
@@ -154,7 +166,9 @@ if stage configure "$P/build-wasm/Makefile" "$P/build.sh"; then
   cd "$P"
 fi
 
-if stage build "$P/build-wasm/python" "$D/lib/libpydantic_core.a" "$D/lib/libjiter.a" "$D/lib/libssl.a" "$D/lib/libedit.a" "$D/lib/libsqlite3.a"; then
+# (our patches of CPython's C code too: a source the patch changed is not an input by itself)
+if stage build "$P/build-wasm/python" "$D/lib/libpydantic_core.a" "$D/lib/libjiter.a" "$D/lib/libssl.a" "$D/lib/libedit.a" "$D/lib/libsqlite3.a" \
+    "$P"/patches/cpython-*.patch; then
   # The libraries are not in CPython's Makefile: without the interpreter, make links it again.
   rm -f "$P/build-wasm/python"
   make -C "$P/build-wasm" -j"$(nproc)" > "$P/build.log" 2>&1 || { grep -E "error|Error" "$P/build.log" | head -20; tail -15 "$P/build.log"; exit 1; }

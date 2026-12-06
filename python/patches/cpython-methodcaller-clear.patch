@@ -1,0 +1,39 @@
+operator.methodcaller's tp_clear returned void (CPython 3.13.14, Modules/_operator.c).
+
+Py_tp_clear is an inquiry, int (*)(PyObject *). Native ABIs ignore the missing return value; a
+WebAssembly call_indirect checks the callee's exact type, so the garbage collector's call traps
+("indirect call type mismatch") as soon as it clears a methodcaller in a cycle. That happens at
+interpreter exit for any program whose modules hold one in a cycle (Py_FinalizeEx ->
+finalize_modules -> _PyGC_CollectNoFail -> gc_collect_main): `import sqlalchemy` then exit ended
+in SIGSEGV. It returns 0 now, as every other tp_clear does. The only slot of the interpreter whose
+function has another type than its slot (all 1056 registrations checked against the linked
+program's function types).
+
+--- a/Modules/_operator.c
++++ b/Modules/_operator.c
+@@ -1688,7 +1688,7 @@
+     return (PyObject *)mc;
+ }
+ 
+-static void
++static int
+ methodcaller_clear(methodcallerobject *mc)
+ {
+     Py_CLEAR(mc->name);
+@@ -1699,6 +1699,7 @@
+         mc->vectorcall_args = 0;
+         Py_CLEAR(mc->vectorcall_kwnames);
+     }
++    return 0;
+ }
+ 
+ static void
+@@ -1706,7 +1707,7 @@
+ {
+     PyTypeObject *tp = Py_TYPE(mc);
+     PyObject_GC_UnTrack(mc);
+-    methodcaller_clear(mc);
++    (void)methodcaller_clear(mc);
+     tp->tp_free(mc);
+     Py_DECREF(tp);
+ }

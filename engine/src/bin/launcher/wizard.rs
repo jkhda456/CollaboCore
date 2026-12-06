@@ -1561,7 +1561,14 @@ mod tests {
             std::fs::write(dir.join(format!("addons/{name}.cpio")), b"070701").unwrap();
             std::fs::write(dir.join(format!("addons/{name}.json")), format!(r#"{{"description": "{name}: the {name} add-on"}}"#)).unwrap();
         }
-        Place { repo: "https://example.invalid/latest".into(), dir: dir.join("addons"), licenses: dir.join("licenses"), conf: dir.join("launcher.conf") }
+        Place {
+            repo: "https://example.invalid/latest".into(),
+            dir: dir.join("addons"),
+            licenses: dir.join("licenses"),
+            conf: dir.join("launcher.conf"),
+            compiler: None,
+            on: Vec::new(),
+        }
     }
 
     fn args(text: &str) -> Vec<String> {

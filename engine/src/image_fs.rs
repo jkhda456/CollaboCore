@@ -77,11 +77,52 @@ pub fn arrange(initramfs: Vec<u8>, layers: Vec<Layer>) -> Result<(Vec<u8>, Optio
     let mut initcpio = initramfs;
     for layer in layers {
         match layer {
-            Layer::File(path) => initcpio.extend(std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?),
+            Layer::File(path) => {
+                let (file, end) = open_image(&path)?;
+                let start = initcpio.len();
+                file.take(end).read_to_end(&mut initcpio).with_context(|| format!("reading {}", path.display()))?;
+                if ((initcpio.len() - start) as u64) < end {
+                    anyhow::bail!("reading {}: it ended early", path.display());
+                }
+            }
             Layer::Bytes(bytes) => initcpio.extend(bytes),
         }
     }
     Ok((initcpio, None))
+}
+
+/// Opens an image file: the file, and how much of it is the cpio archive. With programs compiled
+/// into it (compiled_image.rs), that is less than all of it, and those programs are made known to
+/// the program cache.
+fn open_image(path: &std::path::Path) -> Result<(File, u64)> {
+    let file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let len = file.metadata().with_context(|| format!("reading {}", path.display()))?.len();
+    let Some(stamp) = crate::compiled_image::Stamp::read(&file) else { return Ok((file, len)) };
+    match open_for_code(path, &file, &stamp) {
+        Some(code) => crate::program_cache::add_image(path, code, &stamp),
+        None => eprintln!("[collabo-core] {}: its compiled programs cannot be mapped; they compile at first run", path.display()),
+    }
+    Ok((file, stamp.archive_len))
+}
+
+/// A handle to map compiled code from: on Windows one opened with execute access (as wasmtime
+/// opens a .cwasm file), checked to be the same file; elsewhere the one there is.
+#[cfg(not(windows))]
+fn open_for_code(_path: &std::path::Path, file: &File, _stamp: &crate::compiled_image::Stamp) -> Option<File> {
+    file.try_clone().ok()
+}
+
+#[cfg(windows)]
+fn open_for_code(path: &std::path::Path, _file: &File, stamp: &crate::compiled_image::Stamp) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_SHARE_READ};
+    let code = std::fs::OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .ok()?;
+    (crate::compiled_image::Stamp::read(&code).as_ref() == Some(stamp)).then_some(code)
 }
 
 /// Where a file's bytes are.
@@ -134,21 +175,21 @@ impl Node {
 }
 
 /// One entry of an archive, as its header says.
-struct Entry {
-    name: String,
+pub(crate) struct Entry {
+    pub(crate) name: String,
     ino: u32,
-    mode: u32,
+    pub(crate) mode: u32,
     uid: u32,
     gid: u32,
     nlink: u32,
     mtime: u64,
-    size: u64,
+    pub(crate) size: u64,
     /// The device the archived file was on: with `ino`, what makes two names one file.
     dev: u32,
     /// A device node's own number, as FUSE has it (the kernel's new_encode_dev).
     rdev: u32,
     /// Where its data starts in the archive.
-    offset: u64,
+    pub(crate) offset: u64,
 }
 
 /// The merged archives; a node's id is its index plus one (FUSE's root is 1).
@@ -163,17 +204,17 @@ impl Tree {
     fn build(layers: &[Layer]) -> Result<std::result::Result<Tree, String>> {
         let mut tree = Tree { sources: Vec::new(), nodes: vec![Node::directory(1, 0o755, 0)] };
         for layer in layers {
-            let (source, label) = match layer {
+            let (source, label, end) = match layer {
                 Layer::File(path) => {
-                    let file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
-                    (Source::File(file), path.display().to_string())
+                    let (file, end) = open_image(path)?;
+                    (Source::File(file), path.display().to_string(), end)
                 }
-                Layer::Bytes(bytes) => (Source::Bytes(bytes.clone()), "the engine's settings".to_string()),
+                Layer::Bytes(bytes) => (Source::Bytes(bytes.clone()), "the engine's settings".to_string(), bytes.len() as u64),
             };
             let index = tree.sources.len();
             let entries = match &source {
-                Source::File(file) => entries(BufReader::new(file.try_clone()?)),
-                Source::Bytes(bytes) => entries(std::io::Cursor::new(bytes.as_slice())),
+                Source::File(file) => entries(BufReader::new(file.try_clone()?), end),
+                Source::Bytes(bytes) => entries(std::io::Cursor::new(bytes.as_slice()), end),
             };
             let entries = match entries {
                 Ok(entries) => entries,
@@ -363,8 +404,9 @@ impl Tree {
 }
 
 /// The entries of a newc ("070701", or "070702" with checksums) archive, or several of them one
-/// after another, with only their headers and symlink targets read.
-fn entries(mut archive: impl Read + Seek) -> std::result::Result<Vec<Entry>, String> {
+/// after another, with only their headers and symlink targets read, up to `end` (where an image's
+/// compiled programs start, compiled_image.rs).
+pub(crate) fn entries(mut archive: impl Read + Seek, end: u64) -> std::result::Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     let mut at: u64 = 0;
     let mut header = [0u8; 110];
@@ -372,6 +414,9 @@ fn entries(mut archive: impl Read + Seek) -> std::result::Result<Vec<Entry>, Str
         // between archives (and after the last one): NUL padding, as the kernel skips it
         let mut first = [0u8; 1];
         loop {
+            if at >= end {
+                return Ok(entries);
+            }
             match archive.read(&mut first) {
                 Ok(0) => return Ok(entries),
                 Ok(_) if first[0] == 0 => at += 1,
@@ -640,6 +685,42 @@ mod tests {
         assert_eq!(tree.node(lookup(&tree, "usr/share").unwrap()).unwrap().mode, 0o040755);
         assert_eq!(read(&tree, lookup(&tree, "usr/share/doc").unwrap()), b"third");
         assert_eq!(tree.node(lookup(&tree, "usr").unwrap()).unwrap().nlink, 5);
+    }
+
+    /// An image with programs compiled into it: only its archive is the guest's, served or
+    /// unpacked, and its programs are known to the program cache.
+    #[test]
+    fn a_compiled_image_is_its_archive() {
+        use crate::compiled_image::{aligned, Program, Stamp};
+        let image = archive(&[("usr/bin/tool", 0o100755, b"wasm, say")]);
+        let offset = aligned(image.len() as u64);
+        let code = b"compiled code";
+        let index_offset = offset + code.len() as u64;
+        let sha256 = "5a".repeat(32);
+        let stamp = Stamp {
+            archive_len: image.len() as u64,
+            engine: env!("CARGO_PKG_VERSION").into(),
+            settings: "test-settings".into(),
+            preempt: true,
+            programs: vec![Program { path: "usr/bin/tool".into(), sha256: sha256.clone(), offset, length: code.len() as u64 }],
+        };
+        let mut file = image.clone();
+        file.resize(offset as usize, 0);
+        file.extend_from_slice(code);
+        file.extend(stamp.encode(index_offset));
+        let path = std::env::temp_dir().join(format!("image-fs-compiled-{}.cpio", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+
+        let tree = Tree::build(&[Layer::File(path.clone())]).unwrap().unwrap();
+        assert_eq!(read(&tree, lookup(&tree, "usr/bin/tool").unwrap()), b"wasm, say");
+        assert_eq!(crate::program_cache::image_program(&sha256, "test-settings"), Some((offset, code.len())));
+        // unpacked (a compressed layer cannot be served, so none are): the archive alone
+        let compressed = vec![0x1f, 0x8b, 8, 0];
+        let layers = vec![Layer::File(path.clone()), Layer::Bytes(compressed.clone())];
+        let (unpacked, device) = arrange(b"initramfs".to_vec(), layers).unwrap();
+        assert!(device.is_none());
+        assert_eq!(unpacked, [&b"initramfs"[..], &image, &compressed].concat());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
