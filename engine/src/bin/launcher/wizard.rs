@@ -1,19 +1,28 @@
 //! The setup wizard: `launcher --wizard`, and `launcher` by itself when it starts in a terminal
 //! with no arguments, no add-on on and no `command` (unless the conf says `launcher-wizard = no`).
 //!
-//! One screen, worked with the arrow keys: the coding agent and its model connection (the
-//! Anthropic API, OpenAI's, a server on this computer: Ollama, LM Studio, llama.cpp, or any
+//! One screen, worked with the arrow keys: the network, the coding agent and its model connection
+//! (the Anthropic API, OpenAI's, a server on this computer: Ollama, LM Studio, llama.cpp, or any
 //! OpenAI-compatible one, with a check that asks the server for its models), the add-ons (those of
-//! the add-on repository too, downloaded on saving), the network, the machine. Saving writes only
+//! the add-on repository too, downloaded on saving, and compiled then when asked to;
+//! [`RECOMMENDED`] first, and proposed on while nothing is set up yet), the machine. Saving writes only
 //! what changed into the conf, as `--addons enable` does (switch.rs, confedit.rs), and only a conf
 //! the launcher still reads; then the engine starts, or the launcher ends. A missing launcher.conf
 //! starts as the runtime's own (the one this launcher was built with).
 use std::path::Path;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use crate::addons::Place;
+use crate::addons::{Asset, Place};
 use crate::term::{width, Key, Terminal};
 use crate::{confedit, switch};
+
+/// The add-ons the runtime does not come with that most want: first in the list, and proposed on
+/// (downloaded on saving) while nothing is set up yet. With what they are, until they are here.
+const RECOMMENDED: [(&str, &str); 2] = [
+    ("c-docu", "office documents: Word, Excel, PowerPoint, Hangul and more"),
+    ("wpe", "a web browser for agents: JavaScript, logins, forms"),
+];
 
 /// What a missing launcher.conf starts as.
 const TEMPLATE: &str = include_str!("../../../launcher.conf");
@@ -291,6 +300,7 @@ enum Field {
     Check,
     Addon(usize),
     More,
+    Compile,
     Internet,
     Allowed,
     Loopback,
@@ -310,6 +320,8 @@ enum Action {
     Leave,
 }
 
+/// The add-ons' title, which says how much there is to download.
+const ADD_ONS: &str = "Add-ons";
 const BUTTONS: [Action; 3] = [Action::SaveStart, Action::Save, Action::Leave];
 
 enum Row {
@@ -441,9 +453,27 @@ struct Addon {
     name: String,
     about: String,
     installed: bool,
-    /// Its download's size, when the repository has it.
+    /// What it takes in the add-on folder (compiled programs too); one not there: its download's
+    /// size, when the repository has it.
     size: Option<u64>,
+    /// Not here, but to be downloaded: the repository has it (a recommended one: as far as is known).
+    offered: bool,
     on: bool,
+    /// On because the wizard proposes it, not because the conf or the user says so.
+    proposed: bool,
+}
+
+impl Addon {
+    fn downloads(&self) -> bool {
+        self.on && !self.installed && self.offered
+    }
+}
+
+/// The add-on repository's add-ons.
+enum Repo {
+    Unasked,
+    Asking(Receiver<Result<Vec<Asset>, String>>),
+    Answered(Result<Vec<Asset>, String>),
 }
 
 /// An add-on's description from its `<name>.json`, without the `name:` it starts with.
@@ -485,7 +515,11 @@ struct Wizard<'a> {
     exists: bool,
     found: Found,
     addons: Vec<Addon>,
+    repo: Repo,
+    /// The repository's add-ons are in the list.
     repo_listed: bool,
+    /// The add-ons downloaded are to be compiled.
+    compile: bool,
     preset: usize,
     entered: Vec<Entered>,
     key: String,
@@ -527,12 +561,25 @@ impl<'a> Wizard<'a> {
                 name: name.clone(),
                 about: description(&place.dir, name),
                 installed: true,
-                size: None,
+                size: std::fs::metadata(place.dir.join(format!("{name}.cpio"))).ok().map(|meta| meta.len()),
+                offered: false,
                 on: found.on.contains(name),
+                proposed: false,
             })
             .collect();
         for name in found.on.iter().filter(|name| !installed.contains(name)) {
-            addons.push(Addon { name: name.clone(), about: String::new(), installed: false, size: None, on: true });
+            addons.push(Addon { name: name.clone(), about: String::new(), installed: false, size: None, offered: false, on: true, proposed: false });
+        }
+        // The recommended ones first, proposed while the conf says nothing of its own.
+        let unset = mode == Mode::FirstRun || found.normal() == read(TEMPLATE).normal();
+        for (k, (name, about)) in RECOMMENDED.iter().enumerate() {
+            let addon = match addons.iter().position(|a| a.name == *name) {
+                Some(i) if addons[i].installed => addons.remove(i),
+                Some(i) => Addon { about: about.to_string(), offered: true, ..addons.remove(i) },
+                None => Addon { name: name.to_string(), about: about.to_string(), installed: false, size: None, offered: true, on: false, proposed: false },
+            };
+            let proposed = unset && !addon.on;
+            addons.insert(k, Addon { on: addon.on || proposed, proposed, ..addon });
         }
         let preset = preset_of(found.agent.provider.as_deref(), found.agent.base_url.as_deref());
         let mut entered: Vec<Entered> = PRESETS
@@ -556,7 +603,9 @@ impl<'a> Wizard<'a> {
             mode,
             exists,
             addons,
+            repo: Repo::Unasked,
             repo_listed: false,
+            compile: false,
             preset,
             key: entered[preset].key.clone(),
             base: entered[preset].base.clone(),
@@ -577,7 +626,7 @@ impl<'a> Wizard<'a> {
             python: found.python,
             tools: found.tools,
             show: found.wizard,
-            focus: Field::Agent,
+            focus: Field::Internet,
             scroll: 0,
             columns: 80,
             edit: None,
@@ -778,20 +827,23 @@ impl<'a> Wizard<'a> {
 
     fn rows(&self) -> Vec<Row> {
         use Field::*;
-        let mut rows = vec![Row::Title("Coding agent"), Row::Field(Agent)];
-        if self.agent_on() {
-            rows.extend([Provider, ApiKey, BaseUrl, Model, Check].map(Row::Field));
-        }
-        rows.extend([Row::Blank, Row::Title("Add-ons")]);
-        rows.extend((0..self.addons.len()).map(|i| Row::Field(Addon(i))));
-        if !self.repo_listed {
-            rows.push(Row::Field(More));
-        }
-        rows.extend([Row::Blank, Row::Title("Network"), Row::Field(Internet)]);
+        let mut rows = vec![Row::Title("Network"), Row::Field(Internet)];
         if self.internet == 1 {
             rows.push(Row::Field(Allowed));
         }
         rows.extend([Row::Field(Loopback), Row::Field(Private)]);
+        rows.extend([Row::Blank, Row::Title("Coding agent"), Row::Field(Agent)]);
+        if self.agent_on() {
+            rows.extend([Provider, ApiKey, BaseUrl, Model, Check].map(Row::Field));
+        }
+        rows.extend([Row::Blank, Row::Title(ADD_ONS)]);
+        rows.extend((0..self.addons.len()).map(|i| Row::Field(Addon(i))));
+        if !self.repo_listed {
+            rows.push(Row::Field(More));
+        }
+        if self.addons.iter().any(|a| a.downloads()) {
+            rows.push(Row::Field(Compile));
+        }
         rows.extend([Row::Blank, Row::Title("Machine"), Row::Field(Cpus), Row::Field(Work), Row::Field(Python), Row::Field(Tools)]);
         rows.extend([Row::Blank, Row::Title("Starting"), Row::Field(Show), Row::Blank]);
         let side_by_side: usize = BUTTONS.iter().map(|action| text_width(self.button_label(*action)) + 7).sum::<usize>() + 3;
@@ -801,6 +853,22 @@ impl<'a> Wizard<'a> {
             rows.extend(BUTTONS.map(Row::Button));
         }
         rows
+    }
+
+    /// What saving downloads, all of it together.
+    fn download_note(&self) -> Option<String> {
+        let sizes: Vec<Option<u64>> = self.addons.iter().filter(|a| a.downloads()).map(|a| a.size).collect();
+        if sizes.is_empty() {
+            return None;
+        }
+        let total = crate::fetch::megabytes(sizes.iter().flatten().sum());
+        let known = sizes.iter().flatten().count();
+        Some(match known {
+            _ if known == sizes.len() => format!("↓ {total} to download when you save"),
+            0 if matches!(self.repo, Repo::Asking(_)) => format!("↓ {} to download when you save (asking how much…)", sizes.len()),
+            0 => format!("↓ {} to download when you save", sizes.len()),
+            _ => format!("↓ {total} and more to download when you save"),
+        })
     }
 
     fn fields(&self) -> Vec<Field> {
@@ -902,15 +970,25 @@ impl<'a> Wizard<'a> {
             }
             Field::Addon(i) => {
                 let addon = &self.addons[i];
-                let about = match (addon.installed, addon.size) {
-                    (true, _) => seg(addon.about.clone(), DIM),
-                    (false, Some(size)) if addon.on => seg(format!("↓ {}, downloaded when you save", crate::fetch::megabytes(size)), ACCENT),
-                    (false, Some(size)) => seg(format!("↓ {} in the add-on repository", crate::fetch::megabytes(size)), DIM),
-                    (false, None) => seg("not in the add-on folder", WARN),
+                let size = match addon.size {
+                    Some(size) => crate::fetch::megabytes(size),
+                    None if addon.offered && matches!(self.repo, Repo::Asking(_)) => "…".into(),
+                    None => String::new(),
                 };
-                vec![about]
+                let mark = if addon.installed || !addon.offered { " " } else { "↓" };
+                let about = if !addon.installed && !addon.offered {
+                    seg(if matches!(self.repo, Repo::Answered(Ok(_))) { "not in the add-on repository" } else { "not in the add-on folder" }, WARN)
+                } else if !addon.installed && addon.size.is_none() && matches!(self.repo, Repo::Answered(Err(_))) {
+                    seg("the add-on repository did not answer", WARN)
+                } else if !addon.about.is_empty() || addon.installed {
+                    seg(addon.about.clone(), DIM)
+                } else {
+                    seg(if addon.on { "downloaded when you save" } else { "in the add-on repository" }, DIM)
+                };
+                vec![seg(format!("{mark} {size:>9}  "), if addon.downloads() { ACCENT } else { PLAIN }), about]
             }
             Field::More => vec![seg("Enter lists the add-on repository's", DIM)],
+            Field::Compile => vec![seg("no wait at their first run; takes a while, and about 3× the disk space", DIM)],
             Field::Internet => vec![seg(choice(INTERNET[self.internet]), PLAIN)],
             Field::Allowed => {
                 let mut v = if self.allowed.trim().is_empty() { vec![seg("none yet: Enter to type them", WARN)] } else { vec![seg(self.allowed.clone(), PLAIN)] };
@@ -954,6 +1032,7 @@ impl<'a> Wizard<'a> {
             Field::Check => "Connection".into(),
             Field::Addon(i) => format!("[{}] {}", if self.addons[i].on { "x" } else { " " }, self.addons[i].name),
             Field::More => "More add-ons…".into(),
+            Field::Compile => format!("[{}] Compile the downloads", if self.compile { "x" } else { " " }),
             Field::Internet => "Internet".into(),
             Field::Allowed => "Hosts allowed".into(),
             Field::Loopback => "This computer (localhost)".into(),
@@ -984,12 +1063,14 @@ impl<'a> Wizard<'a> {
             Field::BaseUrl => "The API's address. localhost is this computer: the host makes the requests (and needs \"This computer\" on).".into(),
             Field::Model => "Enter to type one, ◀ ▶ to pick from the server's list (asked the first time). Empty: the agent's default.".into(),
             Field::Check => "Asks the server for its models with this key, from this computer (the guest's network rules aside).".into(),
-            Field::Addon(i) if !self.addons[i].installed => format!(
-                "{}: ◀ ▶ or Space turns it on; it is downloaded from {} when you save.",
-                self.addons[i].name, self.place.repo
-            ),
+            Field::Addon(i) if !self.addons[i].installed => {
+                let Addon { name, about, .. } = &self.addons[i];
+                let what = if about.is_empty() { String::new() } else { format!(" {about}.") };
+                format!("{name}:{what} ◀ ▶ or Space turns it on or off; on, it is downloaded when you save, from {}", self.place.repo)
+            }
             Field::Addon(i) => format!("{}: ◀ ▶ or Space turns it on or off. {}", self.addons[i].name, self.addons[i].about),
             Field::More => format!("Lists the add-ons of the add-on repository ({}): those not here can be turned on and are downloaded when you save.", self.place.repo),
+            Field::Compile => "Compiles the programs of the add-ons it downloads, once the conf is written. Otherwise each compiles in the guest the first time it runs (wpe's browser: about a minute).".into(),
             Field::Internet => "Which hosts the guest may reach: any, only those listed (allow lines), or none.".into(),
             Field::Allowed => "Hosts separated by commas: example.com, *.example.com, 10.0.0.0/8, 192.168.1.*. The agent's model server is added for it.".into(),
             Field::Loopback => "Lets the guest reach this computer's own services (localhost, 127.x): a model server running here needs it.".into(),
@@ -1050,7 +1131,13 @@ impl<'a> Wizard<'a> {
         self.scroll = self.scroll.min(rows.len().saturating_sub(body));
         for row in rows.iter().skip(self.scroll).take(body) {
             let line = match row {
-                Row::Title(title) => render(&[seg(format!(" {title}"), BOLD)], false, columns, self.color),
+                Row::Title(title) => {
+                    let mut segs = vec![seg(format!(" {title}"), BOLD)];
+                    if let Some(note) = self.download_note().filter(|_| *title == ADD_ONS) {
+                        segs.push(seg(format!("   {note}"), ACCENT));
+                    }
+                    render(&segs, false, columns, self.color)
+                }
                 Row::Blank => String::new(),
                 Row::Field(field) => {
                     let selected = *field == self.focus && self.edit.is_none();
@@ -1122,7 +1209,7 @@ impl<'a> Wizard<'a> {
         self.status = None;
         // A field that went away (the agent turned off under it): the first one.
         if !self.fields().contains(&self.focus) {
-            self.focus = Field::Agent;
+            self.focus = Field::Internet;
         }
         match key {
             Key::Ctrl('c') => return Step::Quit,
@@ -1190,7 +1277,8 @@ impl<'a> Wizard<'a> {
     /// Turns an add-on on or off.
     fn toggle(&mut self, i: usize) {
         let addon = &mut self.addons[i];
-        if !addon.installed && addon.size.is_none() && !addon.on {
+        addon.proposed = false;
+        if !addon.installed && !addon.offered && !addon.on {
             self.status = Some((Tone::Warn, format!("{} is neither here nor in the add-on repository", addon.name)));
             return;
         }
@@ -1224,6 +1312,7 @@ impl<'a> Wizard<'a> {
                 }
             }
             Field::Addon(i) => self.toggle(i),
+            Field::Compile => self.compile = !self.compile,
             Field::Internet => self.internet = cycle(self.internet, INTERNET.len()),
             Field::Loopback => self.loopback = !self.loopback,
             Field::Private => self.private = cycle(self.private, PRIVATE.len()),
@@ -1364,27 +1453,97 @@ impl<'a> Wizard<'a> {
         }
     }
 
+    /// Asks the repository for its add-ons in the background, when one it may have is to be shown
+    /// with its size: the screen does not wait for the answer.
+    fn ask_repo(&mut self) {
+        if self.addons.iter().all(|a| a.installed) {
+            return;
+        }
+        let (answer, asked) = std::sync::mpsc::channel();
+        let url = self.place.repo.clone();
+        std::thread::spawn(move || {
+            let _ = answer.send(crate::addons::release(&url));
+        });
+        self.repo = Repo::Asking(asked);
+    }
+
+    /// Takes the repository's answer when it has come: whether it has just now.
+    fn repo_answered(&mut self) -> bool {
+        let Repo::Asking(asked) = &self.repo else { return false };
+        match asked.try_recv() {
+            Ok(answer) => self.learn(answer),
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => self.repo = Repo::Unasked,
+        }
+        true
+    }
+
+    /// What the repository's answer says of the add-ons in the list: their downloads' sizes. A
+    /// proposed one it does not have, or that it could not be asked about, is not to be on: the
+    /// guest does not start with an add-on that is not here.
+    fn learn(&mut self, answer: Result<Vec<Asset>, String>) {
+        let mut left_off: Vec<&str> = Vec::new();
+        for addon in self.addons.iter_mut().filter(|a| !a.installed) {
+            let asset = answer.as_ref().ok().map(|assets| assets.iter().find(|asset| asset.name == addon.name));
+            if let Some(asset) = asset {
+                addon.size = asset.map(|asset| asset.size);
+                addon.offered = asset.is_some();
+            }
+            if addon.proposed {
+                addon.on = asset.flatten().is_some();
+                if !addon.on {
+                    left_off.push(&addon.name);
+                }
+            }
+        }
+        if !left_off.is_empty() {
+            let why = match &answer {
+                Ok(_) => "not in the add-on repository".to_string(),
+                Err(error) => error.clone(),
+            };
+            self.status = Some((Tone::Warn, format!("{} left off: {why}", left_off.join(", "))));
+        }
+        self.repo = Repo::Answered(answer);
+    }
+
     /// The add-ons of the repository join the list.
     fn list_repo(&mut self, term: &mut Terminal) {
-        self.status = Some((Tone::Info, format!("Asking {} for its add-ons…", self.place.repo)));
-        self.draw(term);
-        match crate::addons::release(&self.place.repo) {
-            Ok(assets) => {
+        if !matches!(self.repo, Repo::Answered(Ok(_))) {
+            self.status = Some((Tone::Info, format!("Asking {} for its add-ons…", self.place.repo)));
+            self.draw(term);
+            let asked = match std::mem::replace(&mut self.repo, Repo::Unasked) {
+                Repo::Asking(asked) => asked.recv().ok(),
+                _ => None,
+            };
+            let answer = asked.unwrap_or_else(|| crate::addons::release(&self.place.repo));
+            self.status = None;
+            self.learn(answer);
+        }
+        match &self.repo {
+            Repo::Answered(Ok(assets)) => {
                 let before = self.addons.len();
                 for asset in assets {
-                    match self.addons.iter_mut().find(|a| a.name == asset.name) {
-                        Some(addon) => addon.size = Some(asset.size),
-                        None => self.addons.push(Addon { name: asset.name, about: String::new(), installed: false, size: Some(asset.size), on: false }),
+                    if !self.addons.iter().any(|a| a.name == asset.name) {
+                        self.addons.push(Addon {
+                            name: asset.name.clone(),
+                            about: String::new(),
+                            installed: false,
+                            size: Some(asset.size),
+                            offered: true,
+                            on: false,
+                            proposed: false,
+                        });
                     }
                 }
                 self.repo_listed = true;
                 let new = self.addons.len() - before;
                 if self.focus == Field::More {
-                    self.focus = if new > 0 { Field::Addon(before) } else { Field::Internet };
+                    self.focus = if new > 0 { Field::Addon(before) } else { Field::Cpus };
                 }
-                self.status = Some((Tone::Good, format!("{new} more in the repository; one turned on is downloaded when you save")));
+                self.status.get_or_insert((Tone::Good, format!("{new} more in the repository; one turned on is downloaded when you save")));
             }
-            Err(error) => self.status = Some((Tone::Bad, error)),
+            Repo::Answered(Err(error)) => self.status = Some((Tone::Bad, error.clone())),
+            _ => {}
         }
     }
 
@@ -1441,11 +1600,11 @@ impl<'a> Wizard<'a> {
         }
     }
 
-    /// Downloads the add-ons turned on that are not here, writes the conf, says what changed.
-    /// An add-on that does not arrive stays off.
+    /// Downloads the add-ons turned on that are not here, writes the conf, says what changed, and
+    /// compiles what it downloaded when asked to (last: the conf is written however long that
+    /// takes, or if it is stopped). An add-on that does not arrive stays off.
     fn save(&self, outcome: &Outcome) -> Result<(), String> {
-        let wanted: Vec<String> =
-            self.addons.iter().filter(|a| a.on && !a.installed && a.size.is_some()).map(|a| a.name.clone()).collect();
+        let wanted: Vec<String> = self.addons.iter().filter(|a| a.downloads()).map(|a| a.name.clone()).collect();
         let mut failed = Vec::new();
         for name in &wanted {
             if let Err(error) = crate::addons::get(std::slice::from_ref(name), self.place) {
@@ -1480,6 +1639,12 @@ impl<'a> Wizard<'a> {
         }
         if !failed.is_empty() {
             println!("  left off, not downloaded: {}", failed.join(", "));
+        }
+        let arrived: Vec<String> = wanted.into_iter().filter(|name| !failed.contains(name)).collect();
+        if self.compile && !arrived.is_empty() {
+            if let Err(error) = crate::addons::compile_downloaded(&arrived, self.place) {
+                eprintln!("launcher: not compiled: {error}");
+            }
         }
         if let Some(why) = unread {
             eprintln!("launcher: saved, not started: {why}");
@@ -1519,6 +1684,7 @@ pub fn run(place: &Place, mode: Mode, problem: Option<String>) -> Result<Outcome
         wizard.status = Some((Tone::Bad, problem));
     }
     let mut term = Terminal::open()?;
+    wizard.ask_repo();
     let mut drawn = None;
     let step = 'run: loop {
         if drawn != Some(term.size()) {
@@ -1526,6 +1692,9 @@ pub fn run(place: &Place, mode: Mode, problem: Option<String>) -> Result<Outcome
             drawn = Some(term.size());
         }
         let keys = term.keys(400)?;
+        if wizard.repo_answered() {
+            drawn = None;
+        }
         for key in &keys {
             match wizard.key(*key, &mut term) {
                 Step::Stay => {}
@@ -1584,7 +1753,7 @@ mod tests {
         let place = place("first", &["agent", "c-sh"]);
         let mut wizard = Wizard::new(&place, Mode::FirstRun, TEMPLATE.into(), false);
         assert!(wizard.agent_on() && !wizard.addons.iter().find(|a| a.name == "c-sh").unwrap().on);
-        assert_eq!(wizard.addons[0].about, "the agent add-on");
+        assert_eq!(addon(&wizard, "agent").about, "the agent add-on");
         wizard.preset = 0;
         wizard.key = "sk-ant-api03-abcdefghijklmnop".into();
         assert!(wizard.dirty());
@@ -1592,7 +1761,8 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         let at = lines.iter().position(|l| *l == "addon = agent").unwrap();
         assert_eq!(lines[at + 1], "addon-config = agent:apiKey=sk-ant-api03-abcdefghijklmnop");
-        assert_eq!(text.lines().count(), TEMPLATE.lines().count() + 1);
+        // its key, and the recommended add-ons
+        assert_eq!(text.lines().count(), TEMPLATE.lines().count() + 1 + RECOMMENDED.len());
         assert!(report.iter().all(|line| !line.contains("abcdefgh")), "{report:?}");
         assert!(has(&args(&text), "--addon", "agent"));
         // and read back, nothing more to change
@@ -1600,6 +1770,102 @@ mod tests {
         assert_eq!(again.key, "sk-ant-api03-abcdefghijklmnop");
         assert!(!again.dirty());
         assert_eq!(again.compose(&[], false).unwrap(), (text, vec![]));
+        std::fs::remove_dir_all(place.dir.parent().unwrap()).unwrap();
+    }
+
+    fn addon<'w>(wizard: &'w Wizard, name: &str) -> &'w Addon {
+        wizard.addons.iter().find(|a| a.name == name).unwrap()
+    }
+
+    /// The add-on's line on the screen.
+    fn line(wizard: &Wizard, name: &str) -> String {
+        let i = wizard.addons.iter().position(|a| a.name == name).unwrap();
+        wizard.field_line(Field::Addon(i), 100).into_iter().map(|(text, _)| text).collect()
+    }
+
+    fn names(wizard: &Wizard) -> Vec<String> {
+        wizard.addons.iter().map(|a| a.name.clone()).collect()
+    }
+
+    #[test]
+    fn add_ons_show_their_sizes() {
+        let place = place("sizes", &["agent", "c-sh"]);
+        std::fs::File::create(place.dir.join("c-sh.cpio")).unwrap().set_len(2_513_624).unwrap();
+        let mut wizard = Wizard::new(&place, Mode::Asked, "addon = gone\n".into(), true);
+        assert_eq!(names(&wizard), ["c-docu", "wpe", "agent", "c-sh", "gone"]);
+        assert_eq!(line(&wizard, "agent"), "   [ ] agent                       0.0 MB  the agent add-on");
+        assert_eq!(line(&wizard, "c-sh"), "   [ ] c-sh                        2.5 MB  the c-sh add-on");
+        assert_eq!(line(&wizard, "wpe"), format!("   [ ] wpe                    ↓            {}", RECOMMENDED[1].1));
+        assert_eq!(line(&wizard, "gone"), "   [x] gone                                not in the add-on folder");
+        assert_eq!(wizard.download_note(), None);
+        wizard.learn(Ok(vec![Asset::of("c-docu", 31_200_000), Asset::of("wpe", 62_049_000), Asset::of("agent", 900_000)]));
+        assert_eq!(line(&wizard, "wpe"), format!("   [ ] wpe                    ↓   62.0 MB  {}", RECOMMENDED[1].1));
+        assert_eq!(line(&wizard, "agent"), "   [ ] agent                       0.0 MB  the agent add-on");
+        assert_eq!(line(&wizard, "gone"), "   [x] gone                                not in the add-on repository");
+        for (name, note) in [("wpe", "↓ 62.0 MB to download when you save"), ("c-docu", "↓ 93.2 MB to download when you save")] {
+            wizard.toggle(wizard.addons.iter().position(|a| a.name == name).unwrap());
+            assert_eq!(wizard.download_note().as_deref(), Some(note));
+        }
+        std::fs::remove_dir_all(place.dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_network_comes_first_and_compiling_is_asked_about_where_there_is_a_download() {
+        let place = place("rows", &["agent", "c-sh"]);
+        let titles = |wizard: &Wizard| wizard.rows().iter().filter_map(|row| if let Row::Title(title) = row { Some(*title) } else { None }).collect::<Vec<_>>();
+        let mut wizard = Wizard::new(&place, Mode::Asked, "addon = agent\n".into(), true);
+        assert_eq!(titles(&wizard), ["Network", "Coding agent", "Add-ons", "Machine", "Starting"]);
+        assert_eq!((wizard.fields()[0], wizard.focus), (Field::Internet, Field::Internet));
+        assert!(!wizard.fields().contains(&Field::Compile) && !wizard.compile);
+        wizard.toggle(1);
+        let fields = wizard.fields();
+        let at = fields.iter().position(|f| *f == Field::Compile).unwrap();
+        assert_eq!((fields[at - 1], fields[at + 1]), (Field::More, Field::Cpus));
+        // The conf has nothing of it.
+        let before = wizard.compose(&[], true).unwrap();
+        wizard.compile = true;
+        assert_eq!(wizard.compose(&[], true).unwrap(), before);
+        // The cursor of a first run is still on what it needs.
+        assert!(matches!(Wizard::new(&place, Mode::FirstRun, TEMPLATE.into(), false).focus, Field::ApiKey | Field::Button(_)));
+        std::fs::remove_dir_all(place.dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_recommended_add_ons_are_proposed_while_nothing_is_set_up() {
+        let place = place("proposed", &["agent", "c-sh"]);
+        let on = |wizard: &Wizard| wizard.addons.iter().filter(|a| a.on).map(|a| a.name.clone()).collect::<Vec<_>>();
+        // A first run, and --wizard with the conf the runtime came with.
+        let first = Wizard::new(&place, Mode::FirstRun, "cpus = 4\n".into(), true);
+        assert_eq!(on(&first), ["c-docu", "wpe", "agent"]);
+        assert_eq!(first.download_note().as_deref(), Some("↓ 2 to download when you save"));
+        let mut asked = Wizard::new(&place, Mode::Asked, TEMPLATE.into(), true);
+        assert_eq!(on(&asked), ["c-docu", "wpe"]);
+        // Set up: what is off stays off.
+        for conf in ["addon = agent\n", "addon = c-sh\ncpus = 4\n", "cpus = 4\n"] {
+            let wizard = Wizard::new(&place, Mode::Asked, conf.into(), true);
+            assert!(wizard.download_note().is_none() && !wizard.dirty(), "{conf}");
+        }
+        // The repository does not answer: off, as the guest would not start with one that is not
+        // here; on again once it does; what was turned off by hand stays off.
+        asked.learn(Err("no network".into()));
+        assert_eq!((on(&asked), asked.dirty()), (vec![], false));
+        assert_eq!(asked.status.as_ref().map(|s| s.1.as_str()), Some("c-docu, wpe left off: no network"));
+        assert!(line(&asked, "wpe").ends_with("the add-on repository did not answer"));
+        asked.learn(Ok(vec![Asset::of("c-docu", 31_200_000)]));
+        assert_eq!(on(&asked), ["c-docu"]);
+        assert_eq!(asked.status.as_ref().map(|s| s.1.as_str()), Some("wpe left off: not in the add-on repository"));
+        asked.toggle(0);
+        asked.toggle(1);
+        asked.learn(Ok(vec![Asset::of("c-docu", 31_200_000), Asset::of("wpe", 62_049_000)]));
+        assert!(on(&asked).is_empty());
+        // In the conf though not here (an update took it away): downloaded on saving.
+        let gone = Wizard::new(&place, Mode::Asked, "addon = wpe\n".into(), true);
+        assert!(addon(&gone, "wpe").downloads() && !addon(&gone, "wpe").proposed && !addon(&gone, "c-docu").on);
+        // Here already: as any other, but first.
+        std::fs::write(place.dir.join("wpe.cpio"), b"070701").unwrap();
+        let here = Wizard::new(&place, Mode::FirstRun, TEMPLATE.into(), true);
+        assert_eq!((names(&here), on(&here)), (vec!["c-docu".into(), "wpe".into(), "agent".into(), "c-sh".into()], vec!["c-docu".into(), "wpe".into(), "agent".into()]));
+        assert!(!addon(&here, "wpe").downloads() && addon(&here, "c-docu").downloads());
         std::fs::remove_dir_all(place.dir.parent().unwrap()).unwrap();
     }
 
@@ -1671,6 +1937,7 @@ mod tests {
     fn machine_and_wizard_settings() {
         let place = place("machine", &[]);
         let mut wizard = Wizard::new(&place, Mode::Asked, TEMPLATE.into(), true);
+        wizard.addons.iter_mut().for_each(|a| a.on = false);
         assert!(!wizard.dirty() && wizard.work == "work" && wizard.cpus == 2 && wizard.show);
         (wizard.cpus, wizard.work, wizard.python, wizard.show, wizard.private) = (4, "~/projects".into(), false, false, 1);
         let (text, _) = wizard.compose(&[], false).unwrap();
@@ -1693,7 +1960,8 @@ mod tests {
         let conf = "addon = agent\naddon-config = agent:apiKey=${KEY}\naddon-config = agent:model=claude-sonnet-5-5\n";
         let mut wizard = Wizard::new(&place, Mode::Asked, conf.into(), true);
         assert_eq!((wizard.key.as_str(), wizard.model.as_str()), ("${KEY}", "claude-sonnet-5-5"));
-        wizard.addons[0].on = false;
+        let agent = wizard.addons.iter().position(|a| a.name == "agent").unwrap();
+        wizard.addons[agent].on = false;
         let (off, _) = wizard.compose(&[], true).unwrap();
         assert!(!args(&off).iter().any(|a| a.starts_with("--addon")));
         // what --addons enable (or the wizard) would bring back
@@ -1701,7 +1969,7 @@ mod tests {
         assert!(!read.agent_on());
         assert_eq!((read.key.as_str(), read.model.as_str()), ("${KEY}", "claude-sonnet-5-5"));
         let mut on = read;
-        on.addons[0].on = true;
+        on.addons[agent].on = true;
         on.model = "claude-opus-5-5".into();
         let (text, _) = on.compose(&[], true).unwrap();
         assert_eq!(text, "addon = agent\naddon-config = agent:apiKey=${KEY}\naddon-config = agent:model=claude-opus-5-5\n");

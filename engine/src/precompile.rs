@@ -3,9 +3,9 @@
 //!
 //! A large guest program takes long to compile (the wpe add-on's browser, 167 MB of WebAssembly:
 //! about a minute on a 3-core computer, 3 GB of memory), and that used to happen in the guest's
-//! first exec of it, with the user waiting. Here every WebAssembly program and shared library of
-//! [`LARGE`] or more in an image (one that imports the guest kernel's `linux` calls or has a
-//! `dylink.0` section) is compiled with the settings a machine's engine has (machine.rs
+//! first exec of it, with the user waiting. Here every WebAssembly program and shared library in
+//! an image, whatever its size (one that imports the guest kernel's `linux` calls or has a
+//! `dylink.0` section), is compiled with the settings a machine's engine has (machine.rs
 //! `engine_config`; `--no-preempt` for one that runs with it), and the image file is replaced by
 //! the archive as it was followed by the compiled programs and a stamp that indexes them
 //! (compiled_image.rs). A machine that boots with the image maps them from there (image_fs.rs,
@@ -17,21 +17,19 @@
 //! this engine and these settings is left as it is; one compiled for another (an engine update,
 //! the other preemption setting) is compiled again, starting from its archive. A program the
 //! program cache directory already has compiled is copied from there instead, and the directory's
-//! copy is removed: the image's is the one used now. The launcher runs this after `--addons get`
-//! and for `--addons compile` (engine/src/bin/launcher/addons.rs).
+//! copy is removed: the image's is the one used now. The launcher runs this for `--addons compile`
+//! and after `--addons get --compile` (engine/src/bin/launcher/addons.rs).
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use wasmtime::{Engine, Module};
 
 use crate::compiled_image::{aligned, Program, Stamp};
-use crate::program_cache::LARGE;
 
 /// What `compile` takes.
 const USAGE: &str = "usage: collabo-core-engine compile [--no-preempt] IMAGE.cpio...";
@@ -82,7 +80,7 @@ fn compile_image(engine: &Engine, preempt: bool, image: &Path) -> Result<()> {
     let end = old.as_ref().map_or(before.0, |stamp| stamp.archive_len);
     let found = programs(&file, end).with_context(|| format!("{} is not a cpio archive", image.display()))?;
     if found.is_empty() {
-        eprintln!("{name}: no program of {} or more in it; nothing to compile", megabytes(LARGE as u64));
+        eprintln!("{name}: no programs in it; nothing to compile");
         return Ok(());
     }
     let settings = crate::program_cache::settings_name(engine);
@@ -143,16 +141,15 @@ fn identity(file: &File) -> Result<(u64, Option<SystemTime>)> {
     Ok((meta.len(), meta.modified().ok()))
 }
 
-/// The programs and shared libraries of [`LARGE`] or more in the archive (its first `end`
-/// bytes), each once.
+/// The programs and shared libraries in the archive (its first `end` bytes), each once.
 fn programs(file: &File, end: u64) -> Result<Vec<Found>> {
     let entries = crate::image_fs::entries(BufReader::new(file.try_clone()?), end).map_err(anyhow::Error::msg)?;
     let mut found: Vec<Found> = Vec::new();
     for entry in entries {
-        if entry.mode & 0o170000 != 0o100000 || entry.size < LARGE as u64 {
+        let mut magic = [0u8; 8];
+        if entry.mode & 0o170000 != 0o100000 || entry.size < magic.len() as u64 {
             continue;
         }
-        let mut magic = [0u8; 8];
         read_at(file, &mut magic, entry.offset)?;
         if magic != *b"\0asm\x01\0\0\0" {
             continue;
@@ -281,20 +278,24 @@ fn with_progress<T>(what: &str, work: impl FnOnce() -> T) -> T {
         eprintln!("{what}: compiling");
         return work();
     }
-    let done = Arc::new(AtomicBool::new(false));
+    // The ticker stops when `working` is dropped: at once, as a small program compiles in less
+    // than its tick.
+    let (working, done) = channel::<()>();
     let ticker = {
-        let (done, what, started) = (done.clone(), what.to_string(), Instant::now());
+        let (what, started) = (what.to_string(), Instant::now());
         std::thread::spawn(move || {
-            while !done.load(Ordering::Relaxed) {
+            loop {
                 eprint!("\r{what}: compiling… {} s ", started.elapsed().as_secs());
                 let _ = std::io::stderr().flush();
-                std::thread::sleep(Duration::from_millis(500));
+                if done.recv_timeout(Duration::from_millis(500)) != Err(RecvTimeoutError::Timeout) {
+                    break;
+                }
             }
             eprint!("\r\x1b[K");
         })
     };
     let result = work();
-    done.store(true, Ordering::Relaxed);
+    drop(working);
     let _ = ticker.join();
     result
 }
@@ -335,5 +336,51 @@ mod tests {
         assert!(!is_guest_code(&module(&[("wasi_snapshot_preview1", "fd_write")], false)));
         assert!(!is_guest_code(&module(&[], false)));
         assert!(!is_guest_code(b"\0asm\x01\0\0\0 broken"));
+    }
+
+    /// A cpio archive (newc) of these files.
+    fn cpio(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data) in files.iter().copied().chain([("TRAILER!!!", &b""[..])]) {
+            let fields = [0, 0o100755, 0, 0, 1, 0, data.len(), 0, 0, 0, 0, name.len() + 1, 0];
+            out.extend_from_slice(b"070701");
+            fields.iter().for_each(|f| out.extend_from_slice(format!("{f:08x}").as_bytes()));
+            for part in [[name.as_bytes(), b"\0"].concat().as_slice(), data] {
+                out.extend_from_slice(part);
+                out.resize(out.len().next_multiple_of(4), 0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn programs_of_any_size_compile_and_run_from_the_image() {
+        let dir = std::env::temp_dir().join(format!("collabo-precompile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("small.cpio");
+        let program = module(&[("linux", "small_program_test")], false);
+        let data = module(&[], false);
+        assert!(program.len() < 100);
+        let archive = cpio(&[("bin/a", &program), ("bin/same", &program), ("share/data.wasm", &data), ("share/x", b"\0asm"), ("share/empty", b"")]);
+        std::fs::write(&image, &archive).unwrap();
+
+        let engine = Engine::new(&crate::machine::engine_config(true)).unwrap();
+        compile_image(&engine, true, &image).unwrap();
+        let file = File::open(&image).unwrap();
+        let stamp = Stamp::read(&file).unwrap();
+        assert_eq!(stamp.archive_len, archive.len() as u64);
+        assert_eq!(stamp.programs.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["bin/a"]);
+        // A second time there is nothing to do.
+        let before = identity(&file).unwrap();
+        compile_image(&engine, true, &image).unwrap();
+        assert_eq!(identity(&File::open(&image).unwrap()).unwrap(), before);
+
+        // What runs the program takes it from the image, and only it.
+        crate::program_cache::add_image(&image, file, &stamp);
+        assert!(crate::program_cache::in_image(&engine, &program));
+        assert!(!crate::program_cache::in_image(&engine, &data));
+        let loaded = crate::program_cache::load_or_compile(&engine, &program).unwrap();
+        assert_eq!(loaded.imports().map(|i| i.name().to_string()).collect::<Vec<_>>(), ["small_program_test"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

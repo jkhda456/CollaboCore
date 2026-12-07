@@ -6,11 +6,11 @@
 //! puts `<name>.*` in the add-on folder and each `licenses/FILE` in app/licenses as
 //! `addon-<name>-FILE`, replacing what was there; there are no versions to choose from.
 //!
-//! Then (unless `--no-compile`) it compiles the add-on's programs into its cpio file, as
-//! `compile NAME...` does: the engine's `compile` command (engine/src/precompile.rs) with the
-//! conf's preemption setting, so that their first run in the guest does not wait for the compiler
-//! (a minute and more for the wpe add-on's browser). The download replaced the file, and the
-//! compiled programs of the version before went with it.
+//! With `--compile` it then compiles the add-on's programs into its cpio file, as `compile NAME...`
+//! does: the engine's `compile` command (engine/src/precompile.rs) with the conf's preemption
+//! setting, so that their first run in the guest does not wait for the compiler (a minute and more
+//! for the wpe add-on's browser). The download replaced the file, and the compiled programs of the
+//! version before went with it.
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,31 +44,38 @@ pub struct Compiler {
     pub preempt: bool,
 }
 
-/// `launcher --addons [list | get [--no-compile] NAME... | compile [NAME...] | enable NAME... |
+/// `launcher --addons [list | get [--compile] NAME... | compile [NAME...] | enable NAME... |
 /// disable NAME...]`.
 pub fn command(args: &[String], place: &Place) -> Result<i32, String> {
     match args.first().map(String::as_str) {
         None | Some("list") if args.len() <= 1 => list(place),
         Some("get") => {
-            let names: Vec<String> = args[1..].iter().filter(|a| *a != "--no-compile").cloned().collect();
-            if names.is_empty() {
-                return Err("--addons get needs the name of an add-on (launcher --addons list)".into());
-            }
-            if let Some(option) = names.iter().find(|name| name.starts_with('-')) {
-                return Err(format!("--addons get takes --no-compile and names, not {option}"));
-            }
-            let compile = !args[1..].iter().any(|a| a == "--no-compile");
-            get_then(&names, place, compile)
+            let (names, then_compile) = get_args(&args[1..])?;
+            let names = get(&names, place)?;
+            if then_compile { compile_downloaded(&names, place) } else { Ok(0) }
         }
         Some("compile") => compile_named(&args[1..], place),
         Some("enable") if args.len() > 1 => crate::switch::switch(&args[1..], true, place),
         Some("disable") if args.len() > 1 => crate::switch::switch(&args[1..], false, place),
         Some(sub @ ("enable" | "disable")) => Err(format!("--addons {sub} needs the name of an add-on (launcher --addons list)")),
         _ => Err(format!(
-            "--addons takes list, get NAME..., compile [NAME...], enable NAME... or disable NAME..., not {}",
+            "--addons takes list, get [--compile] NAME..., compile [NAME...], enable NAME... or disable NAME..., not {}",
             args.join(" ")
         )),
     }
+}
+
+/// What `get` is given: the add-ons, and whether to compile them too (`--compile`).
+fn get_args(args: &[String]) -> Result<(Vec<String>, bool), String> {
+    let names: Vec<String> = args.iter().filter(|a| *a != "--compile").cloned().collect();
+    if names.is_empty() {
+        return Err("--addons get needs the name of an add-on (launcher --addons list)".into());
+    }
+    if let Some(option) = names.iter().find(|name| name.starts_with('-')) {
+        return Err(format!("--addons get takes --compile and names, not {option}"));
+    }
+    let compile = names.len() < args.len();
+    Ok((names, compile))
 }
 
 /// One add-on of the release.
@@ -77,6 +84,13 @@ pub(crate) struct Asset {
     pub(crate) name: String,
     pub(crate) size: u64,
     url: String,
+}
+
+#[cfg(test)]
+impl Asset {
+    pub(crate) fn of(name: &str, size: u64) -> Asset {
+        Asset { name: name.into(), size, url: String::new() }
+    }
 }
 
 /// An add-on's name from its zip's: `-wasm.zip` (or `.zip`) off.
@@ -183,8 +197,21 @@ fn compile_named(names: &[String], place: &Place) -> Result<i32, String> {
     compile(&names, place)
 }
 
+/// Compiles the programs of add-ons just downloaded, and says so when not all of them did (they
+/// compile at their first run then); the exit status.
+pub(crate) fn compile_downloaded(names: &[String], place: &Place) -> Result<i32, String> {
+    let status = compile(names, place)?;
+    if status != 0 {
+        eprintln!(
+            "launcher: downloaded, but not all of it compiled; what did not compiles at its first run (launcher --addons compile {} tries again)",
+            names.join(" ")
+        );
+    }
+    Ok(status)
+}
+
 /// Runs the engine's `compile` on the add-ons' images; its exit status.
-pub(crate) fn compile(names: &[String], place: &Place) -> Result<i32, String> {
+fn compile(names: &[String], place: &Place) -> Result<i32, String> {
     let compiler = place.compiler.as_ref().ok_or("this launcher has no engine to compile with")?;
     let mut command = Command::new(&compiler.engine);
     command.arg("compile");
@@ -196,35 +223,8 @@ pub(crate) fn compile(names: &[String], place: &Place) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
-/// Downloads the add-ons, then compiles their programs (a compile that fails only says so: they
-/// compile at their first run then, as before).
-pub(crate) fn get(names: &[String], place: &Place) -> Result<i32, String> {
-    get_then(names, place, true)
-}
-
-fn get_then(names: &[String], place: &Place, compile_them: bool) -> Result<i32, String> {
-    let names = download_all(names, place)?;
-    if compile_them && place.compiler.is_some() {
-        let failed = match compile(&names, place) {
-            Ok(0) => false,
-            Ok(_) => true,
-            Err(error) => {
-                eprintln!("launcher: {error}");
-                true
-            }
-        };
-        if failed {
-            eprintln!(
-                "launcher: not all of it compiled ahead; what did not compiles at its first run (launcher --addons compile {} tries again)",
-                names.join(" ")
-            );
-        }
-    }
-    Ok(0)
-}
-
 /// Downloads and installs the add-ons; their names as the release has them.
-fn download_all(names: &[String], place: &Place) -> Result<Vec<String>, String> {
+pub(crate) fn get(names: &[String], place: &Place) -> Result<Vec<String>, String> {
     let assets = release(&place.repo)?;
     let mut wanted: Vec<&Asset> = Vec::new();
     for name in names {
@@ -347,6 +347,21 @@ mod tests {
         assert_eq!(addon_name("plain.zip"), Some("plain"));
         assert_eq!(addon_name("-wasm.zip"), None);
         assert!(super::assets(&serde_json::json!({"message": "Not Found"})).is_err());
+    }
+
+    #[test]
+    fn get_compiles_only_when_asked() {
+        let args = |line: &str| line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(get_args(&args("wpe node")), Ok((args("wpe node"), false)));
+        for line in ["--compile wpe node", "wpe --compile node", "wpe node --compile"] {
+            assert_eq!(get_args(&args(line)), Ok((args("wpe node"), true)), "{line}");
+        }
+        for line in ["", "--compile"] {
+            assert!(get_args(&args(line)).unwrap_err().contains("needs the name"), "{line}");
+        }
+        for option in ["--no-compile", "--fast"] {
+            assert!(get_args(&args(&format!("wpe {option}"))).unwrap_err().ends_with(&format!("not {option}")));
+        }
     }
 
     #[test]

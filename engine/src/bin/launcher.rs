@@ -22,10 +22,10 @@
 //!
 //! `launcher --addons list` lists the add-ons of the add-on repository's latest release (marking
 //! those in the add-on folder, and naming those only there), `launcher --addons get NAME...`
-//! downloads them into it again (addons.rs) and compiles their programs into their images with
-//! the engine (`collabo-core-engine compile`, engine/src/precompile.rs), which `launcher --addons
-//! compile [NAME...]` does alone. `addons-repo = URL` (or `OWNER/REPO`) in launcher.conf
-//! names another repository. `launcher --addons enable|disable NAME...` turns add-ons on and off
+//! downloads them into it again (addons.rs). `launcher --addons compile [NAME...]` compiles their
+//! programs into their images with the engine (`collabo-core-engine compile`,
+//! engine/src/precompile.rs); `get --compile NAME...` does both. `addons-repo = URL` (or
+//! `OWNER/REPO`) in launcher.conf names another repository. `launcher --addons enable|disable NAME...` turns add-ons on and off
 //! in the conf it reads, uncommenting or commenting out their lines (switch.rs).
 //!
 //! `launcher --version` prints the version (the engine's: they are built together) and the
@@ -91,14 +91,15 @@ Usage:
   launcher --config FILE                  read FILE instead of launcher.conf (with --dry-run too;
                                           both go before the engine options)
   launcher --addons [list]                the add-ons in the add-on repository (and which are here)
-  launcher --addons get NAME...           download those add-ons (always the latest) into this runtime,
-                                          then compile their programs into them as compile does
-                                          (--no-compile: not)
+  launcher --addons get [--compile] NAME...
+                                          download those add-ons (always the latest) into this runtime;
+                                          --compile: and compile their programs as compile does
   launcher --addons compile [NAME...]     compile the add-ons' programs ahead (the ones on in
                                           launcher.conf when none is named), into their own
                                           .cpio files: their first run then waits for no
                                           compiler. Only for this computer and this engine; a
-                                          download replaces it, an --update needs it again
+                                          download replaces it (get --compile for both), an
+                                          --update needs it again
   launcher --addons enable NAME...        turn add-ons on in launcher.conf (or --config's file):
                                           `# addon = NAME` uncommented, else `addon = NAME` added
                                           at the end of its `# --- Add-ons ---` block (or file)

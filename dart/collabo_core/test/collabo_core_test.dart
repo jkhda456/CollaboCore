@@ -292,8 +292,8 @@ void main() {
     });
   });
 
-  // The guided-arrow add-on is bundled; without it in the runtime's app/images/addons these are
-  // skipped.
+  // The guided-arrow add-on is not bundled: these run with a runtime that has it in
+  // app/images/addons, and are skipped otherwise.
   group('cheat tools', () {
     final hasGa = File('${CollaboRuntime.locate().directory}/app/images/addons/guided-arrow.cpio').existsSync();
     late CollaboCore cs;

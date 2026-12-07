@@ -982,9 +982,10 @@ class TermTools {
 }
 
 /// Tools for verified command-line cheat sheets, with the guided-arrow add-on
-/// (`addons: {'guided-arrow': {}}`, bundled with the runtime): tldr pages and the sheets cheat.sh
-/// serves, offline, from reviewed upstream repositories at a pinned commit — examples to trust
-/// rather than to find with a web search. `cheat_lookup` shows a command's pages (only the
+/// (`addons: {'guided-arrow': {}}`; not bundled with the runtime: `launcher --addons get
+/// guided-arrow` puts it there): tldr pages and the sheets cheat.sh serves, offline, from reviewed
+/// upstream repositories at a pinned commit — examples to trust rather than to find with a web
+/// search. `cheat_lookup` shows a command's pages (only the
 /// examples that mention some words, if given), `cheat_search` finds examples by task across every
 /// sheet, `cheat_info` says where a page came from (upstream URL at the commit, license).
 ///

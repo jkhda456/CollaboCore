@@ -174,7 +174,7 @@ fi
 for name in $shipped; do
   licenses="$ROOT/addons/$name/out/licenses"
   [[ -d "$licenses" ]] || continue
-  for file in "$licenses"/*; do cp "$file" "$OUT/licenses/addon-$name-$(basename "$file")"; done
+  for file in "$licenses"/*; do base="$(basename "$file")"; cp "$file" "$OUT/licenses/addon-$name-${base#addon-$name-}"; done
 done
 
 echo "== engine ready"

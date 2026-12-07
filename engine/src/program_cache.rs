@@ -32,22 +32,24 @@ use std::time::SystemTime;
 use anyhow::Result;
 use wasmtime::{Engine, Module};
 
-/// Smaller programs compile in well under a second; they stay in memory only.
-pub const LARGE: usize = 1 << 20;
+/// Smaller programs compile in well under a second; the directory does not keep them (an image
+/// they were compiled into does).
+const LARGE: usize = 1 << 20;
 /// What the directory may hold before the least recently used files are deleted.
 const BUDGET: u64 = 2 << 30;
 
 /// Compiles `bytes`, or maps what was compiled from the same bytes before: into an image this
 /// machine booted with, or by an earlier machine.
 pub fn load_or_compile(engine: &Engine, bytes: &[u8]) -> Result<Module> {
-    if bytes.len() < LARGE {
+    let large = bytes.len() >= LARGE;
+    if !large && IN_IMAGES.lock().unwrap().is_empty() {
         return compile(engine, bytes);
     }
     let name = sha256_hex(bytes);
     if let Some(module) = from_image(engine, &name) {
         return Ok(module);
     }
-    let Some(dir) = cache_dir() else {
+    let Some(dir) = cache_dir().filter(|_| large) else {
         return compile(engine, bytes);
     };
     let path = dir.join(file_name(engine, &name));
@@ -181,6 +183,12 @@ fn from_image(engine: &Engine, name: &str) -> Option<Module> {
 #[cfg(test)]
 pub fn image_program(name: &str, settings: &str) -> Option<(u64, usize)> {
     IN_IMAGES.lock().unwrap().get(&(name.to_string(), settings.to_string())).map(|p| (p.offset, p.length))
+}
+
+/// Whether the program is mapped from an image (tests).
+#[cfg(test)]
+pub fn in_image(engine: &Engine, bytes: &[u8]) -> bool {
+    from_image(engine, &sha256_hex(bytes)).is_some()
 }
 
 /// Every compile, small ones too: what the compiler freed stays with the allocator otherwise (the
