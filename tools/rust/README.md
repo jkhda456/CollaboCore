@@ -6,8 +6,9 @@ One cargo workspace, built for the guest by `build.sh` (the `rust` step of `tool
 | crate | binary | what |
 |---|---|---|
 | `archive` | `collabo-archive` | xz, zstd, lz4, 7z and zip (and unxz, xzcat, lzma, unlzma, lzcat, unzstd, zstdcat, zstdmt, unlz4, lz4cat, 7za, 7zr), picked by the name it runs as |
-| `data` | `collabo-data` | the data format tools, as busybox: jq, plutil and yq, picked by the name it runs as (the image links `/usr/bin/jq`, `plutil`, `yq` to it) or by the first argument (`collabo-data plutil -p x.plist`); `collabo-data --list` |
+| `data` | `collabo-data`, `collabo-data-parquet` | the data format tools, as busybox, in two binaries so that the light tools do not load the heavy ones' code: jq, plutil and yq in `collabo-data`, the parquet-* tools in `collabo-data-parquet`; each picked by the name it runs as (the image links `/usr/bin/jq`, `plutil`, `yq` to the first, `parquet-read`, ... to the second) or by the first argument (`collabo-data plutil -p x.plist`), and either binary hands a tool of the other to it (`collabo-data parquet-read x.parquet`); `collabo-data --list` lists all |
 | `jq` | (library) | the JSON processor, following jq's development tree (1.8) |
+| `parquet` | (library) | arrow-rs's Parquet command-line tools, those of its parquet crate 60.2.0: parquet-read, parquet-schema, parquet-rowcount, parquet-layout, parquet-index, parquet-show-bloom-filter, parquet-concat, parquet-rewrite, parquet-fromcsv (below) |
 | `plutil` | (library) | Apple's plutil and CoreFoundation's property lists, following swift-corelibs-foundation 6.4.2 (below) |
 | `yq` | (library) | YAML, JSON, XML, ... following mikefarah/yq 4.54.1 |
 | `git-lfs` | `git-lfs` | Git LFS, following git-lfs 3.8.0: every command, its configuration, messages and protocols |
@@ -32,6 +33,23 @@ more than 17 digits are Doubles (Foundation's NSDecimalNumber); a dictionary kee
 XML plist's declared encoding is one of UTF-8/16/32, US-ASCII and ISO-8859-1. libplist (LGPL-2.1)
 was a reference for the formats and is the second implementation `tests/plutil-difftest.py`
 compares against.
+
+The parquet-* tools are arrow-rs's own programs (`src/bin` of the parquet crate 60.2.0,
+Apache-2.0: `parquet/LICENSE-arrow-rs`, `parquet/NOTICE-arrow-rs`), each `fn main()` made a
+`main(argv)`, over the crate itself: every encoding, nested types, page indexes, bloom filters,
+and the codecs snappy, gzip, brotli, LZ4 (Hadoop and raw) and ZSTD (LZO, as in the original,
+not). Their help, messages, exit statuses and panics (the standard message and status 101) are
+the originals'. Two patches to the crate: `patches/parquet-60.2.0-zstd.patch` puts structured-zstd
+in the place of the C zstd library for ZSTD pages (so the ZSTD pages the tools write are not C
+zstd's bytes), and parquet-fromcsv reads `-C zstd` input with it too, frame after frame;
+`patches/parquet-60.2.0-dup.patch` clones a file for its chunk readers with
+fcntl(F_DUPFD_CLOEXEC) on the guest, whose std has no `File::try_clone` (without it no file named
+on the command line could be read there). Other differences: a panic ends the program where it
+is (the build aborts on panic; the hook exits with 101), so a file being written lacks what the
+original's unwinding would still flush (often just its 4-byte header); a closed stdout pipe ends
+it quietly (collabo-data's SIGPIPE) where the original panics; `parquet-read -j` sorts object
+keys itself, as the original's serde_json does, because git-lfs turns on serde_json's
+`preserve_order` for the whole workspace build.
 
 The codecs are pure Rust crates; lz4's is our port of lz4 1.10.0's library (`archive/src/lz4/`:
 the fast compressor, the mid, hash-chain and optimal compressors of levels 2..12, the frame
@@ -66,6 +84,17 @@ Fixes to crates.io crates are patches in `patches/<crate>-<version>-<what>.patch
 - `tests/zip-difftest.py OUR_DIR REF_DIR` — zip against Info-ZIP's zip 3.0 built from zip30.tar.gz
   (`make -f unix/Makefile generic`): 88 cases of messages, exit codes and archives record by record
   (what depends on the deflate bytes masked), each archive also tested by Info-ZIP's unzip.
+- parquet: `tests/parquet-difftest.py OUR_DIR REF_DIR TESTING_DIR` — every file of
+  apache/parquet-testing (260, the broken and encrypted ones too) through all the readers, then
+  parquet-rewrite (18 setting sets), parquet-concat and parquet-fromcsv (dialects, codecs, errors),
+  against the originals (`cargo install parquet@60.2.0 --locked --features cli --root DIR`):
+  output, messages and status the same, written files byte for byte except with ZSTD (then the
+  same rows and schema; a file a panic cut short is the known difference above). Run with a
+  Python that has pyarrow and cramjam (`uv venv; uv pip install pyarrow cramjam`) it also has
+  pyarrow read every written file that is not the original's bytes, reads pyarrow's C-zstd files
+  at levels -5..22, has pyarrow read our ZSTD at 0..22, and feeds parquet-fromcsv CSV compressed
+  by cramjam (zstd in several frames with a skippable one). All of it agrees (2026-12-10: 3750
+  runs the same, 453 files the same bytes, 25 cut short by a panic, 8 ZSTD files the same rows).
 - jq: `jq --run-tests` with jq's own `tests/*.test`; `tests/jq-difftest.py` and `tests/jq-fuzz.py`
   compare with a jq built from its sources.
 - plutil: `tests/plutil-difftest.py files OUR_PLUTIL PLISTUTIL DIR` — every file (libplist's

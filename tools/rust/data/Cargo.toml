@@ -1,7 +1,7 @@
 [package]
 name = "collabo-data"
 version = "0.1.0"
-description = "The guest's data format tools in one binary, as busybox: jq, plutil and yq, picked by the name it runs as"
+description = "The guest's data format tools, as busybox: jq, plutil and yq in collabo-data, the parquet-* tools in collabo-data-parquet, picked by the name they run as"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -10,8 +10,14 @@ publish.workspace = true
 name = "collabo-data"
 path = "src/main.rs"
 
+# The heavy part: arrow-rs's parquet-* tools (src/multicall.rs says why apart).
+[[bin]]
+name = "collabo-data-parquet"
+path = "src/parquet.rs"
+
 [dependencies]
 collabo-jq = { path = "../jq" }
+collabo-parquet = { path = "../parquet" }
 collabo-plutil = { path = "../plutil" }
 collabo-yq = { path = "../yq" }
 libc = "0.2"

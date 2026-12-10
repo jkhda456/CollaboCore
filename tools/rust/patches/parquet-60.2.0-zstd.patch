@@ -1,0 +1,168 @@
+parquet 60.2.0: ZSTD pages through structured-zstd (pure Rust, the crate tools/rust/archive's
+zstd uses, with our patches) instead of the zstd crate's C library: the guest's tools compile
+no C. The codec is always built in (parquet's own `zstd` feature, which pulls the C library,
+stays off), compresses each page as one frame with its content size and no checksum, as
+zstd::bulk does, and decodes into exactly the page's uncompressed size. The compressed bytes
+are structured-zstd's, not C zstd's, at the same level numbers (negative to 22, 0 = 3).
+
+diff -ru a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-10 11:54:05.913821546 +0000
++++ b/Cargo.toml	2026-12-10 11:54:26.033567684 +0000
+@@ -603,6 +603,11 @@
+ optional = true
+ default-features = false
+ 
++[dependencies.structured-zstd]
++version = "0.0.58"
++features = ["std"]
++default-features = false
++
+ [dependencies.tokio]
+ version = "1.0"
+ features = [
+diff -ru a/src/compression.rs b/src/compression.rs
+--- a/src/compression.rs	2026-12-10 11:54:05.929441203 +0000
++++ b/src/compression.rs	2026-12-10 12:00:11.902331878 +0000
+@@ -148,14 +148,15 @@
+             feature = "flate2",
+             feature = "lz4",
+             feature = "snap",
+-            feature = "zstd"
++            // ZSTD is always there (structured-zstd).
++            all()
+         ),
+         expect(unreachable_code)
+     )]
+     #[cfg_attr(
+         all(
+             not(test),
+-            not(all(feature = "brotli", feature = "flate2", feature = "zstd"))
++            not(all(feature = "brotli", feature = "flate2"))
+         ),
+         expect(unused_variables)
+     )]
+@@ -190,13 +191,7 @@
+                 "Disabled feature at compile time: lz4".into(),
+             ))
+         }
+-        CodecType::ZSTD(level) => {
+-            #[cfg(any(feature = "zstd", test))]
+-            return Ok(Some(Box::new(ZSTDCodec::new(level))));
+-            Err(ParquetError::General(
+-                "Disabled feature at compile time: zstd".into(),
+-            ))
+-        }
++        CodecType::ZSTD(level) => Ok(Some(Box::new(ZSTDCodec::new(level)))),
+         CodecType::LZ4_RAW => {
+             #[cfg(any(feature = "lz4", test))]
+             return Ok(Some(Box::new(LZ4RawCodec::new())));
+@@ -514,22 +509,24 @@
+ #[cfg(all(feature = "experimental", any(feature = "lz4", test)))]
+ pub use lz4_codec::*;
+ 
+-#[cfg(any(feature = "zstd", test))]
++/// ZSTD through structured-zstd (pure Rust) in place of the zstd crate's C library, always
++/// built in (collaboCore: the guest's tools compile no C). Frames as `zstd::bulk` makes them:
++/// one frame with the content size in its header and no checksum.
+ mod zstd_codec {
+     use crate::compression::{Codec, ZstdLevel};
+-    use crate::errors::Result;
+-    use std::io::Cursor;
++    use crate::errors::{ParquetError, Result};
++    use structured_zstd::decoding::{FrameContentSize, FrameDecoder, read_frame_header_info};
++    use structured_zstd::encoding::{CompressionLevel, compress_slice_to_vec};
+ 
+     /// Codec for Zstandard compression algorithm.
+     ///
+-    /// Uses `zstd::bulk` API with reusable compressor/decompressor contexts
+-    /// to avoid the overhead of reinitializing contexts for each operation.
++    /// Keeps its decompressor between pages, as the zstd crate's reusable context did; the
++    /// compressor is made for each page (structured-zstd's FrameCompressor is not `Send`, which
++    /// a codec must be).
+     pub struct ZSTDCodec {
+         level: ZstdLevel,
+-        // Created on first use, because writers only compress and readers only
+-        // decompress.
+-        compressor: Option<zstd::bulk::Compressor<'static>>,
+-        decompressor: Option<zstd::bulk::Decompressor<'static>>,
++        // Created on first use, because readers only decompress.
++        decompressor: Option<FrameDecoder>,
+     }
+ 
+     impl ZSTDCodec {
+@@ -537,7 +534,6 @@
+         pub(crate) fn new(level: ZstdLevel) -> Self {
+             Self {
+                 level,
+-                compressor: None,
+                 decompressor: None,
+             }
+         }
+@@ -554,44 +550,39 @@
+             let len = uncompress_size
+                 .or_else(|| {
+                     // Get the decompressed size from the zstd frame header
+-                    zstd::zstd_safe::get_frame_content_size(input_buf)
+-                        .ok()
+-                        .flatten()
+-                        .map(|size| size as usize)
++                    match read_frame_header_info(input_buf, false).map(|i| i.content_size) {
++                        Ok(FrameContentSize::Known(size)) => usize::try_from(size).ok(),
++                        _ => None,
++                    }
+                 })
+                 .unwrap_or_else(|| input_buf.len().saturating_mul(4));
+-            output_buf.reserve(len);
+-
+-            let mut cursor = Cursor::new(output_buf);
+-            cursor.set_position(offset as u64);
+-            let len = self
++            // Room for exactly `len` bytes after what the buffer holds, as zstd's
++            // decompress_to_buffer writes at most the space it is given.
++            output_buf.reserve_exact(len);
++            output_buf.resize(offset + len, 0);
++            let decoded = self
+                 .decompressor
+-                .get_or_insert_with(|| {
+-                    zstd::bulk::Decompressor::new().expect("can create zstd decompressor")
+-                })
+-                .decompress_to_buffer(input_buf, &mut cursor)?;
+-            Ok(len)
++                .get_or_insert_with(FrameDecoder::new)
++                .decode_all(input_buf, &mut output_buf[offset..]);
++            match decoded {
++                Ok(n) => {
++                    output_buf.truncate(offset + n);
++                    Ok(n)
++                }
++                Err(e) => {
++                    output_buf.truncate(offset);
++                    Err(ParquetError::External(Box::new(e)))
++                }
++            }
+         }
+ 
+         fn compress(&mut self, input_buf: &[u8], output_buf: &mut Vec<u8>) -> Result<()> {
+-            let offset = output_buf.len();
+-            let len = zstd::zstd_safe::compress_bound(input_buf.len());
+-            output_buf.reserve(len);
+-
+-            let mut cursor = Cursor::new(output_buf);
+-            cursor.set_position(offset as u64);
+-            let _written = self
+-                .compressor
+-                .get_or_insert_with(|| {
+-                    zstd::bulk::Compressor::new(self.level.compression_level())
+-                        .expect("valid zstd compression level")
+-                })
+-                .compress_to_buffer(input_buf, &mut cursor)?;
++            let level = CompressionLevel::Level(self.level.compression_level());
++            output_buf.extend_from_slice(&compress_slice_to_vec(input_buf, level));
+             Ok(())
+         }
+     }
+ }
+-#[cfg(any(feature = "zstd", test))]
+ pub use zstd_codec::*;
+ 
+ /// Represents a valid zstd compression level.

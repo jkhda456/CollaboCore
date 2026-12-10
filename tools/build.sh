@@ -24,8 +24,9 @@
 #   gui             the display for GUI programs: `gui` (server and command line, Rust),
 #                   libcollabo-gui and gui-demo (C); our own, in gui/ (gui/README.md)
 #   rust            our Rust reimplementations, in rust/ (rust/README.md): xz, zstd, lz4, 7z and
-#                   zip (one binary, collabo-archive, under each name), jq, plutil and yq (one
-#                   binary, collabo-data, the same way), git-lfs, rsync
+#                   zip (one binary, collabo-archive, under each name), jq, plutil and yq
+#                   (collabo-data, the same way) and arrow-rs's parquet-* tools (its other part,
+#                   collabo-data-parquet), git-lfs, rsync
 #
 # telnet, wget, nc, ftpget and ssl_client come with busybox in the base image; so do xz, unxz,
 # xzcat, lzma, unlzma and lzcat (decompression only), which this image's links replace.
@@ -475,6 +476,10 @@ echo "== cpio"   # always: packing takes a second
     $(for n in xz unxz xzcat lzma unlzma lzcat zstd unzstd zstdcat zstdmt lz4 unlz4 lz4cat 7z 7za 7zr zip; do echo "--link usr/bin/$n=collabo-archive"; done) \
     --file usr/bin/collabo-data="$STAGE/usr/bin/collabo-data" \
     $(for n in jq plutil yq; do echo "--link usr/bin/$n=collabo-data"; done) \
+    --file usr/bin/collabo-data-parquet="$STAGE/usr/bin/collabo-data-parquet" \
+    $(for n in parquet-concat parquet-fromcsv parquet-index parquet-layout parquet-read parquet-rewrite \
+               parquet-rowcount parquet-schema parquet-show-bloom-filter; do
+        echo "--link usr/bin/$n=collabo-data-parquet"; done) \
     --file usr/bin/git-lfs="$STAGE/usr/bin/git-lfs" \
     --file usr/bin/rsync="$STAGE/usr/bin/rsync" \
     --file usr/bin/svn="$STAGE/usr/bin/svn" \

@@ -4,6 +4,7 @@
 #
 #   usr/bin/collabo-archive   xz, zstd, lz4, 7z and zip in one binary; the image links their names to it
 #   usr/bin/collabo-data      jq, plutil and yq in one binary, the same way
+#   usr/bin/collabo-data-parquet  the parquet-* tools, the same way (collabo-data's other part)
 #   usr/bin/git-lfs           Git Large File Storage
 #   usr/bin/rsync             rsync 3.5.2 (client, server and daemon; threads and processes for fork)
 #
@@ -29,10 +30,11 @@ TARGET=wasm32-unknown-linux-musl
 NIGHTLY=nightly-2026-07-22   # as python/build-rust-toolchain.sh
 B="$N/build/rust"
 STAGE="${STAGE:-$N/stage}"
-BINS=(collabo-archive collabo-data git-lfs rsync)
+BINS=(collabo-archive collabo-data collabo-data-parquet git-lfs rsync)
 # The names the multi-call binaries answer to (the image links them; HOST=1 links them too).
 APPLETS_ARCHIVE="xz unxz xzcat lzma unlzma lzcat zstd unzstd zstdcat zstdmt lz4 unlz4 lz4cat 7z 7za 7zr zip"
 APPLETS_DATA="jq plutil yq"
+APPLETS_DATA_PARQUET="parquet-concat parquet-fromcsv parquet-index parquet-layout parquet-read parquet-rewrite parquet-rowcount parquet-schema parquet-show-bloom-filter"
 
 [[ -f "$U/sysroot/lib/crt1.o" ]] || { echo "missing userspace/sysroot; run: ./build.sh userspace" >&2; exit 1; }
 bash "$ROOT/python/build-rust-toolchain.sh" >/dev/null
@@ -62,6 +64,7 @@ if [[ -n "${HOST:-}" ]]; then
   cargo +"$NIGHTLY" build --release --manifest-path "$B/src/Cargo.toml" --target-dir "$B/host" "${PATCHED[@]}"
   for n in $APPLETS_ARCHIVE; do ln -sf collabo-archive "$B/host/release/$n"; done
   for n in $APPLETS_DATA; do ln -sf collabo-data "$B/host/release/$n"; done
+  for n in $APPLETS_DATA_PARQUET; do ln -sf collabo-data-parquet "$B/host/release/$n"; done
   exit 0
 fi
 
@@ -118,6 +121,9 @@ cp "$W/jq/COPYING-jq" "$B/licenses/jq.MIT.txt"
 # and CoreFoundation property list code in swift-corelibs-foundation 6.4.2 (Apache-2.0).
 cp "$W/yq/LICENSE-yq" "$B/licenses/yq.MIT.txt"
 cp "$W/plutil/LICENSE-swift-corelibs-foundation" "$B/licenses/plutil-swift-corelibs-foundation.Apache-2.0.txt"
+# The parquet-* tools are arrow-rs's (the parquet crate's src/bin), Apache-2.0 with its NOTICE.
+cp "$W/parquet/LICENSE-arrow-rs" "$B/licenses/parquet-arrow-rs.Apache-2.0.txt"
+cp "$W/parquet/NOTICE-arrow-rs" "$B/licenses/parquet-arrow-rs.NOTICE.txt"
 cp "$W/git-lfs/LICENSE-git-lfs.md" "$B/licenses/git-lfs.MIT.txt"
 # rsync is a port of rsync 3.5.2, so under its licence (GPL-3.0-or-later, with its OpenSSL/xxhash
 # linking exception).

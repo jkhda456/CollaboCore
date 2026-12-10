@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The tools of tools.cpio written in Rust (and openssl), run in the guest: xz, zstd, lz4 and 7z
-# round trips, collabo-data's jq, plutil and yq, git-lfs (clean/smudge filters, a push to a
+# round trips, collabo-data's jq, plutil and yq, collabo-data-parquet's parquet-* tools, git-lfs (clean/smudge filters, a push to a
 # file:// remote and a clone from it, ls-files, fsck, prune), and rsync (local copies, the daemon
 # and its exec hooks). Needs a built runtime (dist/runtime).
 #
@@ -73,7 +73,49 @@ check "plutil -expect: the message, exit 1" "$out" "a.plist: Value at \[n\] expe
 check "plutil -expect exit status" "$out" "^expect=1$"
 check "collabo-data plutil -convert swift" "$out" "^let a : \[String : Any\] = \[$"
 check "yq" "$out" '^\{"a":1,"b":\["x","y"\]\}$'
-check "collabo-data --list" "$out" "^jq plutil yq $"
+check "collabo-data --list" "$out" "^jq plutil yq parquet-concat parquet-fromcsv parquet-index parquet-layout parquet-read parquet-rewrite parquet-rowcount parquet-schema parquet-show-bloom-filter $"
+
+out="$(guest 600 '
+cd /tmp && printf "message m {\n required int32 id;\n optional binary name (STRING);\n optional double x;\n}\n" > s.txt
+seq 1 20000 | sed "s/.*/&,name &,&.5/" > in.csv
+parquet-fromcsv -s s.txt -i in.csv -o a.parquet -c zstd && echo fromcsv-ok
+parquet-rowcount a.parquet 2>&1
+parquet-read -n 2 -j a.parquet
+parquet-schema a.parquet | grep -c "OPTIONAL"
+parquet-layout a.parquet | grep -q "\"ZSTD" && echo layout-zstd-ok
+parquet-read a.parquet | md5sum > a.sum
+for c in none snappy gzip brotli lz4 lz4-raw zstd; do
+  parquet-rewrite -i a.parquet -o r.parquet --compression $c && parquet-read r.parquet | md5sum | cmp -s - a.sum && echo "rewrite-$c-ok"
+done
+parquet-rewrite -i a.parquet -o z.parquet --compression zstd --compression-level 19 --writer-version 2.0 &&
+  parquet-read - < z.parquet | md5sum | cmp -s - a.sum && echo zstd19-stdin-ok
+head -n 10000 in.csv | zstd -q -c > in.zst && tail -n 10000 in.csv | zstd -q -19 -c >> in.zst
+parquet-fromcsv -s s.txt -i in.zst -o b.parquet -C zstd && parquet-read b.parquet | md5sum | cmp -s - a.sum && echo csv-zstd-ok
+parquet-concat c.parquet a.parquet b.parquet && parquet-rowcount c.parquet 2>&1
+parquet-rewrite -i a.parquet -o f.parquet --bloom-filter-enabled true && parquet-show-bloom-filter f.parquet id -- 5 -3
+parquet-index f.parquet id | head -2 | tail -1 | cut -c1-20
+parquet-read nope.parquet 2>&1 | grep -o "Unable to open file"; parquet-read nope.parquet 2>/dev/null; echo "status=$?"
+collabo-data parquet-rowcount c.parquet 2>&1 | sed "s/^/via-front: /"
+echo "[1]" | collabo-data-parquet jq -c ".[0]+1" | sed "s/^/via-part: /"
+ls -l /usr/bin/jq /usr/bin/parquet-read | sed "s/.* -> /link: /"')"
+check "parquet-fromcsv -c zstd" "$out" "^fromcsv-ok$"
+check "parquet-rowcount" "$out" "^File a.parquet: rowcount=20000$"
+check "parquet-read -j" "$out" '^\{"id":2,"name":"name 2","x":2.5\}$'
+check "parquet-schema" "$out" "^2$"
+check "parquet-layout" "$out" "^layout-zstd-ok$"
+for c in none snappy gzip brotli lz4 lz4-raw zstd; do check "parquet-rewrite --compression $c" "$out" "^rewrite-$c-ok$"; done
+check "zstd level 19, parquet-read from stdin" "$out" "^zstd19-stdin-ok$"
+check "parquet-fromcsv -C zstd (two frames, zstd's)" "$out" "^csv-zstd-ok$"
+check "parquet-concat" "$out" "^File c.parquet: rowcount=40000$"
+check "parquet-show-bloom-filter" "$out" "^Value 5 is present in bloom filter$"
+check "parquet-show-bloom-filter, absent" "$out" "^Value -3 is absent in bloom filter$"
+check "parquet-index" "$out" "^Page     0 at offset"
+check "parquet-read panic: message" "$out" "^Unable to open file$"
+check "parquet-read panic: status 101" "$out" "^status=101$"
+check "collabo-data hands parquet-* to collabo-data-parquet" "$out" "^via-front: File c.parquet: rowcount=40000$"
+check "collabo-data-parquet hands jq to collabo-data" "$out" "^via-part: 2$"
+check "jq links to collabo-data" "$out" "^link: collabo-data$"
+check "parquet-read links to collabo-data-parquet" "$out" "^link: collabo-data-parquet$"
 
 out="$(guest 60 'printf abc | openssl dgst -sha256')"
 check "openssl dgst" "$out" "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

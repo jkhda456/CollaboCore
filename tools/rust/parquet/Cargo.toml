@@ -1,0 +1,34 @@
+[package]
+name = "collabo-parquet"
+# The version of arrow-rs's parquet crate whose command-line tools these are.
+version = "60.2.0"
+description = "arrow-rs's Parquet command-line tools (parquet-read, parquet-schema, ...), as applets of collabo-data-parquet"
+edition.workspace = true
+# The tools are arrow-rs's (src/bin of the parquet crate), so its licence: LICENSE-arrow-rs,
+# NOTICE-arrow-rs.
+license = "Apache-2.0"
+publish.workspace = true
+
+[dependencies]
+# Without parquet's `zstd` feature (the zstd crate builds C zstd): patches/parquet-60.2.0-zstd.patch
+# gives it ZSTD through structured-zstd. The rest is parquet's default set and `cli`, as
+# `cargo install parquet --features cli` builds the tools.
+parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "base64", "simdutf8", "cli"] }
+arrow-array = "=60.2.0"
+arrow-csv = "=60.2.0"
+arrow-schema = "=60.2.0"
+# As parquet's own dependencies (its `cli` feature): the same features give the same help and
+# error texts.
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "env", "help", "error-context", "usage"] }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+bytes = { version = "1.1", default-features = false, features = ["std"] }
+# parquet-fromcsv's --csv-compression decoders, parquet's own codec crates.
+snap = { version = "1.0", default-features = false }
+brotli = { version = "9.0", default-features = false, features = ["std"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
+structured-zstd = { version = "0.0.58", default-features = false, features = ["std", "hash", "ldm", "kernel-scalar", "kernel-simd128"] }
+
+[dev-dependencies]
+tempfile = { version = "3.0", default-features = false }

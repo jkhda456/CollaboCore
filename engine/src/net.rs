@@ -19,6 +19,20 @@
 //! Nothing is ever dropped on the way to the guest: frames wait in a queue until the guest
 //! offers a buffer, so the stack needs no retransmission of its own.
 //!
+//! The data a connection holds is bounded the way Linux bounds a socket's buffers, so the flow
+//! control of both ends reaches through the stack instead of ending in its memory:
+//!   - from the host socket to the guest (a socket's send buffer): at most `HOST_DATA_LIMIT`
+//!     waits for the guest's window; past it the reader stops reading, the host's receive
+//!     buffer fills, and its window makes the peer wait;
+//!   - from the guest to the host socket (a receive buffer): at most `GUEST_DATA_LIMIT` waits
+//!     for the host socket. The window the guest is offered (at most `WINDOW`) is what is left of
+//!     that, so a slow peer makes the guest wait; it never takes back what it offered (its right
+//!     edge does not move left), data past it is not taken, and the guest is told when the window
+//!     is half open again (it would otherwise wait for its persist timer);
+//!   - all connections together (tcp_mem): past `TOTAL_LIMIT` a connection takes no more than
+//!     `GUARANTEED` either way (its reader waits, its window offers no more), which each may
+//!     always hold, so one the guest reads goes on while others are full.
+//!
 //! What the policy allows leaves through `egress.rs`: this computer's sockets and resolver, or,
 //! with a VPN, the tunnel (its DNS servers answer the names, connections and pings go through
 //! it, and nothing else does).
@@ -27,7 +41,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -61,9 +75,57 @@ const RST: u8 = 1 << 2;
 const PSH: u8 = 1 << 3;
 const ACK: u8 = 1 << 4;
 
-/// What the guest may receive at once, and the most we send before it acknowledges.
+/// What the guest may receive at once, and the most we send before it acknowledges; also the
+/// largest window offered to the guest (no window scaling).
 const WINDOW: u32 = 64 * 1024;
 const MAX_SEGMENT: usize = 1400;
+/// The most of a host socket's data one connection holds for the guest.
+const HOST_DATA_LIMIT: usize = 256 * 1024;
+/// The most of the guest's data one connection holds for its host socket. More than a window,
+/// as a socket's receive buffer is, so the window stays open while the writer catches up.
+const GUEST_DATA_LIMIT: usize = 256 * 1024;
+/// The most the writer hands the host socket at once (the pieces waiting, joined).
+const WRITE_CHUNK: usize = 64 * 1024;
+/// The most all connections hold together, both ways, before their readers wait...
+const TOTAL_LIMIT: usize = 64 * 1024 * 1024;
+/// ...except for what each may always hold.
+const GUARANTEED: usize = 64 * 1024;
+/// How much of the host socket's data the reader takes at once.
+const READ_CHUNK: usize = 32 * 1024;
+/// A reader waiting for room looks again this often, whether or not it was woken.
+const ROOM_RECHECK: Duration = Duration::from_secs(1);
+
+/// The guest's TCP data the stack holds, all connections and both ways together.
+#[derive(Default)]
+struct Held {
+    bytes: AtomicUsize,
+    /// Readers waiting for `bytes` to fall below `TOTAL_LIMIT`.
+    waiting: AtomicUsize,
+}
+
+/// A piece of the guest's data on its way to a host socket (or to the gateway's DNS over TCP).
+/// It counts against its connection's window and the total until it is dropped: written, or
+/// thrown away with the connection.
+struct ToHost {
+    bytes: Vec<u8>,
+    queued: Arc<AtomicUsize>,
+    held: Arc<Held>,
+}
+
+impl ToHost {
+    fn new(bytes: Vec<u8>, queued: &Arc<AtomicUsize>, held: &Arc<Held>) -> ToHost {
+        queued.fetch_add(bytes.len(), Ordering::Relaxed);
+        held.bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+        ToHost { bytes, queued: queued.clone(), held: held.clone() }
+    }
+}
+
+impl Drop for ToHost {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+        self.held.bytes.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+    }
+}
 
 /// What the host tells the app about the guest's packet-level activity.
 #[derive(Debug, Clone)]
@@ -165,24 +227,103 @@ struct Connection {
     receive_next: u32,
     /// What the guest says it can take.
     peer_window: u32,
-    /// Data from the host socket, waiting for the guest's window.
+    /// Data from the host socket, waiting for the guest's window (at most `HOST_DATA_LIMIT`).
     outgoing: VecDeque<u8>,
     /// To the host socket's writer thread.
-    to_host: Option<Sender<Vec<u8>>>,
+    to_host: Option<Sender<ToHost>>,
+    /// The guest's data on its way there, not yet written (at most `GUEST_DATA_LIMIT`).
+    queued: Arc<AtomicUsize>,
+    /// The right edge of the window last offered to the guest: what it may send up to.
+    window_edge: u32,
+    held: Arc<Held>,
+    /// The reader waits for room in `outgoing` (or in the total), on `room` with `connections`.
+    reader_waiting: bool,
+    room: Arc<Condvar>,
     socket: Option<Stream>,
     established: bool,
     /// The host closed its side and everything before this sequence number is sent.
     host_closed: bool,
     fin_sent: bool,
     guest_finished: bool,
-    closed: bool,
 }
 
 impl Connection {
+    #[allow(clippy::too_many_arguments)]
+    fn new(id: u64, guest_target: Ipv4Addr, guest_port: u16, port: u16, initial: u32, receive_next: u32, peer_window: u32, held: &Arc<Held>) -> Connection {
+        Connection {
+            id,
+            guest_target,
+            guest_port,
+            port,
+            send_next: initial,
+            send_unacked: initial,
+            receive_next,
+            peer_window: peer_window.max(1),
+            outgoing: VecDeque::new(),
+            to_host: None,
+            queued: Arc::new(AtomicUsize::new(0)),
+            window_edge: receive_next.wrapping_add(WINDOW),
+            held: held.clone(),
+            reader_waiting: false,
+            room: Arc::new(Condvar::new()),
+            socket: None,
+            established: false,
+            host_closed: false,
+            fin_sent: false,
+            guest_finished: false,
+        }
+    }
+
     /// The bytes the guest still has room for.
     fn sendable(&self) -> usize {
         let in_flight = self.send_next.wrapping_sub(self.send_unacked) as usize;
         (self.peer_window as usize).saturating_sub(in_flight).min(self.outgoing.len())
+    }
+
+    /// What the window last offered still holds past `receive_next`: what the guest may send.
+    fn offered(&self) -> usize {
+        (self.window_edge.wrapping_sub(self.receive_next) as i32).max(0) as usize
+    }
+
+    /// The window to put in a segment now: what is open, but never less than what was offered
+    /// already (its right edge does not move left). Remembers its right edge.
+    fn advertise(&mut self) -> u32 {
+        let over_total = self.held.bytes.load(Ordering::Relaxed) >= TOTAL_LIMIT;
+        let window = open_window(self.queued.load(Ordering::Relaxed), over_total).max(self.offered());
+        self.window_edge = self.receive_next.wrapping_add(window as u32);
+        window as u32
+    }
+
+    /// Host data for the guest, to be sent as its window allows.
+    fn hold(&mut self, bytes: &[u8]) {
+        self.outgoing.extend(bytes);
+        self.held.bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+    }
+
+    fn take(&mut self, length: usize) -> Vec<u8> {
+        self.held.bytes.fetch_sub(length, Ordering::Relaxed);
+        self.outgoing.drain(..length).collect()
+    }
+
+    /// Passes the guest's data on to the host socket's writer (it counts until written).
+    fn pass_to_host(&self, bytes: &[u8]) {
+        if let Some(to_host) = &self.to_host {
+            // A writer that has stopped hands the piece back, and dropping it uncounts it.
+            let _ = to_host.send(ToHost::new(bytes.to_vec(), &self.queued, &self.held));
+        }
+    }
+}
+
+/// The window open to a connection holding `queued` of the guest's data: what is left of
+/// `GUEST_DATA_LIMIT` (past the total limit, of `GUARANTEED`), at most `WINDOW`.
+fn open_window(queued: usize, over_total: bool) -> usize {
+    let limit = if over_total { GUARANTEED } else { GUEST_DATA_LIMIT };
+    limit.saturating_sub(queued).min(WINDOW as usize)
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.held.bytes.fetch_sub(self.outgoing.len(), Ordering::Relaxed);
     }
 }
 
@@ -198,6 +339,7 @@ pub struct Stack {
     waker: Mutex<Waker>,
     pending: Mutex<Pending>,
     connections: Mutex<HashMap<(u16, Ipv4Addr, u16), Connection>>,
+    held: Arc<Held>,
     /// Addresses DNS handed out, and the name that asked for them: a connection to an address
     /// is allowed when the name it came from is.
     resolved: Mutex<HashMap<Ipv4Addr, Vec<String>>>,
@@ -250,6 +392,7 @@ impl Stack {
             waker: Mutex::new(Waker::default()),
             pending: Mutex::new(Pending::default()),
             connections: Mutex::new(HashMap::new()),
+            held: Arc::new(Held::default()),
             resolved: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
             asker,
@@ -726,7 +869,7 @@ impl Stack {
     /// clients that ask over TCP. It is not this computer's port 53 (`allowHostLoopback` is
     /// not asked): each message the guest sends is answered by `answer_dns`, in order.
     fn open_dns(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), id: u64, sequence: u32, window: u32, guest_port: u16) {
-        let (sender, receiver) = channel::<Vec<u8>>();
+        let (sender, receiver) = channel::<ToHost>();
         let reply = {
             let mut connections = self.connections.lock().unwrap();
             if connections.contains_key(&key) {
@@ -734,35 +877,19 @@ impl Stack {
             }
             let initial = rand_sequence();
             let reply = tcp_segment(GATEWAY, guest_port, dns::PORT, initial, sequence.wrapping_add(1), SYN | ACK, WINDOW, &[]);
-            connections.insert(
-                key,
-                Connection {
-                    id,
-                    guest_target: GATEWAY,
-                    guest_port,
-                    port: dns::PORT,
-                    send_next: initial.wrapping_add(1),
-                    send_unacked: initial,
-                    receive_next: sequence.wrapping_add(1),
-                    peer_window: window.max(1),
-                    outgoing: VecDeque::new(),
-                    to_host: Some(sender),
-                    socket: None,
-                    established: true,
-                    host_closed: false,
-                    fin_sent: false,
-                    guest_finished: false,
-                    closed: false,
-                },
-            );
+            let mut connection = Connection::new(id, GATEWAY, guest_port, dns::PORT, initial, sequence.wrapping_add(1), window, &self.held);
+            connection.send_next = initial.wrapping_add(1);
+            connection.to_host = Some(sender);
+            connection.established = true;
+            connections.insert(key, connection);
             reply
         };
         self.send(reply);
         let stack = self.clone();
         std::thread::spawn(move || {
             let mut buffer: Vec<u8> = Vec::new();
-            while let Ok(bytes) = receiver.recv() {
-                buffer.extend_from_slice(&bytes);
+            while let Ok(piece) = receiver.recv() {
+                buffer.extend_from_slice(&piece.bytes);
                 while buffer.len() >= 2 && buffer.len() >= 2 + u16::from_be_bytes([buffer[0], buffer[1]]) as usize {
                     let length = u16::from_be_bytes([buffer[0], buffer[1]]) as usize;
                     let message: Vec<u8> = buffer.drain(..2 + length).skip(2).collect();
@@ -770,11 +897,15 @@ impl Stack {
                     {
                         let mut connections = stack.connections.lock().unwrap();
                         let Some(connection) = connections.get_mut(&key) else { return };
-                        connection.outgoing.extend((answer.len() as u16).to_be_bytes());
-                        connection.outgoing.extend(&answer);
+                        connection.hold(&(answer.len() as u16).to_be_bytes());
+                        connection.hold(&answer);
                     }
                     stack.flush(Some(key), false);
                 }
+                // The questions it carried are answered: its room in the window is the guest's
+                // again (while they were being answered, the guest could not pile up more).
+                drop(piece);
+                stack.taken_by_host(key);
             }
             // The guest has finished sending (or the connection is gone): so has the resolver.
             if let Some(connection) = stack.connections.lock().unwrap().get_mut(&key) {
@@ -828,9 +959,7 @@ impl Stack {
         if flags & RST != 0 {
             let id = connection.id;
             let (ip, port) = (connection.guest_target.to_string(), connection.port);
-            connection.closed = true;
-            close_socket(connection);
-            connections.remove(&key);
+            self.forget(&mut connections, &key);
             drop(connections);
             self.report(Event::Connect { id, ip, port, phase: "closed", blocked: false, reason: None });
             return;
@@ -843,13 +972,16 @@ impl Stack {
             }
         }
 
-        // Only data that continues where the last left off; anything else is re-acknowledged
-        // and the guest sends it again.
-        if !data.is_empty() && sequence == connection.receive_next {
-            connection.receive_next = connection.receive_next.wrapping_add(data.len() as u32);
-            if let Some(to_host) = &connection.to_host {
-                let _ = to_host.send(data.to_vec());
-            }
+        // Only data that continues where the last left off, and of it only what the window
+        // holds; anything else is re-acknowledged and the guest sends it again. A segment that
+        // is not the next one and carries nothing is a zero-window probe or a keepalive (the
+        // byte before the next): answered with an acknowledgment and the window, as Linux does,
+        // or the guest would take the connection for dead.
+        let in_order = sequence == connection.receive_next;
+        if !data.is_empty() && in_order {
+            let take = data.len().min(connection.offered());
+            connection.receive_next = connection.receive_next.wrapping_add(take as u32);
+            connection.pass_to_host(&data[..take]);
         }
         if flags & FIN != 0 && sequence.wrapping_add(data.len() as u32) == connection.receive_next {
             connection.receive_next = connection.receive_next.wrapping_add(1);
@@ -859,7 +991,7 @@ impl Stack {
             // shutting it here would overtake that data (`printf 'GET ...' | nc` got no answer).
             connection.to_host = None;
         }
-        let acknowledge = !data.is_empty() || flags & FIN != 0;
+        let acknowledge = !data.is_empty() || flags & FIN != 0 || !in_order;
         drop(connections);
         self.flush(Some(key), acknowledge);
     }
@@ -889,27 +1021,8 @@ impl Stack {
             if connections.contains_key(&key) {
                 return; // a repeat of a SYN we are already working on
             }
-            connections.insert(
-                key,
-                Connection {
-                    id,
-                    guest_target: destination,
-                    guest_port,
-                    port,
-                    send_next: initial,
-                    send_unacked: initial,
-                    receive_next: sequence.wrapping_add(1),
-                    peer_window: window.max(1),
-                    outgoing: VecDeque::new(),
-                    to_host: None,
-                    socket: None,
-                    established: false,
-                    host_closed: false,
-                    fin_sent: false,
-                    guest_finished: false,
-                    closed: false,
-                },
-            );
+            let connection = Connection::new(id, destination, guest_port, port, initial, sequence.wrapping_add(1), window, &self.held);
+            connections.insert(key, connection);
         }
         let address = SocketAddr::new(IpAddr::V4(target), port);
         let Some(what) = asking else {
@@ -925,7 +1038,7 @@ impl Stack {
                 stack.connect(key, address);
             }
             false => {
-                stack.connections.lock().unwrap().remove(&key);
+                stack.forget(&mut stack.connections.lock().unwrap(), &key);
                 let reason = format!("blocked by the network policy: the app did not allow \"{what}\"");
                 stack.refuse(id, destination, port, guest_port, sequence, reason);
             }
@@ -973,7 +1086,7 @@ impl Stack {
                     let _ = socket.set_nodelay(true);
                     connection.socket = socket.try_clone().ok();
                     connection.established = true;
-                    let (sender, receiver) = channel::<Vec<u8>>();
+                    let (sender, receiver) = channel::<ToHost>();
                     connection.to_host = Some(sender);
                     let reply = tcp_segment(
                         connection.guest_target,
@@ -992,19 +1105,38 @@ impl Stack {
 
                     // One thread writes what the guest sends, another reads what comes back.
                     let writer = socket.try_clone();
+                    let stack = owner.clone();
                     std::thread::spawn(move || {
                         let Ok(mut socket) = writer else { return };
-                        while let Ok(bytes) = receiver.recv() {
-                            if socket.write_all(&bytes).is_err() {
+                        // The guest's segments are small: what has piled up goes in one write.
+                        let mut joined = Vec::with_capacity(WRITE_CHUNK);
+                        while let Ok(first) = receiver.recv() {
+                            let mut pieces = vec![first];
+                            let mut length = pieces[0].bytes.len();
+                            while length < WRITE_CHUNK {
+                                let Ok(piece) = receiver.try_recv() else { break };
+                                length += piece.bytes.len();
+                                pieces.push(piece);
+                            }
+                            let written = match pieces.len() {
+                                1 => socket.write_all(&pieces[0].bytes),
+                                _ => {
+                                    joined.clear();
+                                    pieces.iter().for_each(|piece| joined.extend_from_slice(&piece.bytes));
+                                    socket.write_all(&joined)
+                                }
+                            };
+                            if written.is_err() {
                                 break;
                             }
+                            drop(pieces);
+                            stack.taken_by_host(key);
                         }
                         let _ = socket.shutdown(Shutdown::Write);
                     });
                     owner.read_from_host(key, socket);
                 }
                 Err(error) => {
-                    connection.closed = true;
                     let reply = tcp_segment(
                         connection.guest_target,
                         connection.guest_port,
@@ -1015,7 +1147,7 @@ impl Stack {
                         0,
                         &[],
                     );
-                    connections.remove(&key);
+                    owner.forget(&mut connections, &key);
                     drop(connections);
                     owner.send(reply);
                     owner.report(Event::Connect {
@@ -1031,18 +1163,21 @@ impl Stack {
         });
     }
 
-    /// Reads the host socket until it ends, handing what it gets to the guest.
+    /// Reads the host socket until it ends, handing what it gets to the guest. It reads only
+    /// while the connection has room for it: otherwise the data stays in the host's socket,
+    /// whose window then holds the peer back.
     fn read_from_host(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), mut socket: Stream) {
         let stack = self.clone();
         std::thread::spawn(move || {
-            let mut buffer = vec![0u8; 32 * 1024];
-            loop {
+            while let Some(room) = stack.wait_for_room(key) {
+                // A buffer per read: a reader waiting for room (there may be hundreds) keeps none.
+                let mut buffer = vec![0u8; room.min(READ_CHUNK)];
                 match socket.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(read) => {
                         let mut connections = stack.connections.lock().unwrap();
                         let Some(connection) = connections.get_mut(&key) else { break };
-                        connection.outgoing.extend(&buffer[..read]);
+                        connection.hold(&buffer[..read]);
                         drop(connections);
                         stack.flush(Some(key), false);
                     }
@@ -1056,6 +1191,83 @@ impl Stack {
             }
             stack.flush(Some(key), false);
         });
+    }
+
+    /// Waits until connection `key` may take more of its host socket's data, and says how much;
+    /// None when the connection is gone. Past `HOST_DATA_LIMIT` it waits for the guest to take
+    /// half of that; past `TOTAL_LIMIT` (all connections) for the total to fall, unless the
+    /// connection holds less than `GUARANTEED`.
+    fn wait_for_room(&self, key: (u16, Ipv4Addr, u16)) -> Option<usize> {
+        let mut connections = self.connections.lock().unwrap();
+        let mut counted = false; // in `held.waiting`
+        let room = loop {
+            let Some(connection) = connections.get_mut(&key) else { break None };
+            let holds = connection.outgoing.len();
+            let over_total = self.held.bytes.load(Ordering::Relaxed) >= TOTAL_LIMIT;
+            let limit = if over_total { GUARANTEED } else { HOST_DATA_LIMIT };
+            if holds < limit {
+                connection.reader_waiting = false;
+                break Some(limit - holds);
+            }
+            let for_total = over_total && holds < HOST_DATA_LIMIT;
+            connection.reader_waiting = true;
+            if for_total != counted {
+                match for_total {
+                    true => self.held.waiting.fetch_add(1, Ordering::Relaxed),
+                    false => self.held.waiting.fetch_sub(1, Ordering::Relaxed),
+                };
+                counted = for_total;
+            }
+            // Woken by flush, forget or wake_for_total; looking again now and then all the same.
+            let room = connection.room.clone();
+            connections = room.wait_timeout(connections, ROOM_RECHECK).unwrap().0;
+        };
+        if counted {
+            self.held.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        room
+    }
+
+    /// Wakes the readers waiting for room in the total when there is some. The caller holds
+    /// `connections`, so a reader has either not looked yet or is waiting.
+    fn wake_for_total(&self, connections: &HashMap<(u16, Ipv4Addr, u16), Connection>) {
+        if self.held.waiting.load(Ordering::Relaxed) == 0 || self.held.bytes.load(Ordering::Relaxed) >= TOTAL_LIMIT {
+            return;
+        }
+        for connection in connections.values().filter(|connection| connection.reader_waiting) {
+            connection.room.notify_one();
+        }
+    }
+
+    /// The host socket (or the gateway's resolver) has taken some of the guest's data on
+    /// connection `key`. When the window the guest was last offered is under half and half is
+    /// open again, it is told at once: it may be waiting for room, and would otherwise only probe
+    /// on its persist timer.
+    fn taken_by_host(&self, key: (u16, Ipv4Addr, u16)) {
+        let update = {
+            let connections = self.connections.lock().unwrap();
+            self.wake_for_total(&connections);
+            connections.get(&key).is_some_and(|connection| {
+                let half = WINDOW as usize / 2;
+                let over_total = self.held.bytes.load(Ordering::Relaxed) >= TOTAL_LIMIT;
+                connection.offered() < half && open_window(connection.queued.load(Ordering::Relaxed), over_total) >= half
+            })
+        };
+        if update {
+            self.flush(Some(key), true);
+        }
+    }
+
+    /// Takes a connection out (closing its socket), waking its reader if it waits for room (it
+    /// then ends) and, with what it held given back, those waiting for room in the total.
+    fn forget(&self, connections: &mut HashMap<(u16, Ipv4Addr, u16), Connection>, key: &(u16, Ipv4Addr, u16)) {
+        let Some(mut connection) = connections.remove(key) else { return };
+        close_socket(&mut connection);
+        if connection.reader_waiting {
+            connection.room.notify_one();
+        }
+        drop(connection);
+        self.wake_for_total(connections);
     }
 
     /// Sends what it can of every connection's data, then a FIN when the host is done.
@@ -1075,7 +1287,7 @@ impl Stack {
                 }
                 while connection.sendable() > 0 {
                     let take = connection.sendable().min(MAX_SEGMENT);
-                    let data: Vec<u8> = connection.outgoing.drain(..take).collect();
+                    let data = connection.take(take);
                     frames.push(tcp_segment(
                         connection.guest_target,
                         connection.guest_port,
@@ -1083,10 +1295,15 @@ impl Stack {
                         connection.send_next,
                         connection.receive_next,
                         ACK | PSH,
-                        WINDOW,
+                        connection.advertise(),
                         &data,
                     ));
                     connection.send_next = connection.send_next.wrapping_add(data.len() as u32);
+                }
+                // The reader waits for room: half of it is free again (a socket's writer is
+                // woken the same way, so it does not wake for every segment).
+                if connection.reader_waiting && connection.outgoing.len() <= HOST_DATA_LIMIT / 2 {
+                    connection.room.notify_one();
                 }
                 if connection.host_closed && connection.outgoing.is_empty() && !connection.fin_sent {
                     frames.push(tcp_segment(
@@ -1096,7 +1313,7 @@ impl Stack {
                         connection.send_next,
                         connection.receive_next,
                         ACK | FIN,
-                        WINDOW,
+                        connection.advertise(),
                         &[],
                     ));
                     connection.send_next = connection.send_next.wrapping_add(1);
@@ -1110,7 +1327,7 @@ impl Stack {
                         connection.send_next,
                         connection.receive_next,
                         ACK,
-                        WINDOW,
+                        connection.advertise(),
                         &[],
                     ));
                 }
@@ -1119,10 +1336,9 @@ impl Stack {
                 }
             }
             for (key, ..) in &finished {
-                if let Some(mut connection) = connections.remove(key) {
-                    close_socket(&mut connection);
-                }
+                self.forget(&mut connections, key);
             }
+            self.wake_for_total(&connections);
         }
         for frame in frames {
             self.send(frame);
