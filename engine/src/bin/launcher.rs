@@ -67,7 +67,7 @@ use std::process::Command;
 /// Engine options that take a value, by the name launcher.conf uses.
 const VALUE_KEYS: &[&str] = &[
     "kernel", "initramfs", "python-image", "tools-image", "addon-dir", "cpus", "mount", "cwd",
-    "arg", "allow", "deny", "private-networks", "secret", "allow-header", "addon", "addon-config", "gui-config", "log-network", "log-exec", "log-file",
+    "arg", "allow", "deny", "private-networks", "secret", "allow-header", "addon", "addon-config", "mcpb", "mcpb-config", "gui-config", "log-network", "log-exec", "log-file",
     "log-exec-kinds", "log-max-size", "log-rotate", "serial", "vpn", "vpn-dns", "vpn-user",
     "vpn-password", "vpn-psk",
 ];
@@ -75,7 +75,7 @@ const VALUE_KEYS: &[&str] = &[
 const FLAG_KEYS: &[&str] = &["no-network", "allow-loopback", "skip-tls-verify", "log-requests", "no-raw", "no-preempt"];
 /// The keys whose value is a host path, relative to the runtime folder.
 const PATH_KEYS: &[&str] =
-    &["kernel", "initramfs", "python-image", "tools-image", "addon-dir", "log-network", "log-exec", "log-file", "vpn"];
+    &["kernel", "initramfs", "python-image", "tools-image", "addon-dir", "log-network", "log-exec", "log-file", "vpn", "mcpb"];
 /// The add-on folder when the manifest names none, relative to the runtime folder.
 const DEFAULT_ADDON_DIR: &str = "app/images/addons";
 /// The config file beside the launcher, read when no --config names one.
@@ -169,7 +169,7 @@ impl Conf {
 
     /// Whether it turns an add-on on.
     fn has_addon(&self) -> bool {
-        self.args.iter().any(|arg| arg == "--addon" || arg == "--addon-config")
+        self.args.iter().any(|arg| arg == "--addon" || arg == "--addon-config" || arg == "--mcpb" || arg == "--mcpb-config")
     }
 
     /// The add-ons it turns on (`addon = NAME`, `addon-config = NAME:...`), each once.
@@ -179,6 +179,8 @@ impl Conf {
             let name = match pair[0].as_str() {
                 "--addon" => pair[1].as_str(),
                 "--addon-config" => pair[1].split(':').next().unwrap_or(""),
+                // MCP bundles are the agent's.
+                "--mcpb" | "--mcpb-config" => "agent",
                 _ => continue,
             };
             if !name.is_empty() && !names.iter().any(|n| n == name) {
@@ -727,6 +729,14 @@ mod tests {
             entry_args(manifest, true, true, Some(Path::new("/opt/cc"))).unwrap(),
             ["--kernel", "/opt/cc/images/k", "--initramfs", "/abs/i", "--tools-image", "/opt/cc/images/t", "--addon-dir", "/opt/cc/images/addons"]
         );
+    }
+
+    #[test]
+    fn mcp_bundles_are_host_paths_and_the_agents() {
+        let conf = parse_conf("mcpb = ~/Downloads/blender-1.0.3.mcpb\nmcpb = b/x.mcpb\nmcpb-config = blender:BLENDER_MCP_HOST=192.0.2.1\n", Path::new("/rt"), &env).unwrap();
+        assert_eq!(conf.args, ["--mcpb", "/home/me/Downloads/blender-1.0.3.mcpb", "--mcpb", "/rt/b/x.mcpb", "--mcpb-config", "blender:BLENDER_MCP_HOST=192.0.2.1"]);
+        assert!(conf.has_addon());
+        assert_eq!(conf.addons_on(), ["agent"]);
     }
 
     #[test]

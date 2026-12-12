@@ -16,7 +16,13 @@ One cargo workspace, built for the guest by `build.sh` (the `rust` step of `tool
 
 A tool of `collabo-data` is a library crate with `pub fn main(argv: Vec<String>) -> i32`
 (argv[0] the name it runs as); a new one is a member of the workspace, a dependency of `data`, a
-name in its `APPLETS`, and a link in `tools/build.sh` (and `APPLETS_DATA` in `build.sh`).
+name in a part of `PARTS` (`data/src/multicall.rs`) and in that part's `run`, and a link in
+`tools/build.sh` (and `APPLETS_DATA*` in `build.sh`). The guest compiles and loads a whole program
+on each run, so a tool's size is every tool's start-up in its binary: with the parquet-* tools
+(8 MB of wasm) in `collabo-data`, jq's first run on a new runtime took 5.1 s instead of 1.5 s and
+each warm start about 40% longer (2026-12-10). A heavy tool gets its own part: a `[[bin]]` in
+`data/Cargo.toml` with `src/<part>.rs` calling `multicall::main`, a `PARTS` entry, `BINS`. A part
+without yq must define the `fork` stub itself (yq's is in `collabo-data`; see `src/parquet.rs`).
 
 plutil follows Apple's own code, Apache-2.0 (`plutil/LICENSE-swift-corelibs-foundation`): the
 Swift plutil (`Sources/plutil`: commands, options, messages, exit statuses, key paths, `-p`, the

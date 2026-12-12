@@ -5,7 +5,8 @@
 //! is) gets its `#` taken off; else the line goes after the last line of the `# --- Add-ons ---`
 //! block, or at the end of the file when it has no such block. Off: each `addon = NAME` line is
 //! commented out, and so is each `addon-config = NAME:...` line (a setting turns its add-on on as
-//! well), marked so that `enable` turns those settings back on; a commented-out example without
+//! well; for the agent its `mcpb` and `mcpb-config` lines too), marked so that `enable` turns those
+//! settings back on; a commented-out example without
 //! the mark stays as it is. Every other byte of the file stays, its line ends (CRLF) too.
 use std::path::Path;
 
@@ -49,7 +50,12 @@ fn is_addon(line: &str, name: &str) -> bool {
 }
 
 fn is_config(line: &str, name: &str) -> bool {
-    matches!(setting(line), Some(("addon-config", value)) if value.strip_prefix(name).is_some_and(|rest| rest.starts_with(':')))
+    match setting(line) {
+        Some(("addon-config", value)) => value.strip_prefix(name).is_some_and(|rest| rest.starts_with(':')),
+        // MCP bundles are the agent's: they turn it on too.
+        Some(("mcpb" | "mcpb-config", _)) => name == "agent",
+        _ => false,
+    }
 }
 
 /// A setting of `name` that `disable` commented out, as it was.
@@ -224,12 +230,21 @@ mod tests {
         let at = changes[0].0;
         let lines: Vec<&str> = on.lines().collect();
         assert_eq!(lines[at - 1], "addon = nmap");
-        assert!(lines[at - 2].starts_with("# addon-config = agent:"), "{}", lines[at - 2]);
+        assert!(lines[at - 2].starts_with("# mcpb-config = blender:"), "{}", lines[at - 2]);
         assert_eq!((lines[at], lines[at + 1]), ("", "# --- Updates ---"));
         assert!(has_addon(&on, "nmap") && !has_addon(&on, "agent"));
         // and again after the lines added there
         let (both, _) = turn_on(&on, "tcpdump");
         assert_eq!(both.lines().nth(at).unwrap(), "addon = tcpdump");
+    }
+
+    #[test]
+    fn the_agents_bundles_go_off_and_on_with_it() {
+        let conf = "addon = agent\nmcpb = ~/b.mcpb\nmcpb-config = b:K=V\n";
+        let (off, _) = turn_off(conf, "agent");
+        assert!(off.lines().all(|line| line.starts_with('#')), "{off}");
+        assert_eq!(turn_on(&off, "agent").0, conf);
+        assert_eq!(turn_off(conf, "nmap").0, conf);
     }
 
     #[test]

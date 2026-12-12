@@ -176,6 +176,12 @@ Add-ons (optional overlays; addons/README.md):
                             one of its settings (repeatable; implies --addon NAME), e.g.
                             agent:provider=openai; an apiKey becomes a --secret, and
                             so does a key the add-on puts in URLs (agent:telegramBotToken)
+  --mcpb FILE               an MCP bundle (.mcpb) for the agent add-on (repeatable; implies
+                            --addon agent): the guest sees it read-only in /etc/collabo/mcpb,
+                            and the agent installs it at boot and as it starts
+  --mcpb-config NAME:KEY=VALUE
+                            what to give bundle NAME (blender, for Blender's): one of its
+                            settings, or a variable of its environment (repeatable)
 
 Terminal:
   --no-raw                  leave this terminal line-buffered (Ctrl-C then ends the engine)
@@ -194,7 +200,7 @@ Examples (in a runtime folder):
 
 /// The options that take a value, so `--help` can be told from an option's value.
 const TAKES_VALUE: &[&str] = &[
-    "--python-image", "--tools-image", "--addon-dir", "--addon", "--addon-config", "--gui-config", "--kernel",
+    "--python-image", "--tools-image", "--addon-dir", "--addon", "--addon-config", "--mcpb", "--mcpb-config", "--gui-config", "--kernel",
     "--initramfs", "--cpus", "--mount", "--allow", "--deny", "--private-networks", "--secret", "--allow-header", "--cwd", "--arg",
     "--log-network", "--log-exec", "--log-file", "--log-exec-kinds", "--log-max-size", "--log-rotate", "--serial",
     "--vpn", "--vpn-dns", "--vpn-user", "--vpn-password", "--vpn-psk",
@@ -629,6 +635,8 @@ fn main() -> Result<()> {
     let mut tools_image: Option<String> = None;
     let mut addon_dir: Option<String> = None;
     let mut addon_settings = serde_json::Map::new();
+    let mut mcpb_files: Vec<String> = Vec::new();
+    let mut mcpb_configs: Vec<String> = Vec::new();
     let mut gui_settings = serde_json::Map::new();
     let mut mounts: Vec<fs::Share> = Vec::new();
     let mut policy = http::Policy::default();
@@ -681,6 +689,8 @@ fn main() -> Result<()> {
                 let spec = argv.next().context("--addon-config needs NAME:KEY=VALUE")?;
                 addons::parse_setting(&spec, &mut addon_settings).map_err(anyhow::Error::msg)?;
             }
+            "--mcpb" => mcpb_files.push(argv.next().context("--mcpb needs a file (an MCP bundle, .mcpb)")?),
+            "--mcpb-config" => mcpb_configs.push(argv.next().context("--mcpb-config needs NAME:KEY=VALUE")?),
             "--gui-config" => {
                 let spec = argv.next().context("--gui-config needs KEY=VALUE")?;
                 if !spec.contains('=') {
@@ -780,12 +790,14 @@ fn main() -> Result<()> {
     for path in python_image.iter().chain(&tools_image) {
         layers.push(image_fs::Layer::File(path.into()));
     }
+    let mcpb_layers = addons::mcp_bundles(&mcpb_files, &mcpb_configs, &mut addon_settings).map_err(anyhow::Error::msg)?;
     let addons = match addon_settings.is_empty() {
         true => addons::Resolved::default(),
         false => addons::resolve(addon_dir.as_deref().map(std::path::Path::new), Some(&serde_json::Value::Object(addon_settings)))
             .map_err(anyhow::Error::msg)?,
     };
     layers.extend(addons.layers);
+    layers.extend(mcpb_layers);
     if let Some(serde_json::Value::Object(settings)) = gui_settings.get("gui") {
         layers.push(image_fs::Layer::Bytes(protocol::gui_settings(settings)));
     }

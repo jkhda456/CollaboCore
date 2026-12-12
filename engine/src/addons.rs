@@ -209,6 +209,55 @@ fn url_secrets(name: &str, meta: &Map<String, Value>, settings: &mut Map<String,
     Ok(secrets)
 }
 
+/// Where the guest finds the MCP bundles `--mcpb` names (read-only, served from this computer).
+pub const MCPB_DIR: &str = "etc/collabo/mcpb";
+
+/// MCP bundles for the agent add-on (`--mcpb FILE`, `--mcpb-config NAME:KEY=VALUE`, launcher.conf's
+/// `mcpb` and `mcpb-config`): each file shown to the guest at /etc/collabo/mcpb/<its name>, read
+/// when read, and the agent's settings naming them (mcpBundles) with what to give them
+/// (mcpbConfig: {"NAME": {"KEY": "VALUE"}}, a bundle's setting or else a variable of its
+/// environment). The agent installs them at boot (its /etc/collabo/boot.d/agent) and as it
+/// starts. Either turns the agent on.
+pub fn mcp_bundles(files: &[String], configs: &[String], addons: &mut Map<String, Value>) -> Result<Vec<crate::image_fs::Layer>, String> {
+    if files.is_empty() && configs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let settings = addons.entry("agent").or_insert_with(|| json!({}));
+    if !settings.is_object() {
+        *settings = json!({});
+    }
+    let settings = settings.as_object_mut().unwrap();
+    let mut layers = Vec::new();
+    let mut guest_paths: Vec<Value> = Vec::new();
+    for file in files {
+        let path = PathBuf::from(file);
+        if !path.is_file() {
+            return Err(format!("--mcpb {file}: no such file (an MCP bundle, .mcpb)"));
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).ok_or_else(|| format!("--mcpb {file}: no file name"))?.to_string();
+        let at = format!("{MCPB_DIR}/{name}");
+        if guest_paths.iter().any(|p| p.as_str() == Some(&format!("/{at}"))) {
+            return Err(format!("--mcpb {file}: two bundles named {name}"));
+        }
+        guest_paths.push(json!(format!("/{at}")));
+        layers.push(crate::image_fs::Layer::HostFile { path, at });
+    }
+    if !guest_paths.is_empty() {
+        settings.insert("mcpBundles".into(), Value::Array(guest_paths));
+    }
+    for spec in configs {
+        let (name, assignment) = spec.split_once(':').ok_or("--mcpb-config needs NAME:KEY=VALUE")?;
+        let (key, value) = assignment.split_once('=').ok_or("--mcpb-config needs NAME:KEY=VALUE")?;
+        if name.trim().is_empty() || key.trim().is_empty() {
+            return Err("--mcpb-config needs NAME:KEY=VALUE".into());
+        }
+        let all = settings.entry("mcpbConfig").or_insert_with(|| json!({}));
+        let bundle = all.as_object_mut().ok_or("mcpbConfig: an object")?.entry(name.trim().to_string()).or_insert_with(|| json!({}));
+        bundle.as_object_mut().ok_or("mcpbConfig: an object of objects")?.insert(key.trim().to_string(), json!(value));
+    }
+    Ok(layers)
+}
+
 /// Command-line settings: `NAME:KEY=VALUE` → addons.NAME.KEY. Numbers and true/false keep
 /// their JSON type.
 pub fn parse_setting(spec: &str, into: &mut Map<String, Value>) -> Result<(), String> {
@@ -309,6 +358,28 @@ mod tests {
         assert_eq!(read("etc/collabo/addons/tool.json"), json!({"mode": "fast"}));
         assert_eq!(read("etc/collabo/addon-info/tool.json"), json!({"name": "tool", "description": "tool: does things"}));
         assert_eq!(read("etc/collabo/addon-info/bare.json"), json!({"name": "bare"}));
+    }
+
+    #[test]
+    fn mcp_bundles_go_to_the_agent() {
+        let dir = std::env::temp_dir().join(format!("collabo-mcpb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("blender-1.0.3.mcpb");
+        std::fs::write(&file, b"PK").unwrap();
+        let mut addons = Map::new();
+        addons.insert("agent".into(), json!({"model": "m"}));
+        let layers = mcp_bundles(&[file.display().to_string()], &["blender:BLENDER_MCP_HOST=192.0.2.1".into(), "blender:port=9876".into()], &mut addons).unwrap();
+        assert_eq!(addons["agent"], json!({"model": "m", "mcpBundles": ["/etc/collabo/mcpb/blender-1.0.3.mcpb"],
+            "mcpbConfig": {"blender": {"BLENDER_MCP_HOST": "192.0.2.1", "port": "9876"}}}));
+        assert!(matches!(&layers[..], [crate::image_fs::Layer::HostFile { at, .. }] if at == "etc/collabo/mcpb/blender-1.0.3.mcpb"));
+        // Turned on by it alone; a missing file, two of one name and a bad setting are refused.
+        let mut alone = Map::new();
+        mcp_bundles(&[file.display().to_string()], &[], &mut alone).unwrap();
+        assert!(alone["agent"]["mcpBundles"].is_array());
+        assert!(mcp_bundles(&["/nonexistent.mcpb".into()], &[], &mut Map::new()).err().unwrap().contains("no such file"));
+        assert!(mcp_bundles(&[file.display().to_string(), file.display().to_string()], &[], &mut Map::new()).err().unwrap().contains("two bundles named"));
+        assert!(mcp_bundles(&[], &["blender".into()], &mut Map::new()).err().unwrap().contains("NAME:KEY=VALUE"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

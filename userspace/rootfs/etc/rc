@@ -76,6 +76,14 @@ if [ -n "$AGENT" ]; then
 	collabo-agentd 2>/tmp/collabo-agentd.log &
 fi
 
+# Add-ons' boot steps: an add-on's /etc/collabo/boot.d/NAME, run in the background (the machine
+# does not wait for it), its output in /tmp/boot-NAME.log. The agent's installs the MCP bundles
+# the app names (launcher.conf's mcpb).
+for step in /etc/collabo/boot.d/*; do
+	[ -x "$step" ] || continue
+	"$step" >"/tmp/boot-${step##*/}.log" 2>&1 &
+done
+
 [ -n "$QUIET" ] || version
 say "hfetch URL: HTTP(S) through the host (hfetch -h); hostcall --list: host functions"
 [ -x /usr/bin/python3 ] && say "python3: CPython 3.13 (import collabo_core for host HTTP and host functions)"

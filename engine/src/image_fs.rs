@@ -55,6 +55,9 @@ pub enum Layer {
     File(PathBuf),
     /// An archive the engine made (the add-ons' and the display's settings), kept in memory.
     Bytes(Vec<u8>),
+    /// One file of this computer's at a path of the guest's (read-only, 0444), read when the guest
+    /// reads from it: an MCP bundle the agent add-on installs (`--mcpb`). `at` has no leading /.
+    HostFile { path: PathBuf, at: String },
 }
 
 /// The archives a machine boots with: the initramfs, which holds `/init` and is unpacked into
@@ -86,9 +89,21 @@ pub fn arrange(initramfs: Vec<u8>, layers: Vec<Layer>) -> Result<(Vec<u8>, Optio
                 }
             }
             Layer::Bytes(bytes) => initcpio.extend(bytes),
+            Layer::HostFile { path, at } => initcpio.extend(host_file_archive(&path, &at)?),
         }
     }
     Ok((initcpio, None))
+}
+
+/// A host file as a cpio archive of its own (its folders, then it), for when the images are
+/// unpacked rather than served: read whole.
+fn host_file_archive(path: &std::path::Path, at: &str) -> Result<Vec<u8>> {
+    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let parts: Vec<&str> = at.split('/').collect();
+    let folders: Vec<String> = (1..parts.len()).map(|n| parts[..n].join("/")).collect();
+    let mut entries: Vec<(&str, Option<&[u8]>)> = folders.iter().map(|folder| (folder.as_str(), None)).collect();
+    entries.push((at, Some(&data)));
+    Ok(crate::protocol::cpio_overlay(&entries))
 }
 
 /// Opens an image file: the file, and how much of it is the cpio archive. With programs compiled
@@ -204,12 +219,25 @@ impl Tree {
     fn build(layers: &[Layer]) -> Result<std::result::Result<Tree, String>> {
         let mut tree = Tree { sources: Vec::new(), nodes: vec![Node::directory(1, 0o755, 0)] };
         for layer in layers {
+            if let Layer::HostFile { path, at } = layer {
+                let file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+                let meta = file.metadata().with_context(|| format!("reading {}", path.display()))?;
+                let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+                let index = tree.sources.len();
+                tree.sources.push(Source::File(file));
+                let entry = Entry { name: at.clone(), ino: 0, mode: S_IFREG | 0o444, uid: 0, gid: 0, nlink: 1, mtime, size: meta.len(), dev: 0, rdev: 0, offset: 0 };
+                if let Err(why) = tree.add(index, std::slice::from_ref(&entry)) {
+                    return Ok(Err(format!("{}: {why}", path.display())));
+                }
+                continue;
+            }
             let (source, label, end) = match layer {
                 Layer::File(path) => {
                     let (file, end) = open_image(path)?;
                     (Source::File(file), path.display().to_string(), end)
                 }
                 Layer::Bytes(bytes) => (Source::Bytes(bytes.clone()), "the engine's settings".to_string(), bytes.len() as u64),
+                Layer::HostFile { .. } => unreachable!("taken above"),
             };
             let index = tree.sources.len();
             let entries = match &source {
