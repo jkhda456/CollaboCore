@@ -24,6 +24,12 @@ const BUFFER: usize = 256 * 1024;
 /// A closed connection the peer does not finish closing is dropped after this.
 const LINGER: Duration = Duration::from_secs(30);
 
+/// TCP timestamps' clock: milliseconds, never 0 (a TSecr of 0 is taken for none).
+fn timestamp_now() -> u32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    (START.get_or_init(Instant::now).elapsed().as_millis() as u32).wrapping_add(1)
+}
+
 enum Command {
     Packet(Vec<u8>),
     Configure(Vec<Cidr>, usize),
@@ -501,6 +507,11 @@ impl Stack {
         let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; BUFFER]), tcp::SocketBuffer::new(vec![0; BUFFER]));
         socket.set_nagle_enabled(false);
         socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(60)));
+        // Timestamps (RFC 7323), as Linux offers them: with them the server measures its round
+        // trip on what it sends again, so after a loss its timeout does not stay backed off
+        // (Karn). Without, a burst lost from the tunnel's UDP socket left a server sending one
+        // segment per timeout, the timeout doubling to two minutes.
+        socket.set_tsval_generator(Some(timestamp_now));
         let interface = self.interface.as_mut().expect("configured before local_address found one");
         let remote = IpEndpoint::new(to_smol(address.ip()), address.port());
         if let Err(error) = socket.connect(interface.context(), remote, IpListenEndpoint { addr: Some(local), port }) {

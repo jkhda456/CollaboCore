@@ -60,6 +60,39 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
+/// What a tunnel's UDP socket asks the system for, each way. A server sends in bursts (a
+/// download through the tunnel) while the tunnel's thread may be busy or not running for a few
+/// milliseconds; the default (some 200 KB on Linux) overflowed under a 4 MB download, and the
+/// losses, a whole burst's tail at once, stalled TCP inside the tunnel for minutes. The system
+/// may give less (Linux caps it at net.core.rmem_max / wmem_max); wireguard-go asks for 7 MB.
+pub const UDP_BUFFER: usize = 4 << 20;
+
+/// Asks for `UDP_BUFFER` of receive and send buffer on `socket` (what the system allows).
+pub fn large_buffers(socket: &std::net::UdpSocket) {
+    let size = UDP_BUFFER as i32;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            // SAFETY: a valid descriptor and an int-sized option value.
+            unsafe {
+                libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, option, (&size as *const i32).cast(), std::mem::size_of::<i32>() as libc::socklen_t);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
+        for option in [SO_RCVBUF, SO_SNDBUF] {
+            // SAFETY: a valid socket and an int-sized option value.
+            unsafe {
+                setsockopt(socket.as_raw_socket() as SOCKET, SOL_SOCKET, option, (&size as *const i32).cast(), std::mem::size_of::<i32>() as i32);
+            }
+        }
+    }
+}
+
 pub use netstack::TcpStream;
 
 /// An address with a prefix length: an interface address (host bits kept) or a network.
@@ -672,6 +705,24 @@ impl Drop for Vpn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tunnel_socket_asks_for_large_buffers() {
+        use std::os::fd::AsRawFd;
+        let receive_buffer = |socket: &std::net::UdpSocket| {
+            let mut size: libc::c_int = 0;
+            let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: a valid descriptor and an int-sized place for the answer.
+            unsafe { libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, (&mut size as *mut libc::c_int).cast(), &mut length) };
+            size
+        };
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let default = receive_buffer(&socket);
+        large_buffers(&socket);
+        // More than the default, whatever the system's cap (Linux: rmem_max, doubled).
+        assert!(receive_buffer(&socket) > default, "{} after asking for {UDP_BUFFER}, {default} before", receive_buffer(&socket));
+    }
 
     #[test]
     fn cidrs_hold_their_addresses() {

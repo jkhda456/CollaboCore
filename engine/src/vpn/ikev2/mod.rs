@@ -504,7 +504,10 @@ impl<'a> Session<'a> {
         };
         let bind: SocketAddr = if server.is_ipv4() { "0.0.0.0:0".parse().unwrap() } else { "[::]:0".parse().unwrap() };
         let socket = match UdpSocket::bind(bind) {
-            Ok(socket) => Arc::new(socket),
+            Ok(socket) => {
+                super::large_buffers(&socket);
+                Arc::new(socket)
+            }
             Err(error) => return Ended::Retry(format!("a UDP socket: {error}")),
         };
         let mut session = Session {

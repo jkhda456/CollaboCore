@@ -158,6 +158,10 @@ impl Device {
         let port = config.listen_port.unwrap_or(0);
         let socket4 = UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("binding UDP port {port} for WireGuard"))?;
         let socket6 = UdpSocket::bind(("::", socket4.local_addr()?.port())).or_else(|_| UdpSocket::bind("[::]:0")).ok();
+        super::large_buffers(&socket4);
+        if let Some(socket6) = &socket6 {
+            super::large_buffers(socket6);
+        }
         let mtu = config.mtu.unwrap_or(DEFAULT_MTU);
 
         let mut routes: Vec<Cidr> = Vec::new();

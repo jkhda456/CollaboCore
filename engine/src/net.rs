@@ -16,8 +16,24 @@
 //! lets the name reach, and a connection or ping to one it refuses is refused, whatever name
 //! it came from (a hard rule: `ask` does not ask about it).
 //!
-//! Nothing is ever dropped on the way to the guest: frames wait in a queue until the guest
-//! offers a buffer, so the stack needs no retransmission of its own.
+//! The stack itself drops nothing on the way to the guest (frames wait in a queue until the guest
+//! offers a buffer), but the guest may drop what it gets or sends: a qdisc (fq_codel, tc's
+//! policers and netem), a full queue of its own. Its TCP is a TCP's all the same:
+//!   - the data it sends stays until the guest acknowledges it and goes again after a timeout
+//!     (RFC 6298's estimate, backing off) or three duplicate acknowledgments (fast retransmit,
+//!     NewReno's recovery, RFC 6582); a congestion window (RFC 5681) keeps what is in flight to
+//!     what gets through; a closed window is probed; our SYN-ACK goes again for a repeated SYN;
+//!     after `MAX_RETRIES` timeouts in a row the connection is given up (reset), as Linux does;
+//!   - what the guest sends past a gap is kept (within the window) until the gap is filled, and
+//!     a packet whose checksum is wrong is dropped, so the guest sends it again;
+//!   - when the guest's SYN offers them, timestamps (RFC 7323) and SACK (RFC 2018: the ranges
+//!     kept past a gap, on our acknowledgments). The guest's TCP needs them to recover from loss as
+//!     it does from a Linux peer: without SACK, segments past a gap are acknowledged only once it is
+//!     filled, so it measures long round trips; without timestamps, after a timeout it measures
+//!     none (Karn), so its timeout kept doubling (20% loss: 23 s and more, an upload stood still).
+//!
+//! COLLABO_NET_LOSS=TO[,FROM] (for tests) drops that percentage of the TCP frames going to the
+//! guest (and coming from it), as a lossy link would.
 //!
 //! The data a connection holds is bounded the way Linux bounds a socket's buffers, so the flow
 //! control of both ends reaches through the stack instead of ending in its memory:
@@ -95,6 +111,75 @@ const READ_CHUNK: usize = 32 * 1024;
 /// A reader waiting for room looks again this often, whether or not it was woken.
 const ROOM_RECHECK: Duration = Duration::from_secs(1);
 
+/// The congestion window's unit (our segments' size), as a sequence-number distance.
+const MSS: u32 = MAX_SEGMENT as u32;
+/// The congestion window to start with (RFC 6928's ten segments), and its ceiling.
+const INITIAL_WINDOW: u32 = 10 * MSS;
+const CWND_MAX: u32 = 16 * 1024 * 1024;
+/// The retransmission timeout before a round trip is measured, and its bounds (RFC 6298; the
+/// floor is Linux's).
+const RTO_INITIAL: Duration = Duration::from_secs(1);
+const RTO_MIN: Duration = Duration::from_millis(200);
+const RTO_MAX: Duration = Duration::from_secs(60);
+/// Timeouts in a row after which a connection is given up (Linux's tcp_retries2).
+const MAX_RETRIES: u32 = 15;
+/// The most of the guest's data past a gap one connection keeps: what the window lets it send,
+/// with room for segments that overlap.
+const AHEAD_LIMIT: usize = 2 * WINDOW as usize;
+
+/// When the stack next has to look at its connections: a retransmission or a window probe due.
+/// One thread waits for it (`Stack::on_timers`).
+#[derive(Default)]
+struct Timer {
+    next: Mutex<Option<Instant>>,
+    changed: Condvar,
+}
+
+impl Timer {
+    /// Makes sure the stack looks by `at`.
+    fn arm(&self, at: Instant) {
+        let mut next = self.next.lock().unwrap();
+        if next.is_none_or(|next| at < next) {
+            *next = Some(at);
+            self.changed.notify_one();
+        }
+    }
+
+    /// Waits until the time armed comes (with none armed, until one is).
+    fn wait(&self) {
+        let mut next = self.next.lock().unwrap();
+        loop {
+            match *next {
+                None => next = self.changed.wait(next).unwrap(),
+                Some(at) => {
+                    let now = Instant::now();
+                    if at <= now {
+                        *next = None;
+                        return;
+                    }
+                    next = self.changed.wait_timeout(next, at - now).unwrap().0;
+                }
+            }
+        }
+    }
+}
+
+/// COLLABO_NET_LOSS (for tests): the share of TCP frames dropped going to the guest, and coming from it.
+fn loss() -> (f64, f64) {
+    static LOSS: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+    *LOSS.get_or_init(|| {
+        let Ok(value) = std::env::var("COLLABO_NET_LOSS") else { return (0.0, 0.0) };
+        let mut parts = value.split(',').map(|part| part.trim().parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0) / 100.0);
+        let to_guest = parts.next().unwrap_or(0.0);
+        (to_guest, parts.next().unwrap_or(to_guest))
+    })
+}
+
+/// Whether to drop this frame (Ethernet, IPv4 inside) as COLLABO_NET_LOSS asks.
+fn lost(frame: &[u8], share: f64) -> bool {
+    share > 0.0 && frame.len() > 23 && frame[12..14] == ETHERTYPE_IPV4.to_be_bytes() && frame[23] == PROTO_TCP && rand::random::<f64>() < share
+}
+
 /// The guest's TCP data the stack holds, all connections and both ways together.
 #[derive(Default)]
 struct Held {
@@ -140,29 +225,35 @@ pub enum Event {
 
 pub type Observer = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// The Internet checksum (RFC 1071) of `parts` laid end to end. Summed 32 bits at a time: a
+/// word's two halves count the same in the ones' complement sum once the carries are folded in.
 fn checksum(parts: &[&[u8]]) -> u16 {
-    let mut sum = 0u32;
+    let mut sum = 0u64;
     let mut odd = None;
     for part in parts {
         let mut bytes = *part;
         if let Some(first) = odd.take() {
             if let Some((second, rest)) = bytes.split_first() {
-                sum += u16::from_be_bytes([first, *second]) as u32;
+                sum += u16::from_be_bytes([first, *second]) as u64;
                 bytes = rest;
             } else {
                 odd = Some(first);
             }
         }
-        let mut chunks = bytes.chunks_exact(2);
-        for chunk in &mut chunks {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        let mut words = bytes.chunks_exact(4);
+        for word in &mut words {
+            sum += u32::from_be_bytes([word[0], word[1], word[2], word[3]]) as u64;
         }
-        if let Some(last) = chunks.remainder().first() {
+        let mut pairs = words.remainder().chunks_exact(2);
+        for pair in &mut pairs {
+            sum += u16::from_be_bytes([pair[0], pair[1]]) as u64;
+        }
+        if let Some(last) = pairs.remainder().first() {
             odd = Some(*last);
         }
     }
     if let Some(last) = odd {
-        sum += u16::from_be_bytes([last, 0]) as u32;
+        sum += u16::from_be_bytes([last, 0]) as u64;
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -204,13 +295,54 @@ fn ipv4(protocol: u8, source: Ipv4Addr, payload: &[u8]) -> Frame {
 
 /// The checksum over the TCP/UDP pseudo-header and the segment.
 fn transport_checksum(protocol: u8, source: Ipv4Addr, destination: Ipv4Addr, segment: &[u8]) -> u16 {
-    let mut pseudo = Vec::with_capacity(12);
-    pseudo.extend_from_slice(&source.octets());
-    pseudo.extend_from_slice(&destination.octets());
-    pseudo.push(0);
-    pseudo.push(protocol);
-    pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
-    checksum(&[&pseudo, segment])
+    let [s0, s1, s2, s3] = source.octets();
+    let [d0, d1, d2, d3] = destination.octets();
+    let [l0, l1] = (segment.len() as u16).to_be_bytes();
+    checksum(&[&[s0, s1, s2, s3, d0, d1, d2, d3, 0, protocol, l0, l1], segment])
+}
+
+/// What a TCP segment's options say that the stack uses.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct TcpOptions {
+    sack_permitted: bool,
+    /// TSval, TSecr.
+    timestamp: Option<(u32, u32)>,
+}
+
+fn tcp_options(mut bytes: &[u8]) -> TcpOptions {
+    let mut options = TcpOptions::default();
+    while let Some((&kind, rest)) = bytes.split_first() {
+        match kind {
+            0 => break,
+            1 => {
+                bytes = rest;
+                continue;
+            }
+            _ => {}
+        }
+        let Some(&length) = rest.first() else { break };
+        let length = length as usize;
+        if length < 2 || length > bytes.len() {
+            break;
+        }
+        let body = &bytes[2..length];
+        match (kind, body.len()) {
+            (4, 0) => options.sack_permitted = true,
+            (8, 8) => {
+                let word = |at: usize| u32::from_be_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
+                options.timestamp = Some((word(0), word(4)));
+            }
+            _ => {}
+        }
+        bytes = &bytes[length..];
+    }
+    options
+}
+
+/// Our timestamps' clock (RFC 7323): milliseconds, never 0 (a TSecr of 0 is taken for none).
+fn timestamp_now() -> u32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    (START.get_or_init(Instant::now).elapsed().as_millis() as u32).wrapping_add(1)
 }
 
 /// One end of a TCP connection the guest opened, with the host socket behind it.
@@ -220,36 +352,80 @@ struct Connection {
     guest_target: Ipv4Addr,
     guest_port: u16,
     port: u16,
-    /// Our sequence numbers.
+    /// Our sequence numbers: the next to send, the first the guest has not acknowledged, and
+    /// past the highest sent (after a timeout `send_next` goes back to `send_unacked`).
     send_next: u32,
     send_unacked: u32,
+    send_max: u32,
+    /// The sequence number of `outgoing`'s first byte (our SYN's is the one before).
+    data_start: u32,
     /// The next byte we expect from the guest.
     receive_next: u32,
-    /// What the guest says it can take.
+    /// What the guest says it can take, and the segment of its that said so (RFC 793's
+    /// SND.WL1 and SND.WL2: an older segment does not change it).
     peer_window: u32,
-    /// Data from the host socket, waiting for the guest's window (at most `HOST_DATA_LIMIT`).
+    window_from: (u32, u32),
+    /// Data from the host socket (at most `HOST_DATA_LIMIT`): sent and not yet acknowledged,
+    /// then waiting for the guest's window.
     outgoing: VecDeque<u8>,
+    /// Congestion control (RFC 5681, with NewReno's recovery): the most in flight, the slow
+    /// start threshold, bytes acknowledged toward the next segment of growth past it, duplicate
+    /// acknowledgments in a row, and, in recovery, the point that ends it.
+    cwnd: u32,
+    ssthresh: u32,
+    grown: u32,
+    duplicate_acks: u32,
+    recover: Option<u32>,
+    /// The round trip (RFC 6298) and the timeout from it; one segment being timed, by its end
+    /// and when it went (never one sent again: Karn).
+    srtt: Option<Duration>,
+    rttvar: Duration,
+    rto: Duration,
+    timing: Option<(u32, Instant)>,
+    /// When to send again (something in flight) or probe a closed window (nothing in flight),
+    /// and how many of each in a row.
+    deadline: Option<Instant>,
+    retries: u32,
+    probes: u32,
+    timer: Arc<Timer>,
     /// To the host socket's writer thread.
     to_host: Option<Sender<ToHost>>,
     /// The guest's data on its way there, not yet written (at most `GUEST_DATA_LIMIT`).
     queued: Arc<AtomicUsize>,
     /// The right edge of the window last offered to the guest: what it may send up to.
     window_edge: u32,
+    /// The guest's data that came past a gap, by sequence number, until the gap is filled (at
+    /// most `AHEAD_LIMIT`), and where its FIN is when that came first too.
+    ahead: Vec<(u32, Vec<u8>)>,
+    ahead_bytes: usize,
+    guest_fin_at: Option<u32>,
+    /// The latest segment kept past a gap: its range is the first SACK block.
+    latest_ahead: Option<u32>,
+    /// What the guest's SYN offered and we take up: timestamps (with the one to echo, RFC 7323's
+    /// TS.Recent) and SACK.
+    timestamps: bool,
+    ts_recent: u32,
+    sack: bool,
     held: Arc<Held>,
     /// The reader waits for room in `outgoing` (or in the total), on `room` with `connections`.
     reader_waiting: bool,
     room: Arc<Condvar>,
     socket: Option<Stream>,
     established: bool,
-    /// The host closed its side and everything before this sequence number is sent.
+    /// The host closed its side: after the data in `outgoing` comes our FIN.
     host_closed: bool,
     fin_sent: bool,
     guest_finished: bool,
 }
 
+/// `a` is after `b`, in sequence-number space.
+fn after(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
 impl Connection {
     #[allow(clippy::too_many_arguments)]
-    fn new(id: u64, guest_target: Ipv4Addr, guest_port: u16, port: u16, initial: u32, receive_next: u32, peer_window: u32, held: &Arc<Held>) -> Connection {
+    fn new(id: u64, guest_target: Ipv4Addr, guest_port: u16, port: u16, initial: u32, receive_next: u32, peer_window: u32, held: &Arc<Held>, timer: &Arc<Timer>) -> Connection {
         Connection {
             id,
             guest_target,
@@ -257,12 +433,35 @@ impl Connection {
             port,
             send_next: initial,
             send_unacked: initial,
+            send_max: initial,
+            data_start: initial.wrapping_add(1),
             receive_next,
             peer_window: peer_window.max(1),
+            window_from: (receive_next.wrapping_sub(1), initial),
             outgoing: VecDeque::new(),
+            cwnd: INITIAL_WINDOW,
+            ssthresh: u32::MAX,
+            grown: 0,
+            duplicate_acks: 0,
+            recover: None,
+            srtt: None,
+            rttvar: Duration::ZERO,
+            rto: RTO_INITIAL,
+            timing: None,
+            deadline: None,
+            retries: 0,
+            probes: 0,
+            timer: timer.clone(),
             to_host: None,
             queued: Arc::new(AtomicUsize::new(0)),
             window_edge: receive_next.wrapping_add(WINDOW),
+            ahead: Vec::new(),
+            ahead_bytes: 0,
+            guest_fin_at: None,
+            latest_ahead: None,
+            timestamps: false,
+            ts_recent: 0,
+            sack: false,
             held: held.clone(),
             reader_waiting: false,
             room: Arc::new(Condvar::new()),
@@ -274,10 +473,39 @@ impl Connection {
         }
     }
 
-    /// The bytes the guest still has room for.
+    fn data_end(&self) -> u32 {
+        self.data_start.wrapping_add(self.outgoing.len() as u32)
+    }
+
+    /// Our SYN-ACK went and the guest has not acknowledged it yet: nothing else goes before.
+    fn syn_unacked(&self) -> bool {
+        self.send_unacked == self.data_start.wrapping_sub(1)
+    }
+
+    /// Something sent the guest has not acknowledged: data, our SYN or our FIN.
+    fn outstanding(&self) -> bool {
+        self.send_max != self.send_unacked
+    }
+
+    /// The host's data not sent yet (or to send again, after a timeout).
+    fn unsent(&self) -> usize {
+        (self.data_end().wrapping_sub(self.send_next) as i32).max(0) as usize
+    }
+
+    /// The bytes that may go now: what the guest's window and the congestion window leave room
+    /// for of what is unsent.
     fn sendable(&self) -> usize {
-        let in_flight = self.send_next.wrapping_sub(self.send_unacked) as usize;
-        (self.peer_window as usize).saturating_sub(in_flight).min(self.outgoing.len())
+        if !self.established || self.syn_unacked() {
+            return 0;
+        }
+        let in_flight = self.send_next.wrapping_sub(self.send_unacked);
+        (self.peer_window.min(self.cwnd).saturating_sub(in_flight) as usize).min(self.unsent())
+    }
+
+    /// `length` bytes of the host's data from `sequence`.
+    fn data_at(&self, sequence: u32, length: usize) -> Vec<u8> {
+        let from = sequence.wrapping_sub(self.data_start) as usize;
+        self.outgoing.range(from..from + length).copied().collect()
     }
 
     /// What the window last offered still holds past `receive_next`: what the guest may send.
@@ -294,15 +522,340 @@ impl Connection {
         window as u32
     }
 
+    /// What the guest's SYN offered that we take up (all of it the stack knows).
+    fn negotiate(&mut self, options: &TcpOptions) {
+        if let Some((tsval, _)) = options.timestamp {
+            self.timestamps = true;
+            self.ts_recent = tsval;
+        }
+        self.sack = options.sack_permitted;
+    }
+
+    /// The guest's segment `sequence` carried `options`: its timestamp is the one to echo when
+    /// the segment is not past a gap and the timestamp not older (RFC 7323 4.3).
+    fn heard(&mut self, sequence: u32, options: &TcpOptions) {
+        if let Some((tsval, _)) = options.timestamp.filter(|_| self.timestamps) {
+            if !after(sequence, self.receive_next) && !after(self.ts_recent, tsval) {
+                self.ts_recent = tsval;
+            }
+        }
+    }
+
+    /// A segment of ours to the guest.
+    fn segment(&mut self, sequence: u32, flags: u8, data: &[u8]) -> Frame {
+        let window = self.advertise();
+        let options = self.options(flags);
+        tcp_segment_with(self.guest_target, self.guest_port, self.port, sequence, self.receive_next, flags, window, &options, data)
+    }
+
+    /// The options on a segment of ours: the timestamps on every one but a reset, once agreed;
+    /// SACK-permitted on the SYN-ACK, and later the SACK blocks while something is kept past a gap.
+    fn options(&self, flags: u8) -> Vec<u8> {
+        let mut options = Vec::new();
+        if flags & RST != 0 {
+            return options;
+        }
+        if self.timestamps {
+            options.extend_from_slice(&[1, 1, 8, 10]);
+            options.extend_from_slice(&timestamp_now().to_be_bytes());
+            options.extend_from_slice(&self.ts_recent.to_be_bytes());
+        }
+        if self.sack && flags & SYN != 0 {
+            options.extend_from_slice(&[1, 1, 4, 2]);
+        } else if self.sack && !self.ahead.is_empty() {
+            // Room in the 40 bytes of options: three blocks beside the timestamps, else four.
+            let blocks = self.sack_blocks(if self.timestamps { 3 } else { 4 });
+            options.extend_from_slice(&[1, 1, 5, 2 + 8 * blocks.len() as u8]);
+            for (start, end) in blocks {
+                options.extend_from_slice(&start.to_be_bytes());
+                options.extend_from_slice(&end.to_be_bytes());
+            }
+        }
+        options
+    }
+
+    /// The ranges of what is kept past a gap (RFC 2018): the one holding the latest segment
+    /// kept first, then the others in order; at most `most`.
+    fn sack_blocks(&self, most: usize) -> Vec<(u32, u32)> {
+        let mut ranges: Vec<(u32, u32)> = self.ahead.iter().map(|(start, bytes)| (*start, start.wrapping_add(bytes.len() as u32))).collect();
+        ranges.sort_by_key(|(start, _)| start.wrapping_sub(self.receive_next));
+        let mut blocks: Vec<(u32, u32)> = Vec::new();
+        for (start, end) in ranges {
+            match blocks.last_mut() {
+                Some(last) if !after(start, last.1) => {
+                    if after(end, last.1) {
+                        last.1 = end;
+                    }
+                }
+                _ => blocks.push((start, end)),
+            }
+        }
+        if let Some(latest) = self.latest_ahead {
+            if let Some(index) = blocks.iter().position(|(start, end)| !after(*start, latest) && after(*end, latest)) {
+                let block = blocks.remove(index);
+                blocks.insert(0, block);
+            }
+        }
+        blocks.truncate(most);
+        blocks
+    }
+
+    fn syn_ack(&mut self) -> Frame {
+        self.segment(self.data_start.wrapping_sub(1), SYN | ACK, &[])
+    }
+
+    /// A repeat of the guest's SYN: nothing to say while the host connects (or the app is
+    /// asked), our SYN-ACK again once it has gone (it may have been lost).
+    fn repeated_syn(&mut self) -> Option<Frame> {
+        (self.established && self.syn_unacked()).then(|| self.syn_ack())
+    }
+
+    /// Our SYN-ACK has gone (the first time): the retransmission timer runs for it.
+    fn syn_ack_sent(&mut self, now: Instant) {
+        self.send_next = self.data_start;
+        self.send_max = self.data_start;
+        self.set_deadline(now + self.rto);
+    }
+
+    /// The first segment the guest has not acknowledged, to send again: our SYN-ACK, data, or
+    /// our FIN.
+    fn retransmission(&mut self) -> Option<Frame> {
+        if self.syn_unacked() {
+            return Some(self.syn_ack());
+        }
+        let sent = self.send_max.wrapping_sub(self.send_unacked) as usize;
+        let length = (self.data_end().wrapping_sub(self.send_unacked) as usize).min(sent).min(MAX_SEGMENT);
+        if length > 0 {
+            let data = self.data_at(self.send_unacked, length);
+            return Some(self.segment(self.send_unacked, ACK | PSH, &data));
+        }
+        (self.fin_sent && self.send_unacked == self.data_end()).then(|| self.segment(self.send_unacked, ACK | FIN, &[]))
+    }
+
+    fn set_deadline(&mut self, at: Instant) {
+        self.deadline = Some(at);
+        self.timer.arm(at);
+    }
+
+    /// Data (or our FIN) up to `end` has gone: it may be timed, and the retransmission timer
+    /// runs (RFC 6298 5.1; a window probe's timer gives way to it).
+    fn sent(&mut self, end: u32, now: Instant) {
+        let probing = !self.outstanding();
+        if self.send_next == self.send_max && self.timing.is_none() {
+            self.timing = Some((end, now));
+        }
+        self.send_next = end;
+        if after(end, self.send_max) {
+            self.send_max = end;
+        }
+        if probing || self.deadline.is_none() {
+            self.probes = 0;
+            self.set_deadline(now + self.rto);
+        }
+    }
+
+    /// An acknowledgment from the guest: `ack` and `window` on its segment `sequence`, with or
+    /// without data of its own. Says whether the first segment not acknowledged is to go again
+    /// now (the third duplicate, or the next gap in recovery).
+    fn acknowledged(&mut self, sequence: u32, ack: u32, window: u32, carries_data: bool, now: Instant) -> bool {
+        let advanced = ack.wrapping_sub(self.send_unacked);
+        if advanced > self.send_max.wrapping_sub(self.send_unacked) {
+            return false; // an old acknowledgment, or of something never sent
+        }
+        let (wl1, wl2) = self.window_from;
+        let newer = after(sequence, wl1) || (sequence == wl1 && !after(wl2, ack));
+        let window_changed = newer && window != self.peer_window;
+        if newer {
+            self.peer_window = window;
+            self.window_from = (sequence, ack);
+        }
+        if advanced == 0 {
+            // A duplicate (RFC 5681): nothing new, no data, the same window, something out.
+            if !carries_data && !window_changed && self.outstanding() && !self.syn_unacked() {
+                self.duplicate_acks += 1;
+                if self.recover.is_some() {
+                    self.cwnd = self.cwnd.saturating_add(MSS); // one more has left the network
+                } else if self.duplicate_acks == 3 {
+                    let flight = self.send_max.wrapping_sub(self.send_unacked);
+                    self.ssthresh = (flight / 2).max(2 * MSS);
+                    self.cwnd = self.ssthresh + 3 * MSS;
+                    self.recover = Some(self.send_max);
+                    self.timing = None;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        self.send_unacked = ack;
+        if after(ack, self.send_next) {
+            self.send_next = ack; // gone back after a timeout, but the guest had more
+        }
+        let done = ((ack.wrapping_sub(self.data_start) as i32).max(0) as usize).min(self.outgoing.len());
+        self.outgoing.drain(..done);
+        self.held.bytes.fetch_sub(done, Ordering::Relaxed);
+        self.data_start = self.data_start.wrapping_add(done as u32);
+        self.duplicate_acks = 0;
+        self.retries = 0;
+        if let Some((_, at)) = self.timing.filter(|(end, _)| !after(*end, ack)) {
+            self.timing = None;
+            self.measured(now - at);
+        }
+        let mut again = false;
+        match self.recover {
+            Some(recover) if !after(recover, ack) => {
+                self.cwnd = self.ssthresh; // all of it is through: recovery is over
+                self.recover = None;
+            }
+            Some(_) => {
+                // A partial acknowledgment: the next gap goes at once (RFC 6582).
+                self.cwnd = self.cwnd.saturating_sub(advanced).saturating_add(MSS);
+                again = true;
+            }
+            // Growth is for data acknowledged (not our SYN or FIN): slow start, then a segment a window.
+            None if self.cwnd < self.ssthresh => self.cwnd = self.cwnd.saturating_add((done as u32).min(2 * MSS)),
+            None => {
+                self.grown += done as u32;
+                if self.grown >= self.cwnd {
+                    self.grown -= self.cwnd;
+                    self.cwnd = self.cwnd.saturating_add(MSS);
+                }
+            }
+        }
+        self.cwnd = self.cwnd.min(CWND_MAX);
+        // What we send gets through again: the timeout is the estimate's again, without the
+        // backing off (as lwIP does). RFC 6298 keeps it backed off until a round trip is
+        // measured, and after a timeout everything up to `send_max` goes again and cannot be
+        // timed (Karn): under heavy loss it kept doubling while data was being acknowledged,
+        // up to `RTO_MAX` (20% loss: a minute without a segment).
+        self.rto = self.estimated_rto();
+        // RFC 6298 5.2, 5.3: the timer stops when all is acknowledged, else starts over.
+        match self.outstanding() {
+            true => self.set_deadline(now + self.rto),
+            false => self.deadline = None,
+        }
+        again
+    }
+
+    /// A round trip measured (RFC 6298 2.2, 2.3).
+    fn measured(&mut self, rtt: Duration) {
+        match self.srtt {
+            None => {
+                self.srtt = Some(rtt);
+                self.rttvar = rtt / 2;
+            }
+            Some(srtt) => {
+                self.rttvar = (self.rttvar * 3 + srtt.abs_diff(rtt)) / 4;
+                self.srtt = Some((srtt * 7 + rtt) / 8);
+            }
+        }
+        self.rto = self.estimated_rto();
+    }
+
+    /// The timeout from the round-trip estimate (RFC 6298 2.3), before any is measured the first.
+    fn estimated_rto(&self) -> Duration {
+        match self.srtt {
+            Some(srtt) => (srtt + (self.rttvar * 4).max(Duration::from_millis(1))).clamp(RTO_MIN, RTO_MAX),
+            None => RTO_INITIAL,
+        }
+    }
+
+    /// The retransmission timer went off: what is in flight counts as lost, and it goes again
+    /// from the first byte not acknowledged, one segment at first (RFC 5681 3.1, RFC 6298 5.5).
+    fn timed_out(&mut self) {
+        let flight = self.send_max.wrapping_sub(self.send_unacked);
+        self.ssthresh = (flight / 2).max(2 * MSS);
+        self.cwnd = MSS;
+        self.grown = 0;
+        self.recover = None;
+        self.duplicate_acks = 0;
+        self.timing = None;
+        self.retries += 1;
+        self.rto = (self.rto * 2).min(RTO_MAX);
+        if !self.syn_unacked() {
+            self.send_next = self.send_unacked;
+        }
+    }
+
     /// Host data for the guest, to be sent as its window allows.
     fn hold(&mut self, bytes: &[u8]) {
         self.outgoing.extend(bytes);
         self.held.bytes.fetch_add(bytes.len(), Ordering::Relaxed);
     }
 
-    fn take(&mut self, length: usize) -> Vec<u8> {
-        self.held.bytes.fetch_sub(length, Ordering::Relaxed);
-        self.outgoing.drain(..length).collect()
+    /// The guest's data on segment `sequence`: what continues where the last left off goes on to
+    /// the host socket (with what had come past the gap it fills), what comes past a gap is kept,
+    /// and of either only what the window offered (the guest sends the rest again).
+    fn receive(&mut self, sequence: u32, data: &[u8]) {
+        let (mut sequence, mut data) = (sequence, data);
+        let behind = self.receive_next.wrapping_sub(sequence) as i32;
+        if behind > 0 {
+            // Partly or all a repeat of what we have.
+            if behind as usize >= data.len() {
+                return;
+            }
+            data = &data[behind as usize..];
+            sequence = self.receive_next;
+        }
+        let ahead = sequence.wrapping_sub(self.receive_next) as usize;
+        let room = self.offered();
+        if data.is_empty() || ahead >= room {
+            return;
+        }
+        let data = &data[..data.len().min(room - ahead)];
+        if ahead > 0 {
+            if self.ahead_bytes + data.len() > AHEAD_LIMIT
+                || self.ahead.iter().any(|(start, bytes)| *start == sequence && bytes.len() >= data.len())
+            {
+                return;
+            }
+            self.ahead.retain(|(start, _)| *start != sequence);
+            self.ahead.push((sequence, data.to_vec()));
+            self.latest_ahead = Some(sequence);
+            self.count_ahead();
+            return;
+        }
+        self.receive_next = self.receive_next.wrapping_add(data.len() as u32);
+        self.pass_to_host(data);
+        // What had come past the gap, now that it is filled.
+        while let Some(index) = self.ahead.iter().position(|(start, _)| !after(*start, self.receive_next)) {
+            let (start, bytes) = self.ahead.swap_remove(index);
+            let skip = self.receive_next.wrapping_sub(start) as usize;
+            if skip < bytes.len() {
+                self.receive_next = self.receive_next.wrapping_add((bytes.len() - skip) as u32);
+                self.pass_to_host(&bytes[skip..]);
+            }
+        }
+        self.count_ahead();
+    }
+
+    /// Counts `ahead` again, in `ahead_bytes` and in `held` (all connections' data).
+    fn count_ahead(&mut self) {
+        let bytes: usize = self.ahead.iter().map(|(_, bytes)| bytes.len()).sum();
+        if bytes > self.ahead_bytes {
+            self.held.bytes.fetch_add(bytes - self.ahead_bytes, Ordering::Relaxed);
+        } else {
+            self.held.bytes.fetch_sub(self.ahead_bytes - bytes, Ordering::Relaxed);
+        }
+        self.ahead_bytes = bytes;
+    }
+
+    /// The guest's FIN, after its data up to `at`: the end of its stream once all before it is
+    /// here (it may have come past a gap).
+    fn guest_fin(&mut self, at: Option<u32>) {
+        if let Some(at) = at.filter(|at| !after(self.receive_next, *at)) {
+            self.guest_fin_at = Some(at);
+        }
+        if !self.guest_finished && self.guest_fin_at == Some(self.receive_next) {
+            self.receive_next = self.receive_next.wrapping_add(1);
+            self.guest_finished = true;
+            self.ahead.clear();
+            self.count_ahead();
+            // The guest will send nothing more: let the host peer see the end of the stream. The
+            // writer thread shuts the socket's sending side once it has written what is queued;
+            // shutting it here would overtake that data (`printf 'GET ...' | nc` got no answer).
+            self.to_host = None;
+        }
     }
 
     /// Passes the guest's data on to the host socket's writer (it counts until written).
@@ -323,7 +876,7 @@ fn open_window(queued: usize, over_total: bool) -> usize {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.held.bytes.fetch_sub(self.outgoing.len(), Ordering::Relaxed);
+        self.held.bytes.fetch_sub(self.outgoing.len() + self.ahead_bytes, Ordering::Relaxed);
     }
 }
 
@@ -340,6 +893,8 @@ pub struct Stack {
     pending: Mutex<Pending>,
     connections: Mutex<HashMap<(u16, Ipv4Addr, u16), Connection>>,
     held: Arc<Held>,
+    /// The connections' retransmission and window-probe timers, together.
+    timer: Arc<Timer>,
     /// Addresses DNS handed out, and the name that asked for them: a connection to an address
     /// is allowed when the name it came from is.
     resolved: Mutex<HashMap<Ipv4Addr, Vec<String>>>,
@@ -386,13 +941,14 @@ impl Stack {
         interceptor: Option<Arc<Interceptor>>,
         egress: Egress,
     ) -> Arc<Stack> {
-        Arc::new(Stack {
+        let stack = Arc::new(Stack {
             policy,
             observer,
             waker: Mutex::new(Waker::default()),
             pending: Mutex::new(Pending::default()),
             connections: Mutex::new(HashMap::new()),
             held: Arc::new(Held::default()),
+            timer: Arc::new(Timer::default()),
             resolved: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
             asker,
@@ -401,7 +957,17 @@ impl Stack {
             dns_questions: AtomicUsize::new(0),
             dns_asking: Mutex::new(HashSet::new()),
             egress,
-        })
+        });
+        let (weak, timer) = (Arc::downgrade(&stack), stack.timer.clone());
+        std::thread::Builder::new()
+            .name("net-timers".into())
+            .spawn(move || loop {
+                timer.wait();
+                let Some(stack) = weak.upgrade() else { return };
+                stack.on_timers();
+            })
+            .expect("a thread for the network's timers");
+        stack
     }
 
     /// The device to give the machine.
@@ -421,7 +987,21 @@ impl Stack {
     }
 
     fn send(&self, frame: Frame) {
-        self.pending.lock().unwrap().frames.push_back(frame);
+        self.queue(vec![frame]);
+        self.wake();
+    }
+
+    /// Frames for the guest, in this order. A connection's are queued while `connections` is
+    /// still held, so they leave in the order they were made: with timestamps, one that left
+    /// after a later one could be dropped by the guest's PAWS check (its timestamp older than
+    /// the one it has seen).
+    fn queue(&self, frames: Vec<Frame>) {
+        if !frames.is_empty() {
+            self.pending.lock().unwrap().frames.extend(frames.into_iter().filter(|frame| !lost(frame, loss().0)));
+        }
+    }
+
+    fn wake(&self) {
         self.waker.lock().unwrap().wake();
     }
 
@@ -469,7 +1049,7 @@ impl Stack {
     // ---- what arrives from the guest ----------------------------------------------------
 
     fn receive_frame(self: &Arc<Stack>, frame: &[u8]) {
-        if frame.len() < 14 {
+        if frame.len() < 14 || lost(frame, loss().1) {
             return;
         }
         match u16::from_be_bytes([frame[12], frame[13]]) {
@@ -511,8 +1091,22 @@ impl Stack {
             return;
         }
         let protocol = packet[9];
+        let source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
         let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
         let payload = &packet[header_length..total];
+        // A packet damaged on the guest's side (netem's corrupt, say) is dropped, as a host's
+        // stack drops it: TCP sends it again. (The guest computes every checksum: the device
+        // offers no checksum offload.)
+        let intact = checksum(&[&packet[..header_length]]) == 0
+            && match protocol {
+                PROTO_TCP => transport_checksum(PROTO_TCP, source, destination, payload) == 0,
+                PROTO_UDP => payload.len() < 8 || payload[6..8] == [0, 0] || transport_checksum(PROTO_UDP, source, destination, payload) == 0,
+                PROTO_ICMP => checksum(&[payload]) == 0,
+                _ => true,
+            };
+        if !intact {
+            return;
+        }
         match protocol {
             PROTO_ICMP => self.receive_icmp(destination, payload),
             PROTO_UDP => self.receive_udp(destination, payload),
@@ -868,17 +1462,20 @@ impl Stack {
     /// The gateway's port 53 over TCP: the same resolver, for answers too long for UDP and the
     /// clients that ask over TCP. It is not this computer's port 53 (`allowHostLoopback` is
     /// not asked): each message the guest sends is answered by `answer_dns`, in order.
-    fn open_dns(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), id: u64, sequence: u32, window: u32, guest_port: u16) {
+    fn open_dns(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), id: u64, sequence: u32, window: u32, options: &TcpOptions, guest_port: u16) {
         let (sender, receiver) = channel::<ToHost>();
         let reply = {
             let mut connections = self.connections.lock().unwrap();
-            if connections.contains_key(&key) {
-                return; // a repeat of its SYN
+            if let Some(connection) = connections.get_mut(&key) {
+                let again = connection.repeated_syn();
+                drop(connections);
+                return again.into_iter().for_each(|frame| self.send(frame));
             }
             let initial = rand_sequence();
-            let reply = tcp_segment(GATEWAY, guest_port, dns::PORT, initial, sequence.wrapping_add(1), SYN | ACK, WINDOW, &[]);
-            let mut connection = Connection::new(id, GATEWAY, guest_port, dns::PORT, initial, sequence.wrapping_add(1), window, &self.held);
-            connection.send_next = initial.wrapping_add(1);
+            let mut connection = Connection::new(id, GATEWAY, guest_port, dns::PORT, initial, sequence.wrapping_add(1), window, &self.held, &self.timer);
+            connection.negotiate(options);
+            let reply = connection.syn_ack();
+            connection.syn_ack_sent(Instant::now());
             connection.to_host = Some(sender);
             connection.established = true;
             connections.insert(key, connection);
@@ -928,14 +1525,15 @@ impl Stack {
         let offset = (segment[12] >> 4) as usize * 4;
         let flags = segment[13];
         let window = u16::from_be_bytes([segment[14], segment[15]]) as u32;
-        if segment.len() < offset {
+        if segment.len() < offset || offset < 20 {
             return;
         }
         let data = &segment[offset..];
+        let options = tcp_options(&segment[20..offset]);
         let key = (source_port, destination, destination_port);
 
         if flags & SYN != 0 && flags & ACK == 0 {
-            self.open(key, sequence, window, destination, destination_port, source_port);
+            self.open(key, sequence, window, &options, destination, destination_port, source_port);
             return;
         }
 
@@ -954,7 +1552,6 @@ impl Stack {
             }
             return;
         };
-        connection.peer_window = window;
 
         if flags & RST != 0 {
             let id = connection.id;
@@ -965,39 +1562,32 @@ impl Stack {
             return;
         }
 
-        if flags & ACK != 0 {
-            let acked = acknowledged.wrapping_sub(connection.send_unacked);
-            if acked > 0 && acked <= connection.send_next.wrapping_sub(connection.send_unacked) {
-                connection.send_unacked = acknowledged;
-            }
-        }
+        let again = match flags & ACK != 0 && connection.acknowledged(sequence, acknowledged, window, !data.is_empty(), Instant::now()) {
+            true => connection.retransmission(),
+            false => None,
+        };
 
-        // Only data that continues where the last left off, and of it only what the window
-        // holds; anything else is re-acknowledged and the guest sends it again. A segment that
-        // is not the next one and carries nothing is a zero-window probe or a keepalive (the
-        // byte before the next): answered with an acknowledgment and the window, as Linux does,
-        // or the guest would take the connection for dead.
+        // Data that continues where the last left off goes on (with what had come past the gap it
+        // fills), data past a gap is kept; of either only what the window holds. Anything not
+        // the next is acknowledged at once (the guest counts the duplicates and sends the gap
+        // again). A segment that is not the next one and carries nothing is a zero-window probe
+        // or a keepalive (the byte before the next): answered with an acknowledgment and the
+        // window, as Linux does, or the guest would take the connection for dead.
+        connection.heard(sequence, &options);
         let in_order = sequence == connection.receive_next;
-        if !data.is_empty() && in_order {
-            let take = data.len().min(connection.offered());
-            connection.receive_next = connection.receive_next.wrapping_add(take as u32);
-            connection.pass_to_host(&data[..take]);
-        }
-        if flags & FIN != 0 && sequence.wrapping_add(data.len() as u32) == connection.receive_next {
-            connection.receive_next = connection.receive_next.wrapping_add(1);
-            connection.guest_finished = true;
-            // The guest will send nothing more: let the host peer see the end of the stream. The
-            // writer thread shuts the socket's sending side once it has written what is queued;
-            // shutting it here would overtake that data (`printf 'GET ...' | nc` got no answer).
-            connection.to_host = None;
-        }
+        connection.receive(sequence, data);
+        connection.guest_fin((flags & FIN != 0).then(|| sequence.wrapping_add(data.len() as u32)));
         let acknowledge = !data.is_empty() || flags & FIN != 0 || !in_order;
+        if let Some(frame) = again {
+            self.queue(vec![frame]);
+        }
         drop(connections);
         self.flush(Some(key), acknowledge);
     }
 
     /// A SYN: check the policy, then connect on the host in a thread of its own.
-    fn open(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), sequence: u32, window: u32, destination: Ipv4Addr, port: u16, guest_port: u16) {
+    #[allow(clippy::too_many_arguments)]
+    fn open(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), sequence: u32, window: u32, options: &TcpOptions, destination: Ipv4Addr, port: u16, guest_port: u16) {
         let id = {
             let mut next = self.next_id.lock().unwrap();
             *next += 1;
@@ -1006,7 +1596,7 @@ impl Stack {
         // The gateway's port 53 is the guest's resolver; the rest of the gateway is this
         // computer, so that is where the connection really goes.
         if destination == GATEWAY && port == dns::PORT {
-            return self.open_dns(key, id, sequence, window, guest_port);
+            return self.open_dns(key, id, sequence, window, options, guest_port);
         }
         let target = if destination == GATEWAY { Ipv4Addr::LOCALHOST } else { destination };
         let asking = match self.decide(destination, target, Some(port)) {
@@ -1018,10 +1608,13 @@ impl Stack {
         let initial = rand_sequence();
         {
             let mut connections = self.connections.lock().unwrap();
-            if connections.contains_key(&key) {
-                return; // a repeat of a SYN we are already working on
+            if let Some(connection) = connections.get_mut(&key) {
+                let again = connection.repeated_syn();
+                drop(connections);
+                return again.into_iter().for_each(|frame| self.send(frame));
             }
-            let connection = Connection::new(id, destination, guest_port, port, initial, sequence.wrapping_add(1), window, &self.held);
+            let mut connection = Connection::new(id, destination, guest_port, port, initial, sequence.wrapping_add(1), window, &self.held, &self.timer);
+            connection.negotiate(options);
             connections.insert(key, connection);
         }
         let address = SocketAddr::new(IpAddr::V4(target), port);
@@ -1088,18 +1681,8 @@ impl Stack {
                     connection.established = true;
                     let (sender, receiver) = channel::<ToHost>();
                     connection.to_host = Some(sender);
-                    let reply = tcp_segment(
-                        connection.guest_target,
-                        connection.guest_port,
-                        connection.port,
-                        connection.send_next,
-                        connection.receive_next,
-                        SYN | ACK,
-                        WINDOW,
-                        &[],
-                    );
-                    connection.send_next = connection.send_next.wrapping_add(1);
-                    connection.send_unacked = connection.send_next.wrapping_sub(1);
+                    let reply = connection.syn_ack();
+                    connection.syn_ack_sent(Instant::now());
                     drop(connections);
                     owner.send(reply);
 
@@ -1274,6 +1857,8 @@ impl Stack {
     fn flush(&self, only: Option<(u16, Ipv4Addr, u16)>, acknowledge: bool) {
         let mut frames: Vec<Frame> = Vec::new();
         let mut finished: Vec<((u16, Ipv4Addr, u16), u64, String, u16)> = Vec::new();
+        let now = Instant::now();
+        let queued;
         {
             let mut connections = self.connections.lock().unwrap();
             let keys: Vec<_> = match only {
@@ -1285,66 +1870,123 @@ impl Stack {
                 if !connection.established {
                     continue;
                 }
+                let before = frames.len();
                 while connection.sendable() > 0 {
                     let take = connection.sendable().min(MAX_SEGMENT);
-                    let data = connection.take(take);
-                    frames.push(tcp_segment(
-                        connection.guest_target,
-                        connection.guest_port,
-                        connection.port,
-                        connection.send_next,
-                        connection.receive_next,
-                        ACK | PSH,
-                        connection.advertise(),
-                        &data,
-                    ));
-                    connection.send_next = connection.send_next.wrapping_add(data.len() as u32);
+                    let sequence = connection.send_next;
+                    let data = connection.data_at(sequence, take);
+                    frames.push(connection.segment(sequence, ACK | PSH, &data));
+                    connection.sent(sequence.wrapping_add(take as u32), now);
                 }
                 // The reader waits for room: half of it is free again (a socket's writer is
                 // woken the same way, so it does not wake for every segment).
                 if connection.reader_waiting && connection.outgoing.len() <= HOST_DATA_LIMIT / 2 {
                     connection.room.notify_one();
                 }
-                if connection.host_closed && connection.outgoing.is_empty() && !connection.fin_sent {
-                    frames.push(tcp_segment(
-                        connection.guest_target,
-                        connection.guest_port,
-                        connection.port,
-                        connection.send_next,
-                        connection.receive_next,
-                        ACK | FIN,
-                        connection.advertise(),
-                        &[],
-                    ));
-                    connection.send_next = connection.send_next.wrapping_add(1);
+                // Our FIN follows the last of the data (again, when that went again).
+                if connection.host_closed && !connection.syn_unacked() && connection.send_next == connection.data_end() {
+                    let sequence = connection.send_next;
+                    frames.push(connection.segment(sequence, ACK | FIN, &[]));
+                    connection.sent(sequence.wrapping_add(1), now);
                     connection.fin_sent = true;
-                } else if acknowledge && frames.is_empty() {
+                } else if acknowledge && frames.len() == before {
                     // Nothing to carry: acknowledge what the guest sent.
-                    frames.push(tcp_segment(
-                        connection.guest_target,
-                        connection.guest_port,
-                        connection.port,
-                        connection.send_next,
-                        connection.receive_next,
-                        ACK,
-                        connection.advertise(),
-                        &[],
-                    ));
+                    let sequence = connection.send_next;
+                    frames.push(connection.segment(sequence, ACK, &[]));
                 }
-                if connection.fin_sent && connection.guest_finished && connection.send_unacked == connection.send_next {
+                // A window too small for what waits, and nothing in flight to bring news of it
+                // opening: the persist timer probes it.
+                if !connection.outstanding() && connection.unsent() > 0 && connection.sendable() == 0 && connection.deadline.is_none() {
+                    connection.probes = 0;
+                    connection.set_deadline(now + connection.rto);
+                }
+                if connection.fin_sent && connection.guest_finished && !connection.outstanding() {
                     finished.push((key, connection.id, connection.guest_target.to_string(), connection.port));
                 }
             }
+            queued = !frames.is_empty();
             for (key, ..) in &finished {
                 self.forget(&mut connections, key);
             }
             self.wake_for_total(&connections);
+            self.queue(std::mem::take(&mut frames));
         }
-        for frame in frames {
-            self.send(frame);
+        if queued {
+            self.wake();
         }
         for (_, id, ip, port) in finished {
             self.report(Event::Connect { id, ip, port, phase: "closed", blocked: false, reason: None });
+        }
+    }
+
+    /// The connections whose timer has gone off: what the guest has not acknowledged goes again
+    /// (from its first byte, as the congestion window allows: one segment at first), a closed
+    /// window is probed (with the byte before the next, which the guest answers with its window),
+    /// and a connection that timed out `MAX_RETRIES` times in a row is given up: reset, as Linux
+    /// resets one whose peer is gone.
+    fn on_timers(self: &Arc<Stack>) {
+        let now = Instant::now();
+        let (mut frames, mut resend, mut closed) = (Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut connections = self.connections.lock().unwrap();
+            let mut given_up = Vec::new();
+            let mut next: Option<Instant> = None;
+            for (key, connection) in connections.iter_mut() {
+                match connection.deadline {
+                    Some(at) if at <= now => connection.deadline = None,
+                    Some(at) => {
+                        next = Some(next.map_or(at, |next| next.min(at)));
+                        continue;
+                    }
+                    None => continue,
+                }
+                if !connection.established {
+                    continue;
+                }
+                if connection.outstanding() {
+                    if connection.retries >= MAX_RETRIES {
+                        given_up.push(*key);
+                        continue;
+                    }
+                    connection.timed_out();
+                    match connection.syn_unacked() {
+                        true => frames.push(connection.syn_ack()),
+                        false => resend.push(*key),
+                    }
+                    connection.deadline = Some(now + connection.rto);
+                } else if connection.sendable() > 0 {
+                    resend.push(*key); // what the windows let go, should it be waiting
+                } else if connection.unsent() > 0 {
+                    let probe = connection.send_next.wrapping_sub(1);
+                    frames.push(connection.segment(probe, ACK, &[]));
+                    connection.probes = (connection.probes + 1).min(16);
+                    connection.deadline = Some(now + (connection.rto * (1 << connection.probes)).min(RTO_MAX));
+                }
+                if let Some(at) = connection.deadline {
+                    next = Some(next.map_or(at, |next| next.min(at)));
+                }
+            }
+            for key in given_up {
+                let Some(connection) = connections.get_mut(&key) else { continue };
+                let sequence = connection.send_next;
+                frames.push(connection.segment(sequence, RST | ACK, &[]));
+                closed.push((connection.id, connection.guest_target.to_string(), connection.port));
+                self.forget(&mut connections, &key);
+            }
+            if let Some(at) = next {
+                self.timer.arm(at);
+            }
+            if !frames.is_empty() {
+                self.queue(std::mem::take(&mut frames));
+                self.wake();
+            }
+        }
+        for key in resend {
+            self.flush(Some(key), false);
+        }
+        for (id, ip, port) in closed {
+            let reason = Some(format!("the guest acknowledged nothing through {MAX_RETRIES} retransmissions"));
+            self.report(Event::Connect { id, ip, port, phase: "closed", blocked: false, reason });
         }
     }
 }
@@ -1378,16 +2020,34 @@ fn tcp_segment(
     window: u32,
     data: &[u8],
 ) -> Frame {
-    let mut segment = Vec::with_capacity(20 + data.len());
+    tcp_segment_with(source, guest_port, port, sequence, acknowledged, flags, window, &[], data)
+}
+
+/// The same with `options` (a multiple of 4 bytes, at most 40).
+#[allow(clippy::too_many_arguments)]
+fn tcp_segment_with(
+    source: Ipv4Addr,
+    guest_port: u16,
+    port: u16,
+    sequence: u32,
+    acknowledged: u32,
+    flags: u8,
+    window: u32,
+    options: &[u8],
+    data: &[u8],
+) -> Frame {
+    debug_assert!(options.len() % 4 == 0 && options.len() <= 40);
+    let mut segment = Vec::with_capacity(20 + options.len() + data.len());
     segment.extend_from_slice(&port.to_be_bytes());
     segment.extend_from_slice(&guest_port.to_be_bytes());
     segment.extend_from_slice(&sequence.to_be_bytes());
     segment.extend_from_slice(&acknowledged.to_be_bytes());
-    segment.push(5 << 4); // 20-byte header
+    segment.push((((20 + options.len()) / 4) << 4) as u8); // header length in words
     segment.push(flags);
     segment.extend_from_slice(&(window.min(0xffff) as u16).to_be_bytes());
     segment.extend_from_slice(&0u16.to_be_bytes()); // checksum
     segment.extend_from_slice(&0u16.to_be_bytes()); // urgent pointer
+    segment.extend_from_slice(options);
     segment.extend_from_slice(data);
     let sum = transport_checksum(PROTO_TCP, source, GUEST, &segment);
     segment[16..18].copy_from_slice(&sum.to_be_bytes());
@@ -1481,3 +2141,284 @@ impl Device for NetDevice {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::Receiver;
+
+    /// The checksum two bytes at a time, as RFC 1071 states it.
+    fn reference_checksum(bytes: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        for pair in bytes.chunks(2) {
+            sum += u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]) as u32;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn checksum_matches_rfc_1071_however_split() {
+        for length in [0usize, 1, 2, 3, 5, 20, 21, 1399, 1400, 65535] {
+            let bytes: Vec<u8> = (0..length).map(|_| rand::random()).collect();
+            let want = reference_checksum(&bytes);
+            assert_eq!(checksum(&[&bytes]), want, "length {length}");
+            for cut in [0, 1, 3, length / 2, length.saturating_sub(1)] {
+                let cut = cut.min(length);
+                let (a, b) = bytes.split_at(cut);
+                assert_eq!(checksum(&[a, b]), want, "length {length} cut {cut}");
+            }
+        }
+        // A segment with its checksum in place sums to zero: what an intact one looks like.
+        let segment = tcp_segment(GATEWAY, 40000, 80, 1, 2, ACK | PSH, 100, b"hello, odd length");
+        let ip = &segment[14..];
+        assert_eq!(checksum(&[&ip[..20]]), 0);
+        assert_eq!(transport_checksum(PROTO_TCP, GATEWAY, GUEST, &ip[20..]), 0);
+        let mut damaged = ip[20..].to_vec();
+        damaged[25] ^= 0x10;
+        assert_ne!(transport_checksum(PROTO_TCP, GATEWAY, GUEST, &damaged), 0);
+    }
+
+    const GUEST_ISN: u32 = 0xffff_f000; // wraps soon: sequence arithmetic must
+    const OUR_ISN: u32 = 0xffff_ff00;
+
+    fn connection() -> (Connection, Receiver<ToHost>) {
+        let (held, timer) = (Arc::new(Held::default()), Arc::new(Timer::default()));
+        let mut connection = Connection::new(1, GATEWAY, 40000, 80, OUR_ISN, GUEST_ISN.wrapping_add(1), WINDOW, &held, &timer);
+        let (sender, receiver) = channel();
+        connection.to_host = Some(sender);
+        connection.established = true;
+        connection.syn_ack();
+        connection.syn_ack_sent(Instant::now());
+        (connection, receiver)
+    }
+
+    fn received(receiver: &Receiver<ToHost>) -> Vec<u8> {
+        receiver.try_iter().flat_map(|piece| piece.bytes.clone()).collect()
+    }
+
+    #[test]
+    fn data_past_a_gap_is_kept_until_the_gap_is_filled() {
+        let (mut c, to_host) = connection();
+        let start = c.receive_next;
+        let data: Vec<u8> = (0..4000u32).map(|i| i as u8).collect();
+        c.receive(start.wrapping_add(1000), &data[1000..2000]); // past a gap
+        c.receive(start.wrapping_add(3000), &data[3000..4000]); // past another
+        c.receive(start.wrapping_add(1500), &data[1500..2500]); // overlapping what is kept
+        assert!(received(&to_host).is_empty());
+        assert_eq!(c.receive_next, start);
+        assert_eq!(c.held.bytes.load(Ordering::Relaxed), c.ahead_bytes);
+        c.receive(start, &data[..1000]); // the first gap filled
+        assert_eq!(c.receive_next, start.wrapping_add(2500));
+        c.receive(start.wrapping_add(2000), &data[2000..3000]); // partly a repeat, fills the second
+        assert_eq!(c.receive_next, start.wrapping_add(4000));
+        assert_eq!(received(&to_host), data);
+        assert!(c.ahead.is_empty());
+        assert_eq!(c.ahead_bytes, 0);
+        // A repeat of it all changes nothing.
+        c.receive(start, &data);
+        assert!(received(&to_host).is_empty());
+    }
+
+    #[test]
+    fn only_what_the_window_offered_is_taken() {
+        let (mut c, to_host) = connection();
+        let start = c.receive_next;
+        let edge = c.offered();
+        c.receive(start.wrapping_add(edge as u32 - 10), &[7u8; 100]); // past a gap, partly past the edge
+        assert_eq!(c.ahead_bytes, 10);
+        c.receive(start.wrapping_add(edge as u32), &[8u8; 10]); // all past the edge
+        assert_eq!(c.ahead_bytes, 10);
+        c.receive(start, &vec![1u8; edge - 10]);
+        assert_eq!(received(&to_host).len(), edge);
+    }
+
+    #[test]
+    fn a_fin_past_a_gap_ends_the_stream_once_the_gap_is_filled() {
+        let (mut c, to_host) = connection();
+        let start = c.receive_next;
+        c.receive(start.wrapping_add(5), b"world");
+        c.guest_fin(Some(start.wrapping_add(10)));
+        assert!(!c.guest_finished);
+        c.receive(start, b"hello");
+        c.guest_fin(None);
+        assert!(c.guest_finished);
+        assert_eq!(c.receive_next, start.wrapping_add(11));
+        assert_eq!(received(&to_host), b"helloworld");
+        assert!(c.to_host.is_none());
+        c.guest_fin(Some(start.wrapping_add(10))); // its FIN again
+        assert_eq!(c.receive_next, start.wrapping_add(11));
+    }
+
+    /// Sends what the windows allow, as flush does; the sequence numbers sent.
+    fn send_all(c: &mut Connection) -> Vec<u32> {
+        let mut sent = Vec::new();
+        while c.sendable() > 0 {
+            let take = c.sendable().min(MAX_SEGMENT);
+            sent.push(c.send_next);
+            c.sent(c.send_next.wrapping_add(take as u32), Instant::now());
+        }
+        sent
+    }
+
+    fn ack(c: &mut Connection, ack: u32) -> bool {
+        let sequence = c.receive_next;
+        c.acknowledged(sequence, ack, WINDOW, false, Instant::now())
+    }
+
+    #[test]
+    fn nothing_goes_before_the_syn_ack_is_acknowledged() {
+        let (mut c, _to_host) = connection();
+        c.hold(&[0u8; 5000]);
+        assert_eq!(c.sendable(), 0);
+        assert!(c.repeated_syn().is_some());
+        assert!(!ack(&mut c, OUR_ISN.wrapping_add(1)));
+        assert!(c.repeated_syn().is_none());
+        assert_eq!(c.sendable(), 5000);
+    }
+
+    #[test]
+    fn three_duplicates_send_the_first_unacknowledged_again_and_recovery_ends_at_the_point() {
+        let (mut c, _to_host) = connection();
+        ack(&mut c, OUR_ISN.wrapping_add(1));
+        let data: Vec<u8> = (0..20 * MAX_SEGMENT).map(|i| (i * 7) as u8).collect();
+        c.hold(&data);
+        let sent = send_all(&mut c);
+        assert_eq!(sent.len(), 10); // the initial congestion window
+        let first = c.data_start;
+        let one = first.wrapping_add(MSS);
+        assert!(!ack(&mut c, one)); // the first arrived, the second was lost
+        assert_eq!(c.outgoing.len(), 19 * MAX_SEGMENT);
+        assert!(!ack(&mut c, one));
+        assert!(!ack(&mut c, one));
+        assert!(ack(&mut c, one)); // the third duplicate
+        let again = c.retransmission().unwrap();
+        let tcp = &again[34..];
+        assert_eq!(u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]), one);
+        assert_eq!(&tcp[20..], &data[MAX_SEGMENT..2 * MAX_SEGMENT]);
+        let recover = c.recover.unwrap();
+        // A partial acknowledgment: the next gap at once. Then all of it: recovery is over.
+        assert!(ack(&mut c, one.wrapping_add(2 * MSS)));
+        assert!(c.recover.is_some());
+        assert!(!ack(&mut c, recover));
+        assert!(c.recover.is_none());
+        assert_eq!(c.cwnd, c.ssthresh);
+        assert_eq!(c.data_start, recover);
+    }
+
+    #[test]
+    fn a_timeout_goes_back_and_a_later_acknowledgment_moves_past_it() {
+        let (mut c, _to_host) = connection();
+        ack(&mut c, OUR_ISN.wrapping_add(1));
+        c.hold(&[5u8; 10 * MAX_SEGMENT]);
+        c.host_closed = true;
+        send_all(&mut c);
+        let rto = c.rto;
+        c.timed_out();
+        assert_eq!(c.send_next, c.send_unacked);
+        assert_eq!(c.cwnd, MSS);
+        assert_eq!(c.rto, rto * 2);
+        assert_eq!(send_all(&mut c).len(), 1); // one segment at first
+        // The guest had all but the first: once that came, it acknowledges everything.
+        let end = c.data_end();
+        assert!(!ack(&mut c, end));
+        assert_eq!(c.send_next, end);
+        assert!(c.outgoing.is_empty());
+        assert_eq!(c.retries, 0);
+        assert_eq!(c.rto, rto); // backed off no more: what is sent gets through again
+    }
+
+    #[test]
+    fn an_older_segment_does_not_change_the_window() {
+        let (mut c, _to_host) = connection();
+        let ours = OUR_ISN.wrapping_add(1);
+        let sequence = c.receive_next;
+        c.acknowledged(sequence.wrapping_add(100), ours, 1000, true, Instant::now());
+        assert_eq!(c.peer_window, 1000);
+        c.acknowledged(sequence, ours, 50000, false, Instant::now()); // sent before it, arriving after
+        assert_eq!(c.peer_window, 1000);
+        c.acknowledged(sequence.wrapping_add(100), ours, 0, false, Instant::now());
+        assert_eq!(c.peer_window, 0);
+    }
+
+    /// A Linux SYN's options: MSS, SACK permitted, timestamps, NOP, window scale.
+    const LINUX_SYN_OPTIONS: [u8; 20] = [2, 4, 0x05, 0xb4, 4, 2, 8, 10, 0, 0, 0x30, 0x39, 0, 0, 0, 0, 1, 3, 3, 7];
+
+    #[test]
+    fn a_linux_syn_offers_sack_and_timestamps() {
+        assert_eq!(tcp_options(&LINUX_SYN_OPTIONS), TcpOptions { sack_permitted: true, timestamp: Some((12345, 0)) });
+        assert_eq!(tcp_options(&[]), TcpOptions::default());
+        assert_eq!(tcp_options(&[8, 10, 1, 2]), TcpOptions::default()); // cut short
+        assert_eq!(tcp_options(&[1, 1, 0, 4, 2]), TcpOptions::default()); // after the end
+    }
+
+    /// The TCP header's options of a frame of ours, and the data after them.
+    fn options_of(frame: &[u8]) -> (TcpOptions, &[u8]) {
+        let tcp = &frame[34..];
+        let length = (tcp[12] >> 4) as usize * 4;
+        assert_eq!(transport_checksum(PROTO_TCP, GATEWAY, GUEST, tcp), 0);
+        (tcp_options(&tcp[20..length]), &tcp[length..])
+    }
+
+    #[test]
+    fn the_syn_ack_takes_up_what_the_syn_offered_and_every_segment_echoes_the_timestamp() {
+        let (mut c, _to_host) = connection();
+        c.negotiate(&tcp_options(&LINUX_SYN_OPTIONS));
+        let syn_ack = c.syn_ack();
+        let (options, _) = options_of(&syn_ack);
+        assert!(options.sack_permitted);
+        assert_eq!(options.timestamp.map(|(_, echo)| echo), Some(12345));
+        ack(&mut c, OUR_ISN.wrapping_add(1));
+        // A later segment of the guest's, not past a gap: its timestamp is the one echoed; an
+        // older one, or one past a gap, is not.
+        let next = c.receive_next;
+        c.heard(next, &TcpOptions { sack_permitted: false, timestamp: Some((20000, 1)) });
+        c.heard(next, &TcpOptions { sack_permitted: false, timestamp: Some((19999, 1)) });
+        c.heard(next.wrapping_add(500), &TcpOptions { sack_permitted: false, timestamp: Some((30000, 1)) });
+        c.hold(b"some data");
+        let sequence = c.send_next;
+        let segment = c.segment(sequence, ACK | PSH, b"some data");
+        let (options, data) = options_of(&segment);
+        assert_eq!(options.timestamp.map(|(_, echo)| echo), Some(20000));
+        assert!(!options.sack_permitted);
+        assert_eq!(data, b"some data");
+        let reset = c.segment(sequence, RST | ACK, &[]);
+        let (options, _) = options_of(&reset);
+        assert_eq!(options, TcpOptions::default());
+    }
+
+    #[test]
+    fn sack_blocks_say_what_is_kept_past_a_gap_the_latest_first() {
+        let (mut c, _to_host) = connection();
+        c.negotiate(&tcp_options(&LINUX_SYN_OPTIONS));
+        let start = c.receive_next;
+        let at = |offset: u32| start.wrapping_add(offset);
+        c.receive(at(1000), &[0; 500]);
+        c.receive(at(1500), &[0; 500]); // joins the one before
+        c.receive(at(3000), &[0; 100]);
+        c.receive(at(5000), &[0; 100]);
+        c.receive(at(7000), &[0; 100]);
+        c.receive(at(3050), &[0; 100]); // the latest: overlaps the block at 3000
+        assert_eq!(c.sack_blocks(4), vec![(at(3000), at(3150)), (at(1000), at(2000)), (at(5000), at(5100)), (at(7000), at(7100))]);
+        let options = c.options(ACK);
+        assert_eq!(options.len(), 40); // timestamps and three blocks: all the room there is
+        assert_eq!(&options[12..16], &[1, 1, 5, 26]);
+        c.receive(start, &[0; 1000]); // the first gap filled
+        assert_eq!(c.sack_blocks(4), vec![(at(3000), at(3150)), (at(5000), at(5100)), (at(7000), at(7100))]);
+    }
+
+    #[test]
+    fn an_old_or_impossible_acknowledgment_is_ignored() {
+        let (mut c, _to_host) = connection();
+        ack(&mut c, OUR_ISN.wrapping_add(1));
+        c.hold(&[1u8; 3000]);
+        send_all(&mut c);
+        let before = (c.send_unacked, c.outgoing.len());
+        let beyond = c.send_max.wrapping_add(1);
+        assert!(!ack(&mut c, beyond));
+        assert!(!ack(&mut c, OUR_ISN));
+        assert_eq!((c.send_unacked, c.outgoing.len()), before);
+    }
+}

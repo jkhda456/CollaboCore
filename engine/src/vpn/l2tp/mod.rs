@@ -400,6 +400,7 @@ impl<'a> Session<'a> {
             Ok(socket) => socket,
             Err(error) => return Ended::Retry(format!("{host}: {error}")),
         };
+        super::large_buffers(&socket);
         let _ = socket.set_read_timeout(Some(TICK));
         let (ike, natt) = if config.psk.is_some() {
             (SocketAddr::new(address, port(500)), SocketAddr::new(address, port(4500)))

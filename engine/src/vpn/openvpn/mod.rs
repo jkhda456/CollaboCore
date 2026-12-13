@@ -347,6 +347,7 @@ impl<'a> Session<'a> {
                     Err(error) => return Ended::Retry(format!("{name}: {error}")),
                 };
                 let _ = socket.set_read_timeout(Some(TICK));
+                super::large_buffers(&socket);
                 let socket = Arc::new(socket);
                 (Out::Udp(socket.clone()), Some(socket), None)
             }
