@@ -5,12 +5,15 @@
 # The build is in-tree (arch/wasm/Makefile references arch/wasm/scripts/sections.pl
 # relative to the source root, so O= is not usable).
 #
-# Our changes to the clone are kernel/patches/*.patch, applied before a build (idempotent: a
-# patch that is already applied is skipped).
+# The clone is tombl/linux at the commit scripts/upstream.lock names (a warning if it is at
+# another). Our changes to it are kernel/patches/*.patch, all of them made against that commit,
+# applied before a build (idempotent: a patch that is already applied is skipped). Every change to
+# the kernel goes there, the defconfig's too: the clone's own working tree is not carried anywhere.
 #
 # Usage:
 #   bash build.sh deps      # print missing tools + the apt command to fix it
-#   bash build.sh           # defconfig (if no .config) + vmlinux.wasm
+#   bash build.sh           # defconfig (if no .config, or a patch just applied changed it)
+#                           # + vmlinux.wasm
 #   bash build.sh config    # force re-run of defconfig
 #   bash build.sh clean     # make clean (keeps .config)
 #   bash build.sh distclean # make distclean (removes .config too)
@@ -58,6 +61,10 @@ case "$cmd" in
   clean)     "${MAKE[@]}" clean ;;
   distclean) "${MAKE[@]}" distclean ;;
   build)
+    want="$(awk '$1 == "kernel/linux" { print $3 }' "$ROOT/../scripts/upstream.lock")"
+    have="$(git rev-parse -q --verify HEAD)" || have=unknown
+    [[ "$have" == "$want" ]] ||
+      echo "warning: kernel/linux is at $have, not ${want:0:12} (scripts/upstream.lock): kernel/patches are made for that commit" >&2
     # Which patches the tree already has: undo them from the last to the first on a copy of the
     # files they touch. Checked one by one, a patch whose lines a later one changed (ramfs-xattr,
     # then tmpfs-size-limit) would look missing and be applied again.
@@ -73,16 +80,23 @@ case "$cmd" in
       (cd "$probe" && git apply --reverse "${patches[i]}" 2>/dev/null) && applied[i]=1
     done
     already=()
+    config_changed=
     for i in "${!patches[@]}"; do
       if [[ -n "${applied[i]:-}" ]]; then
         already+=("$(basename "${patches[i]}" .patch)")
       else
         echo "== apply patch: $(basename "${patches[i]}")"
         git apply "${patches[i]}"
+        ! grep -q '^+++ b/arch/wasm/configs/defconfig$' "${patches[i]}" || config_changed=1
       fi
     done
     [[ ${#already[@]} -eq 0 ]] || echo "== patches already applied: ${already[*]}"
-    [[ -f .config ]] || "${MAKE[@]}" defconfig
+    if [[ ! -f .config ]]; then
+      "${MAKE[@]}" defconfig
+    elif [[ -n "$config_changed" ]]; then
+      echo "== a patch changed the defconfig: .config made again from it (make defconfig)"
+      "${MAKE[@]}" defconfig
+    fi
     "${MAKE[@]}" vmlinux.wasm
     ls -lh vmlinux.wasm
     ;;

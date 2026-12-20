@@ -15,15 +15,29 @@ CMAKE_VERSION="${CMAKE_VERSION:-4.4.3}"
 BINARYEN_VERSION="${BINARYEN_VERSION:-124}"
 mkdir -p "$T"
 
-# The two upstream trees this builds on. They keep their own git history, so they are cloned
-# rather than committed here; the CI workflow does the same.
-clone() { # directory url [branch]
-  [[ -d "$ROOT/$1" ]] && return 0
-  echo "== clone $1"
-  git clone --depth 1 ${3:+-b "$3"} "$2" "$ROOT/$1"
+# The two upstream trees this builds on, at the commits scripts/upstream.lock names (our patches
+# are made against those). They keep their own git history, so they are cloned rather than
+# committed here. `bootstrap-tools.sh clones` makes only these, as the CI workflow does.
+clone() { # directory url commit
+  local dir="$ROOT/$1" head
+  if [[ -d "$dir" ]]; then
+    head="$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null)" || head=unknown
+    [[ "$head" == "$3" ]] ||
+      echo "warning: $1 is at $head, not ${3:0:12} (scripts/upstream.lock): our patches are made for that commit" >&2
+    return 0
+  fi
+  echo "== clone $1 at ${3:0:12}"
+  rm -rf "$dir.part"
+  git init -q "$dir.part"
+  git -C "$dir.part" remote add origin "$2"
+  git -C "$dir.part" fetch -q --depth 1 origin "$3"
+  git -C "$dir.part" -c advice.detachedHead=false checkout -q FETCH_HEAD
+  mv "$dir.part" "$dir"
 }
-clone kernel/linux https://github.com/tombl/linux.git wasm
-clone third_party/distro https://github.com/tombl/distro.git
+while read -r dir url commit; do
+  [[ -z "$dir" || "$dir" == \#* ]] || clone "$dir" "$url" "$commit"
+done < "$ROOT/scripts/upstream.lock"
+[[ "${1:-}" != clones ]] || exit 0
 
 cd "$T"
 

@@ -130,9 +130,11 @@ fi
 STEP=sqlite  # the amalgamation, compiled directly, with WAL: the guest has no shared mappings (each
              # process its own wasm memory), so patches/sqlite-shm.c keeps the wal-index in each
              # process's memory and syncs it with the -shm file at SQLite's shm locks
-             # (SQLITE_EXTRA_INIT makes it the default VFS). The C library has no mmap at all:
-             # SQLITE_WASI is os_unix.c's build without it (no mmap I/O, no shared-memory methods of
-             # its own), with POSIX locks kept (SQLITE_DEFAULT_UNIX_VFS "unix", not "unix-dotfile").
+             # (SQLITE_EXTRA_INIT makes it the default VFS). SQLITE_WASI is os_unix.c's build
+             # without mmap (no mmap I/O, no shared-memory methods of its own), and has to stay: the
+             # C library's mmap is a copy in each process, which refuses a second process's shared
+             # mapping of the -shm file (ENODEV; userspace/patches/musl-wasm-mman.patch); POSIX
+             # locks kept (SQLITE_DEFAULT_UNIX_VFS "unix", not "unix-dotfile").
              # tools/build.sh builds the sqlite3 shell over the same.
 [[ "$P/patches/sqlite-shm.c" -nt "$D/lib/libsqlite3.a" ]] && FORCE="$FORCE,sqlite,"
 if stage sqlite "$D/lib/libsqlite3.a"; then
@@ -153,11 +155,14 @@ STEP=openssl
 # no-async: its job scheduler needs makecontext/swapcontext, which musl lacks on wasm.
 # no-secure-memory: the mlocked arena needs mmap/mlock. no-afalgeng: no AF_ALG sockets here.
 # no-shared/no-dso/no-dynamic-engine: static only, nothing to dlopen. -DHAVE_FORK=0: no fork().
+# --with-rand-seed=getrandom: the kernel's getrandom(2) alone, which the guest always has; "os" adds
+# /dev/random with a wait for it on kernels before 4.8, which marks "seeded" for other processes in
+# SysV shared memory (shmget/shmat), and the C library has none (userspace/patches/musl-wasm-mman.patch).
 # The trust store is /etc/ssl (cert.pem), where python.cpio puts the CA bundle.
 if stage openssl "$D/lib/libssl.a"; then
   S="$(unpack openssl)"
   (cd "$S" && log perl ./Configure linux-generic32 CC="$CC" AR=llvm-ar-19 RANLIB=llvm-ranlib-19 \
-     -DHAVE_FORK=0 --prefix="$D" --libdir=lib --openssldir=/etc/ssl \
+     -DHAVE_FORK=0 --prefix="$D" --libdir=lib --openssldir=/etc/ssl --with-rand-seed=getrandom \
      no-shared no-dso no-dynamic-engine no-async no-afalgeng no-secure-memory no-tests no-apps no-docs)
   log make -C "$S" -j"$JOBS" build_libs
   log make -C "$S" install_dev

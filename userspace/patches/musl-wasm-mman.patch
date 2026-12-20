@@ -1,0 +1,1098 @@
+wasm32: memory mappings as copies in the process's memory; no shared memory between processes
+
+The guest has no MMU and a process is one wasm linear memory, so the C library had no mmap at
+all (sys/mman.h hid it) and every port either changed its code or linked an emulation of its own
+(the rust add-on put one into its libc.a; side modules then had none). Now the library has them:
+src/mman/wasm32/mman.c makes a mapping memory of the process's own from malloc's page arena
+(src/malloc/mallocng/wasm32/map.c: __malloc_map_pages, page-aligned, the lock taken), holding a
+copy; shared writable file mappings write back their changed blocks; what a copy cannot do,
+coherence between two mappings of the same bytes, is refused at run time (ENODEV) through a lock
+file per mapped file. The names are weak, so a program with an emulation of its own keeps it.
+Executable memory (PROT_EXEC) is refused: WebAssembly runs no code from its memory.
+
+What exists only to share memory between processes is left out: shm_open and shm_unlink, and
+SysV shmget, shmat, shmdt and shmctl (declarations and code), so that a port needing it sees that
+at build time and does it another way. memfd_create stays.
+
+diff --git a/include/sys/mman.h b/include/sys/mman.h
+index d78c398..50a900a 100644
+--- a/include/sys/mman.h
++++ b/include/sys/mman.h
+@@ -18,7 +18,8 @@ extern "C" {
+ 
+ #define MAP_FAILED ((void *) -1)
+ 
+-#ifndef __wasm__
++/* On wasm (collaboCore's guest) a mapping is a copy in the process's memory: see
++ * src/mman/wasm32/mman.c for what that keeps of these and what it refuses. */
+ #define MAP_SHARED     0x01
+ #define MAP_PRIVATE    0x02
+ #define MAP_SHARED_VALIDATE 0x03
+@@ -145,10 +146,12 @@ int mincore (void *, size_t, unsigned char *);
+ #define off64_t off_t
+ #endif
+ 
+-#endif
+-
++/* Not on wasm: memory shared between processes is all these are for, and a process there is a
++ * memory of its own that cannot be shared. */
++#ifndef __wasm__
+ int shm_open (const char *, int, mode_t);
+ int shm_unlink (const char *);
++#endif
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/include/sys/shm.h b/include/sys/shm.h
+index fd708ca..8a2effb 100644
+--- a/include/sys/shm.h
++++ b/include/sys/shm.h
+@@ -58,10 +58,14 @@ extern "C" {
+ 
+ typedef unsigned long shmatt_t;
+ 
++/* Not on wasm: memory shared between processes is all these are for, and a process there is a
++ * memory of its own that cannot be shared. */
++#ifndef __wasm__
+ void *shmat(int, const void *, int);
+ int shmctl(int, int, struct shmid_ds *);
+ int shmdt(const void *);
+ int shmget(key_t, size_t, int);
++#endif
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/include/sys/mman.h b/src/include/sys/mman.h
+index 622c1b4..ae9f1aa 100644
+--- a/src/include/sys/mman.h
++++ b/src/include/sys/mman.h
+@@ -7,13 +7,11 @@ hidden void __vm_wait(void);
+ hidden void __vm_lock(void);
+ hidden void __vm_unlock(void);
+ 
+-#ifndef __wasm__
+ hidden void *__mmap(void *, size_t, int, int, int, off_t);
+ hidden int __munmap(void *, size_t);
+ hidden void *__mremap(void *, size_t, size_t, int, ...);
+ hidden int __madvise(void *, size_t, int);
+ hidden int __mprotect(void *, size_t, int);
+-#endif
+ 
+ hidden char *__shm_mapname(const char *, char *);
+ 
+diff --git a/src/ipc/shmat.c b/src/ipc/shmat.c
+index 8c7407d..58049be 100644
+--- a/src/ipc/shmat.c
++++ b/src/ipc/shmat.c
+@@ -2,6 +2,9 @@
+ #include "syscall.h"
+ #include "ipc.h"
+ 
++/* Not on wasm: shared memory between processes (include/sys/shm.h). */
++#ifndef __wasm__
++
+ #ifndef SYS_ipc
+ void *shmat(int id, const void *addr, int flag)
+ {
+@@ -15,3 +18,4 @@ void *shmat(int id, const void *addr, int flag)
+ 	return (ret > -(unsigned long)SHMLBA) ? (void *)ret : (void *)addr;
+ }
+ #endif
++#endif
+diff --git a/src/ipc/shmctl.c b/src/ipc/shmctl.c
+index 1c9f78c..b88b9df 100644
+--- a/src/ipc/shmctl.c
++++ b/src/ipc/shmctl.c
+@@ -3,6 +3,9 @@
+ #include "syscall.h"
+ #include "ipc.h"
+ 
++/* Not on wasm: shared memory between processes (include/sys/shm.h). */
++#ifndef __wasm__
++
+ #if __BYTE_ORDER != __BIG_ENDIAN
+ #undef SYSCALL_IPC_BROKEN_MODE
+ #endif
+@@ -49,3 +52,4 @@ int shmctl(int id, int cmd, struct shmid_ds *buf)
+ #endif
+ 	return __syscall_ret(r);
+ }
++#endif
+diff --git a/src/ipc/shmdt.c b/src/ipc/shmdt.c
+index 5723813..45ec021 100644
+--- a/src/ipc/shmdt.c
++++ b/src/ipc/shmdt.c
+@@ -2,6 +2,9 @@
+ #include "syscall.h"
+ #include "ipc.h"
+ 
++/* Not on wasm: shared memory between processes (include/sys/shm.h). */
++#ifndef __wasm__
++
+ int shmdt(const void *addr)
+ {
+ #ifndef SYS_ipc
+@@ -10,3 +13,4 @@ int shmdt(const void *addr)
+ 	return syscall(SYS_ipc, IPCOP_shmdt, 0, 0, 0, addr);
+ #endif
+ }
++#endif
+diff --git a/src/ipc/shmget.c b/src/ipc/shmget.c
+index 7521b5f..fc27d82 100644
+--- a/src/ipc/shmget.c
++++ b/src/ipc/shmget.c
+@@ -3,6 +3,9 @@
+ #include "syscall.h"
+ #include "ipc.h"
+ 
++/* Not on wasm: shared memory between processes (include/sys/shm.h). */
++#ifndef __wasm__
++
+ int shmget(key_t key, size_t size, int flag)
+ {
+ 	if (size > PTRDIFF_MAX) size = SIZE_MAX;
+@@ -12,3 +15,4 @@ int shmget(key_t key, size_t size, int flag)
+ 	return syscall(SYS_ipc, IPCOP_shmget, key, size, flag);
+ #endif
+ }
++#endif
+diff --git a/src/malloc/mallocng/wasm32/map.c b/src/malloc/mallocng/wasm32/map.c
+index 5a3d02f..d3021a2 100644
+--- a/src/malloc/mallocng/wasm32/map.c
++++ b/src/malloc/mallocng/wasm32/map.c
+@@ -57,7 +57,8 @@ void *__malloc_map_alloc(size_t len)
+ 	return result;
+ }
+ 
+-void __malloc_map_free(void *base, size_t len)
++/* Puts an extent back: len a multiple of UNIT here (mmap's alignment trims are). */
++static void insert(void *base, size_t len)
+ {
+ 	uintptr_t start = (uintptr_t)base;
+ 	uintptr_t end = start + len;
+@@ -67,7 +68,7 @@ void __malloc_map_free(void *base, size_t len)
+ 	struct free_map *map;
+ 
+ 	assert(len >= sizeof(struct free_map));
+-	assert(!(len & 4095));
++	assert(!(len & (UNIT-1)));
+ 	assert(!(start & (UNIT-1)));
+ 	assert(end >= start);
+ 
+@@ -96,3 +97,42 @@ void __malloc_map_free(void *base, size_t len)
+ 		map->len += next->len;
+ 	}
+ }
++
++void __malloc_map_free(void *base, size_t len)
++{
++	assert(!(len & 4095));
++	insert(base, len);
++}
++
++/*
++ * The pages of mmap (src/mman/wasm32/mman.c), from this same arena: len and the address are
++ * multiples of PAGESIZE, the memory is zero. Unlike the two above, these take malloc's lock.
++ */
++hidden void *__malloc_map_pages(size_t len)
++{
++	unsigned char *p;
++
++	if (len > SIZE_MAX - PAGESIZE) {
++		errno = ENOMEM;
++		return (void *)-1;
++	}
++	wrlock();
++	p = __malloc_map_alloc(len + PAGESIZE);
++	if (p != (void *)-1) {
++		/* p is a multiple of UNIT, so both trims are too, and neither is empty but the head */
++		size_t head = -(uintptr_t)p & (PAGESIZE-1);
++		if (head)
++			insert(p, head);
++		insert(p + head + len, PAGESIZE - head);
++		p += head;
++	}
++	unlock();
++	return p;
++}
++
++hidden void __malloc_unmap_pages(void *base, size_t len)
++{
++	wrlock();
++	__malloc_map_free(base, len);
++	unlock();
++}
+diff --git a/src/mman/shm_open.c b/src/mman/shm_open.c
+index 79784bd..9959c85 100644
+--- a/src/mman/shm_open.c
++++ b/src/mman/shm_open.c
+@@ -24,6 +24,8 @@ char *__shm_mapname(const char *name, char *buf)
+ 	return buf;
+ }
+ 
++/* Not on wasm (include/sys/mman.h); __shm_mapname stays: sem_open names its files with it. */
++#ifndef __wasm__
+ int shm_open(const char *name, int flag, mode_t mode)
+ {
+ 	int cs;
+@@ -41,3 +43,4 @@ int shm_unlink(const char *name)
+ 	if (!(name = __shm_mapname(name, buf))) return -1;
+ 	return unlink(name);
+ }
++#endif
+diff --git a/src/mman/wasm32/mman.c b/src/mman/wasm32/mman.c
+new file mode 100644
+index 0000000..13fcd92
+--- /dev/null
++++ b/src/mman/wasm32/mman.c
+@@ -0,0 +1,850 @@
++/*
++ * Memory mappings on wasm (collaboCore's guest). A process is one linear memory that only grows,
++ * and the kernel has no way to put a file's pages, or another process's, into it. So a mapping
++ * here is memory of the process's own, from malloc's page arena, holding a copy:
++ *
++ *  - Anonymous memory, private or shared, is zero-filled memory. There is no fork: a shared
++ *    anonymous mapping has no one to share with but the process's threads, which share all of
++ *    its memory anyway. /dev/zero maps as anonymous memory.
++ *  - A file mapping is read in at mmap, zero past the end of the file. A private one never goes
++ *    back to the file (POSIX leaves open whether it sees later changes of the file). A shared
++ *    writable one writes back the 4 KiB blocks that changed (found by a checksum taken when the
++ *    block was last in step with the file) at msync, munmap, mprotect without PROT_WRITE and
++ *    madvise(MADV_DONTNEED); never past the end of the file, as the kernel does not either.
++ *  - What a copy cannot have is coherence: another mapping of the same bytes does not see the
++ *    changes. A shared mapping of a file open for writing therefore locks its byte range (an
++ *    open file description lock on a file of /tmp/.collabo-mmap named after the file's device
++ *    and inode): a shared writable range excludes every other such mapping of those bytes, in
++ *    this process or another, and the later mmap fails with ENODEV, as for a file system that
++ *    cannot map, the error after which programs read and write the file instead. Processes that
++ *    share memory through a file have to do it another way (shm_open and SysV shared memory are
++ *    left out of this C library for the same reason). Not seen, nor detected: a shared mapping of
++ *    a file open only for reading (it takes no lock, nor a file descriptor: the common case of
++ *    reading a file through a mapping), and write(2) to the file by others. Without /tmp (or
++ *    without file locks) mappings go on unlocked.
++ *  - Executable memory cannot exist (WebAssembly runs no code from its memory): PROT_EXEC is
++ *    refused with EACCES, as where writable code is forbidden, so that JIT compilers fall back.
++ *  - Mappings start on a page (PAGESIZE, 64 KiB: the wasm page, and the kernel's), and munmap
++ *    gives their memory back to the arena. MAP_FIXED puts a copy anywhere below the break (over
++ *    another mapping, or over memory malloc gave out, as autoconf's mmap check does);
++ *    MAP_FIXED_NOREPLACE finds every address taken (EEXIST). Protection is not enforced: PROT_NONE
++ *    and read-only pages can be written. MAP_HUGETLB fails (ENOMEM), as with no huge pages set
++ *    aside. Memory never leaves RAM, so mlock and its relatives succeed and mincore says resident.
++ *  - Growing a file mapping with mremap needs the file: only a shared mapping of a file open for
++ *    writing has it (others: ENOMEM, the answer for "cannot grow"); nor does MADV_DONTNEED or
++ *    MS_INVALIDATE read such other mappings again.
++ *  - The file descriptors kept (a duplicate of the file for write-back, the lock file) are
++ *    close-on-exec and numbered from 100 up, out of the way of programs that count on getting
++ *    the lowest free number.
++ */
++#define _GNU_SOURCE
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include "lock.h"
++
++#define PAGE PAGESIZE
++#define BLOCK 4096
++#define HIGH_FD 100
++#define LOCK_DIR "/tmp/.collabo-mmap"
++
++/* Linux's, which the header has not */
++#define MADV_DONTNEED_LOCKED 24
++#define MADV_POPULATE_READ 22
++#define MADV_POPULATE_WRITE 23
++#define MADV_COLLAPSE 25
++
++hidden void *__malloc_map_pages(size_t);
++hidden void __malloc_unmap_pages(void *, size_t);
++
++struct ref {
++	int fd;
++	int refs;
++};
++
++struct map {
++	struct map *next;
++	char *addr;
++	size_t len;
++	int prot;
++	int anon;           /* anonymous memory (or /dev/zero) */
++	int shared;
++	off_t off;          /* the file offset of addr */
++	struct ref *file;   /* shared mapping of a file open for writing: a duplicate, for write-back */
++	struct ref *lock;   /* the same mappings: the lock file, holding [off, off+len) */
++	uint64_t *sums;     /* with file and PROT_WRITE: per BLOCK, as last in step with the file */
++};
++
++/* memory from the arena: given back at munmap (MAP_FIXED over it keeps it ours) */
++struct own {
++	struct own *next;
++	char *addr;
++	size_t len;
++};
++
++static volatile int lock[1];
++static struct map *maps;
++static struct own *owns;
++
++typedef uint64_t __attribute__((__may_alias__)) word;
++
++static int fail(int e)
++{
++	errno = e;
++	return -1;
++}
++
++static void *fail_map(int e)
++{
++	errno = e;
++	return MAP_FAILED;
++}
++
++static int begin(void)
++{
++	int cs;
++	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
++	LOCK(lock);
++	return cs;
++}
++
++static void end(int cs)
++{
++	UNLOCK(lock);
++	pthread_setcancelstate(cs, 0);
++}
++
++/* *len rounded up to pages; 0 if that does not fit */
++static int round_len(size_t *len)
++{
++	if (*len > PTRDIFF_MAX - PAGE) return 0;
++	*len = (*len + PAGE-1) & -(size_t)PAGE;
++	return 1;
++}
++
++/* [a, a+len) is memory of the process: below the break */
++static int below_break(const char *a, size_t len)
++{
++	uintptr_t s = (uintptr_t)a, brk = (uintptr_t)sbrk(0);
++	return s + len >= s && s + len <= brk;
++}
++
++static int hide_fd(int fd)
++{
++	int nfd = fcntl(fd, F_DUPFD_CLOEXEC, HIGH_FD);
++	if (nfd < 0) return fd;
++	close(fd);
++	return nfd;
++}
++
++static struct ref *new_ref(int fd)
++{
++	struct ref *r = malloc(sizeof *r);
++	if (r) {
++		r->fd = fd;
++		r->refs = 1;
++	}
++	return r;
++}
++
++static void put_ref(struct ref *r)
++{
++	if (r && !--r->refs) {
++		close(r->fd);
++		free(r);
++	}
++}
++
++static void free_map(struct map *m)
++{
++	put_ref(m->file);
++	put_ref(m->lock);
++	free(m->sums);
++	free(m);
++}
++
++/* Each step is a bijection of h (xor, an odd factor, an xorshift): a change of one word always
++ * changes the sum. */
++static uint64_t sum(const char *p)
++{
++	const word *w = (const void *)p;
++	uint64_t h = 0xcbf29ce484222325ULL;
++	for (size_t i = 0; i < BLOCK/sizeof *w; i++) {
++		h = (h ^ w[i]) * 0x100000001b3ULL;
++		h ^= h >> 32;
++	}
++	return h;
++}
++
++/* the memory of m is in step with the file now */
++static int take_sums(struct map *m)
++{
++	size_t n = m->len / BLOCK;
++	uint64_t *s = malloc(n * sizeof *s);
++	if (!s) return -1;
++	for (size_t i = 0; i < n; i++)
++		s[i] = sum(m->addr + i*BLOCK);
++	free(m->sums);
++	m->sums = s;
++	return 0;
++}
++
++/* the file's bytes from off into [p, p+len), zero past its end (zeroed: p is zero already) */
++static int fill(char *p, size_t len, int fd, off_t off, int zeroed)
++{
++	size_t done = 0;
++	while (done < len) {
++		ssize_t n = pread(fd, p + done, len - done, off + done);
++		if (n < 0) {
++			if (errno == EINTR) continue;
++			return -1;
++		}
++		if (!n) break;
++		done += n;
++	}
++	if (!zeroed) memset(p + done, 0, len - done);
++	return 0;
++}
++
++/* the blocks of [a, b) (blocks of m) changed since last in step: to the file, up to its end */
++static int write_back(struct map *m, char *a, char *b)
++{
++	struct stat st;
++	int r = 0;
++
++	if (!m->sums) return 0;
++	if (fstat(m->file->fd, &st)) return -1;
++	for (char *p = a; p < b; p += BLOCK) {
++		size_t i = (p - m->addr) / BLOCK, n = BLOCK, done = 0;
++		off_t at = m->off + (p - m->addr);
++		uint64_t h = sum(p);
++		if (h == m->sums[i]) continue;
++		if (at < st.st_size && st.st_size - at < (off_t)n) n = st.st_size - at;
++		if (at >= st.st_size) n = 0;
++		while (done < n) {
++			ssize_t w = pwrite(m->file->fd, p + done, n - done, at + done);
++			if (w < 0 && errno == EINTR) continue;
++			if (w <= 0) break;
++			done += w;
++		}
++		if (done == n) m->sums[i] = h;
++		else r = -1;
++	}
++	return r;
++}
++
++/* [a, b) of m read again from the file (written back first) */
++static void refill(struct map *m, char *a, char *b)
++{
++	write_back(m, a, b);
++	if (fill(a, b - a, m->file->fd, m->off + (a - m->addr), 0)) return;
++	if (m->sums)
++		for (char *p = a; p < b; p += BLOCK)
++			m->sums[(p - m->addr) / BLOCK] = sum(p);
++}
++
++static int set_lock(struct ref *r, int type, off_t start, off_t len)
++{
++	struct flock fl = { .l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = len };
++	return fcntl(r->fd, F_OFD_SETLK, &fl);
++}
++
++static char *hex(char *s, uintmax_t v)
++{
++	char buf[2*sizeof v];
++	int n = 0;
++	do buf[n++] = "0123456789abcdef"[v & 15]; while (v >>= 4);
++	while (n) *s++ = buf[--n];
++	return s;
++}
++
++/* the lock file of the file st (opened for both kinds of lock), or -1 */
++static int open_lock(const struct stat *st)
++{
++	char path[sizeof LOCK_DIR + 4*sizeof(uintmax_t) + 2], *s = path;
++	int fd, flags = O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NOCTTY;
++
++	memcpy(s, LOCK_DIR "/", sizeof LOCK_DIR);
++	s = hex(s + sizeof LOCK_DIR, st->st_dev);
++	*s++ = '-';
++	s = hex(s, st->st_ino);
++	*s = 0;
++	fd = open(path, flags, 0666);
++	if (fd < 0 && errno == ENOENT) {
++		/* writable by everyone, as /tmp: also for those who drop root */
++		if (!mkdir(LOCK_DIR, 01777)) chmod(LOCK_DIR, 01777);
++		fd = open(path, flags, 0666);
++	}
++	if (fd < 0) return -1;
++	fchmod(fd, 0666);   /* whatever the umask; fails, harmlessly, on another's file */
++	return hide_fd(fd);
++}
++
++/* m becomes [addr, p), a new mapping after it [p, end); 0 when out of memory */
++static struct map *split(struct map *m, char *p)
++{
++	struct map *n = malloc(sizeof *n);
++	size_t head = p - m->addr;
++
++	if (!n) return 0;
++	*n = *m;
++	n->addr = p;
++	n->len = m->len - head;
++	n->off = m->off + head;
++	n->sums = 0;
++	if (m->sums) {
++		n->sums = malloc(n->len / BLOCK * sizeof *n->sums);
++		if (!n->sums) {
++			free(n);
++			return 0;
++		}
++		memcpy(n->sums, m->sums + head/BLOCK, n->len / BLOCK * sizeof *n->sums);
++	}
++	if (n->file) n->file->refs++;
++	if (n->lock) n->lock->refs++;   /* the halves hold the two parts of the one lock */
++	m->len = head;
++	m->next = n;
++	return n;
++}
++
++/* Mappings end at a and at b: no mapping crosses either. */
++static int cut(char *a, char *b)
++{
++	for (struct map *m = maps; m; m = m->next) {
++		char *e = m->addr + m->len;
++		if (m->addr < a && a < e && !split(m, a)) return -1;
++		e = m->addr + m->len;
++		if (m->addr < b && b < e && !split(m, b)) return -1;
++	}
++	return 0;
++}
++
++/* [a, b) taken out of the mappings: changed blocks written back, locks let go. The memory stays
++ * (the caller gives it back to the arena, or maps over it). */
++static int drop(char *a, char *b)
++{
++	if (cut(a, b)) return -1;
++	for (struct map **l = &maps, *m; (m = *l); ) {
++		if (m->addr >= a && m->addr + m->len <= b) {
++			write_back(m, m->addr, m->addr + m->len);   /* munmap reports no write errors */
++			if (m->lock) set_lock(m->lock, F_UNLCK, m->off, m->len);
++			*l = m->next;
++			free_map(m);
++		} else {
++			l = &m->next;
++		}
++	}
++	return 0;
++}
++
++/* the arena's memory in [a, b) back to it */
++static void give(char *a, char *b)
++{
++	for (struct own **l = &owns, *o; (o = *l); ) {
++		char *e = o->addr + o->len, *s, *t;
++		if (e <= a || o->addr >= b) {
++			l = &o->next;
++			continue;
++		}
++		s = o->addr > a ? o->addr : a;
++		t = e < b ? e : b;
++		if (s > o->addr && t < e) {
++			struct own *n = malloc(sizeof *n);
++			if (!n) {   /* kept whole: never given back, which is a leak, not a fault */
++				l = &o->next;
++				continue;
++			}
++			n->addr = t;
++			n->len = e - t;
++			n->next = o->next;
++			o->len = s - o->addr;
++			o->next = n;
++			__malloc_unmap_pages(s, t - s);
++			l = &n->next;
++			continue;
++		}
++		__malloc_unmap_pages(s, t - s);
++		if (s == o->addr && t == e) {
++			*l = o->next;
++			free(o);
++			continue;
++		}
++		if (s == o->addr) o->addr = t;
++		o->len -= t - s;
++		l = &o->next;
++	}
++}
++
++/* len (pages) of memory from the arena, recorded as ours, zero; MAP_FAILED when there is none */
++static char *take(size_t len)
++{
++	struct own *o = malloc(sizeof *o);
++	char *p;
++
++	if (!o) return MAP_FAILED;
++	p = __malloc_map_pages(len);
++	if (p == MAP_FAILED) {
++		free(o);
++		return MAP_FAILED;
++	}
++	o->addr = p;
++	o->len = len;
++	o->next = owns;
++	owns = o;
++	return p;
++}
++
++#define MAP_KNOWN (MAP_TYPE|MAP_FIXED|MAP_ANONYMOUS|MAP_NORESERVE|MAP_GROWSDOWN|MAP_DENYWRITE| \
++	MAP_EXECUTABLE|MAP_LOCKED|MAP_POPULATE|MAP_NONBLOCK|MAP_STACK|MAP_HUGETLB|MAP_SYNC| \
++	MAP_FIXED_NOREPLACE|(0x3f << 26) /* MAP_HUGE_* sizes */)
++
++void *__mmap(void *start, size_t len, int prot, int flags, int fd, off_t off)
++{
++	int type = flags & MAP_TYPE, anon = !!(flags & MAP_ANONYMOUS), shared, fl = 0, cs, e;
++	int fixed = flags & MAP_FIXED, zeroed = 0;
++	struct stat st;
++	struct ref *file = 0, *lk = 0;
++	struct map *m;
++	char *p;
++
++	if (type != MAP_SHARED && type != MAP_PRIVATE && type != MAP_SHARED_VALIDATE)
++		return fail_map(EINVAL);
++	if (type == MAP_SHARED_VALIDATE && (flags & ~MAP_KNOWN || flags & MAP_SYNC))
++		return fail_map(EOPNOTSUPP);
++	shared = type != MAP_PRIVATE;
++	if (!len || off < 0 || off & (PAGE-1)) return fail_map(EINVAL);
++	if (!round_len(&len)) return fail_map(ENOMEM);
++	if (prot & PROT_EXEC) return fail_map(EACCES);
++	if (prot & ~(PROT_READ|PROT_WRITE)) return fail_map(EINVAL);
++	if (flags & MAP_FIXED_NOREPLACE) return fail_map(EEXIST);
++	if (flags & MAP_HUGETLB) return fail_map(ENOMEM);
++	if (fixed && (uintptr_t)start & (PAGE-1)) return fail_map(EINVAL);
++	if (fixed && (uintptr_t)start < PAGE) return fail_map(EPERM);
++	if (fixed && !below_break(start, len)) return fail_map(ENOMEM);
++
++	if (!anon) {
++		if ((fl = fcntl(fd, F_GETFL)) < 0 || fl & O_PATH || fstat(fd, &st)) return fail_map(EBADF);
++		if ((fl & O_ACCMODE) == O_WRONLY) return fail_map(EACCES);
++		if (shared && prot & PROT_WRITE && ((fl & O_ACCMODE) != O_RDWR || fl & O_APPEND))
++			return fail_map(EACCES);
++		if (S_ISCHR(st.st_mode) && st.st_rdev == makedev(1, 5)) anon = 1;
++		else if (!S_ISREG(st.st_mode) && !S_ISBLK(st.st_mode)) return fail_map(ENODEV);
++		if (!anon && off > INT64_MAX - (off_t)len) return fail_map(EOVERFLOW);
++	}
++
++	cs = begin();
++	if (fixed && drop(start, (char *)start + len)) {
++		e = ENOMEM;
++		goto out;
++	}
++	if (shared && !anon && (fl & O_ACCMODE) == O_RDWR && !(fl & O_APPEND)) {
++		int dfd = fcntl(fd, F_DUPFD_CLOEXEC, HIGH_FD), lfd;
++		if (dfd < 0) dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++		if (dfd < 0 || !(file = new_ref(dfd))) {
++			if (dfd >= 0) close(dfd);
++			e = dfd < 0 ? errno : ENOMEM;
++			goto out;
++		}
++		if ((lfd = open_lock(&st)) >= 0) {
++			if (set_lock(&(struct ref){ .fd = lfd }, prot & PROT_WRITE ? F_WRLCK : F_RDLCK, off, len)) {
++				e = errno;
++				close(lfd);
++				if (e == EAGAIN || e == EACCES) {   /* those bytes are another mapping's */
++					e = ENODEV;
++					goto out;
++				}
++				/* no file locks here: mapped without */
++			} else if (!(lk = new_ref(lfd))) {
++				close(lfd);
++				e = ENOMEM;
++				goto out;
++			}
++		}
++	}
++
++	if (fixed) {
++		p = start;
++	} else {
++		if ((p = take(len)) == MAP_FAILED) {
++			e = ENOMEM;
++			goto out;
++		}
++		zeroed = 1;
++	}
++	if (anon) {
++		if (!zeroed) memset(p, 0, len);
++	} else if (fill(p, len, fd, off, zeroed)) {
++		e = errno;
++		goto undo;
++	}
++	if (!(m = calloc(1, sizeof *m))) {
++		e = ENOMEM;
++		goto undo;
++	}
++	m->addr = p;
++	m->len = len;
++	m->prot = prot;
++	m->anon = anon;
++	m->shared = shared;
++	m->off = anon ? 0 : off;
++	m->file = file;
++	m->lock = lk;
++	if (file && prot & PROT_WRITE && take_sums(m)) {
++		free(m);
++		e = ENOMEM;
++		goto undo;
++	}
++	m->next = maps;
++	maps = m;
++	end(cs);
++	return p;
++undo:
++	if (!fixed) give(p, p + len);
++out:
++	put_ref(lk);
++	put_ref(file);
++	end(cs);
++	return fail_map(e);
++}
++
++int __munmap(void *start, size_t len)
++{
++	char *a = start;
++	int cs, r;
++
++	if ((uintptr_t)a & (PAGE-1) || !len || !round_len(&len) || (uintptr_t)a + len < (uintptr_t)a)
++		return fail(EINVAL);
++	cs = begin();
++	r = drop(a, a + len);
++	if (!r) give(a, a + len);
++	end(cs);
++	return r ? fail(ENOMEM) : 0;
++}
++
++static int do_msync(void *start, size_t len, int flags)
++{
++	char *a = start, *b;
++	int cs, e = 0;
++
++	if ((uintptr_t)a & (PAGE-1) || flags & ~(MS_ASYNC|MS_SYNC|MS_INVALIDATE) ||
++	    (flags & MS_ASYNC && flags & MS_SYNC))
++		return fail(EINVAL);
++	if (!round_len(&len) || !below_break(a, len)) return fail(ENOMEM);
++	b = a + len;
++	cs = begin();
++	for (struct map *m = maps; m; m = m->next) {
++		char *s = m->addr > a ? m->addr : a, *t = m->addr + m->len < b ? m->addr + m->len : b;
++		if (s >= t || !m->file) continue;
++		if (write_back(m, s, t)) e = EIO;
++		if (flags & MS_SYNC && fdatasync(m->file->fd)) e = EIO;
++		if (flags & MS_INVALIDATE) refill(m, s, t);
++	}
++	end(cs);
++	return e ? fail(e) : 0;
++}
++
++int __mprotect(void *addr, size_t len, int prot)
++{
++	char *a = addr, *b;
++	int cs, e = 0;
++
++	if ((uintptr_t)a & (PAGE-1)) return fail(EINVAL);
++	if (prot & PROT_EXEC) return fail(EACCES);
++	if (prot & ~(PROT_READ|PROT_WRITE|PROT_GROWSDOWN|PROT_GROWSUP)) return fail(EINVAL);
++	if (!round_len(&len) || !below_break(a, len)) return fail(ENOMEM);
++	prot &= PROT_READ|PROT_WRITE;
++	b = a + len;
++	cs = begin();
++	if (cut(a, b)) {
++		e = ENOMEM;
++		goto out;
++	}
++	/* first what may refuse: write access to a shared mapping of a file not open for writing */
++	for (struct map *m = maps; m; m = m->next)
++		if (m->addr >= a && m->addr + m->len <= b && prot & PROT_WRITE && !(m->prot & PROT_WRITE)
++		    && m->shared && !m->anon && !m->file) {
++			e = EACCES;
++			goto out;
++		}
++	for (struct map *m = maps; m; m = m->next) {
++		if (m->addr < a || m->addr + m->len > b) continue;
++		if (m->file && prot & PROT_WRITE && !(m->prot & PROT_WRITE)) {
++			if (m->lock && set_lock(m->lock, F_WRLCK, m->off, m->len)) {
++				e = EACCES;   /* those bytes are another mapping's too */
++				goto out;
++			}
++			if (take_sums(m)) {
++				e = ENOMEM;
++				goto out;
++			}
++		} else if (m->file && !(prot & PROT_WRITE) && m->prot & PROT_WRITE) {
++			write_back(m, m->addr, m->addr + m->len);
++			free(m->sums);
++			m->sums = 0;
++			if (m->lock) set_lock(m->lock, F_RDLCK, m->off, m->len);
++		}
++		m->prot = prot;
++	}
++out:
++	end(cs);
++	return e ? fail(e) : 0;
++}
++
++int __madvise(void *addr, size_t len, int advice)
++{
++	char *a = addr, *b;
++	int cs;
++
++	if ((uintptr_t)a & (PAGE-1)) return fail(EINVAL);
++	switch (advice) {
++	case MADV_NORMAL: case MADV_RANDOM: case MADV_SEQUENTIAL: case MADV_WILLNEED:
++	case MADV_FREE: case MADV_DONTFORK: case MADV_DOFORK: case MADV_MERGEABLE:
++	case MADV_UNMERGEABLE: case MADV_HUGEPAGE: case MADV_NOHUGEPAGE: case MADV_DONTDUMP:
++	case MADV_DODUMP: case MADV_WIPEONFORK: case MADV_KEEPONFORK: case MADV_COLD:
++	case MADV_PAGEOUT: case MADV_POPULATE_READ: case MADV_POPULATE_WRITE: case MADV_COLLAPSE:
++		return 0;
++	case MADV_DONTNEED: case MADV_DONTNEED_LOCKED:
++		break;
++	case MADV_REMOVE:
++		return fail(EOPNOTSUPP);
++	case MADV_HWPOISON: case MADV_SOFT_OFFLINE:
++		return fail(EPERM);
++	default:   /* the guard regions (102, 103) among them: there are no faults to give */
++		return fail(EINVAL);
++	}
++	if (!round_len(&len) || !below_break(a, len)) return fail(ENOMEM);
++	b = a + len;
++	/* as the kernel drops the pages: anonymous memory reads as zero again, a shared file mapping
++	 * as the file (with the changes written back first) */
++	cs = begin();
++	for (struct map *m = maps; m; m = m->next) {
++		char *s = m->addr > a ? m->addr : a, *t = m->addr + m->len < b ? m->addr + m->len : b;
++		if (s >= t) continue;
++		if (m->anon) memset(s, 0, t - s);
++		else if (m->file) refill(m, s, t);
++	}
++	end(cs);
++	return 0;
++}
++
++void *__mremap(void *old_addr, size_t old_len, size_t new_len, int flags, ...)
++{
++	char *a = old_addr, *dest = 0, *p;
++	struct map *m, *n;
++	int cs, e, zeroed = 0;
++	va_list ap;
++
++	if (flags & MREMAP_FIXED) {
++		va_start(ap, flags);
++		dest = va_arg(ap, void *);
++		va_end(ap);
++	}
++	if ((uintptr_t)a & (PAGE-1) || !old_len || !new_len ||
++	    flags & ~(MREMAP_MAYMOVE|MREMAP_FIXED|MREMAP_DONTUNMAP) || flags & MREMAP_DONTUNMAP ||
++	    (flags & MREMAP_FIXED && (!(flags & MREMAP_MAYMOVE) || (uintptr_t)dest & (PAGE-1))))
++		return fail_map(EINVAL);
++	if (!round_len(&old_len) || !round_len(&new_len)) return fail_map(ENOMEM);
++	if (flags & MREMAP_FIXED && (dest < a + old_len && a < dest + new_len))
++		return fail_map(EINVAL);
++	if (flags & MREMAP_FIXED && ((uintptr_t)dest < PAGE || !below_break(dest, new_len)))
++		return fail_map(ENOMEM);
++
++	cs = begin();
++	for (m = maps; m; m = m->next)
++		if (m->addr <= a && a + old_len <= m->addr + m->len) break;
++	if (!m) {
++		e = EFAULT;   /* not one mapping */
++		goto out;
++	}
++	if (!(flags & MREMAP_FIXED)) {
++		if (new_len <= old_len) {
++			if (new_len < old_len) {
++				if (drop(a + new_len, a + old_len)) {
++					e = ENOMEM;
++					goto out;
++				}
++				give(a + new_len, a + old_len);
++			}
++			end(cs);
++			return a;
++		}
++		if (!(flags & MREMAP_MAYMOVE)) {
++			e = ENOMEM;
++			goto out;
++		}
++	}
++	if (!m->anon && !m->file && new_len > old_len) {
++		e = ENOMEM;   /* growing it needs the file, which only shared writable mappings keep */
++		goto out;
++	}
++	/* [a, a+old_len) a mapping of its own, in step with the file */
++	if (cut(a, a + old_len)) {
++		e = ENOMEM;
++		goto out;
++	}
++	for (m = maps; m->addr != a; m = m->next);
++	/* A part of a mapping that grows must not grow over the file range of another part (the
++	 * two would be one file range twice, the incoherent case; their one lock could not tell). */
++	if (m->lock && new_len > old_len)
++		for (n = maps; n; n = n->next)
++			if (n != m && n->lock == m->lock && n->off < m->off + (off_t)new_len &&
++			    m->off + (off_t)old_len < n->off + (off_t)n->len) {
++				e = ENOMEM;
++				goto out;
++			}
++	write_back(m, m->addr, m->addr + m->len);
++	if (m->lock && new_len > old_len &&
++	    set_lock(m->lock, m->prot & PROT_WRITE ? F_WRLCK : F_RDLCK, m->off + old_len, new_len - old_len)) {
++		e = EAGAIN;   /* the bytes it would grow over are another mapping's */
++		goto out;
++	}
++	if (flags & MREMAP_FIXED) {
++		p = dest;
++		if (drop(p, p + new_len)) {
++			e = ENOMEM;
++			goto unlock;
++		}
++	} else {
++		if ((p = take(new_len)) == MAP_FAILED) {
++			e = ENOMEM;
++			goto unlock;
++		}
++		zeroed = 1;
++	}
++	if (!(n = malloc(sizeof *n))) {
++		e = ENOMEM;
++		goto undo;
++	}
++	*n = *m;
++	n->addr = p;
++	n->len = new_len;
++	n->sums = 0;
++	memcpy(p, a, old_len < new_len ? old_len : new_len);
++	if (new_len > old_len) {
++		if (m->anon) {
++			if (!zeroed) memset(p + old_len, 0, new_len - old_len);
++		} else if (fill(p + old_len, new_len - old_len, m->file->fd, m->off + old_len, zeroed)) {
++			e = errno;
++			free(n);
++			goto undo;
++		}
++	}
++	if (m->sums && take_sums(n)) {
++		free(n);
++		e = ENOMEM;
++		goto undo;
++	}
++	/* n takes m's references; the lock (one for both) let go of what n does not cover */
++	if (m->lock && new_len < old_len) set_lock(m->lock, F_UNLCK, m->off + new_len, old_len - new_len);
++	n->next = maps;
++	maps = n;
++	for (struct map **l = &maps; *l; l = &(*l)->next)
++		if (*l == m) {
++			*l = m->next;
++			break;
++		}
++	free(m->sums);
++	free(m);
++	give(a, a + old_len);
++	end(cs);
++	return p;
++undo:
++	if (!(flags & MREMAP_FIXED)) give(p, p + new_len);
++unlock:
++	if (m->lock && new_len > old_len) set_lock(m->lock, F_UNLCK, m->off + old_len, new_len - old_len);
++out:
++	end(cs);
++	return fail_map(e);
++}
++
++static int do_posix_madvise(void *addr, size_t len, int advice)
++{
++	(void)addr;
++	(void)len;
++	/* advice only (musl does not pass POSIX_MADV_DONTNEED on anywhere: it would lose data) */
++	return advice < POSIX_MADV_NORMAL || advice > POSIX_MADV_DONTNEED ? EINVAL : 0;
++}
++
++static int do_mincore(void *addr, size_t len, unsigned char *vec)
++{
++	if ((uintptr_t)addr & (PAGE-1)) return fail(EINVAL);
++	if (!round_len(&len) || !below_break(addr, len)) return fail(ENOMEM);
++	memset(vec, 1, len / PAGE);
++	return 0;
++}
++
++static int do_mlock(const void *addr, size_t len)
++{
++	(void)addr;
++	(void)len;
++	return 0;
++}
++
++static int do_mlockall(int flags)
++{
++	if (!flags || flags & ~(MCL_CURRENT|MCL_FUTURE|MCL_ONFAULT) || flags == MCL_ONFAULT)
++		return fail(EINVAL);
++	return 0;
++}
++
++static int do_munlockall(void)
++{
++	return 0;
++}
++
++static int do_mlock2(const void *addr, size_t len, unsigned flags)
++{
++	(void)addr;
++	(void)len;
++	return flags & ~MLOCK_ONFAULT ? fail(EINVAL) : 0;
++}
++
++/* As Linux does it since 3.16: the file's pages from pgoff mapped again over [addr, addr+size) of a
++ * shared mapping of it, here a shared mapping of a file open for writing (the one whose file it
++ * keeps). Pages of the file it then shows twice, one of them writable, are refused (ENODEV). */
++static int do_remap_file_pages(void *addr, size_t size, int prot, size_t pgoff, int flags)
++{
++	char *a = addr;
++	int cs, fd = -1, mprot = 0;
++
++	if (prot || flags & ~MAP_NONBLOCK || (uintptr_t)a & (PAGE-1) || !size || !round_len(&size) ||
++	    pgoff > (size_t)(INT64_MAX / PAGE))
++		return fail(EINVAL);
++	cs = begin();
++	for (struct map *m = maps; m; m = m->next)
++		if (m->addr <= a && a + size <= m->addr + m->len && m->shared && m->file) {
++			fd = fcntl(m->file->fd, F_DUPFD_CLOEXEC, HIGH_FD);
++			mprot = m->prot;
++			break;
++		}
++	end(cs);
++	if (fd < 0) return fail(EINVAL);
++	void *p = __mmap(a, size, mprot, MAP_SHARED|MAP_FIXED, fd, (off_t)pgoff * PAGE);
++	close(fd);
++	return p == MAP_FAILED ? -1 : 0;
++}
++
++/* weak: a program with mappings of its own (an emulation linked into it) keeps its names */
++weak_alias(__mmap, mmap);
++weak_alias(__munmap, munmap);
++weak_alias(do_msync, msync);
++weak_alias(__mprotect, mprotect);
++weak_alias(__madvise, madvise);
++weak_alias(__mremap, mremap);
++weak_alias(do_mincore, mincore);
++weak_alias(do_mlock, mlock);
++weak_alias(do_mlock, munlock);
++weak_alias(do_mlockall, mlockall);
++weak_alias(do_munlockall, munlockall);
++weak_alias(do_posix_madvise, posix_madvise);
++weak_alias(do_mlock2, mlock2);
++weak_alias(do_remap_file_pages, remap_file_pages);

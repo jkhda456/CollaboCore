@@ -5,13 +5,16 @@
 #   .tools/rust-wasm/target/wasm32-unknown-linux-musl.json   the target spec (rustc finds it via
 #                                                             RUST_TARGET_PATH, so cargo sees a name)
 #   .tools/rust-wasm/sysroot/                                 host std from the nightly + our wasm std
-#   .tools/rust-wasm/libc/                                    tombl's libc crate fork (ILP32 musl ABI)
+#   .tools/rust-wasm/libc/                                    crates.io's libc made the guest's (ILP32 musl
+#                                                             ABI) by python/libc-wasm32: std's, and every
+#                                                             build's in place of crates.io's (cargo's `paths`)
 #   .tools/rust-wasm/bin/rustc                                rustc with all of the above applied
 #
 # Nightly is required, as in distro: a custom target spec needs -Zunstable-options and std is built
 # from source (-Zbuild-std) with three small patches. Everything is pinned: the nightly date is the
-# one distro's fenix revision resolves to, the libc fork is at distro's commit, and std's registry
-# dependencies are locked by distro's Cargo.lock.
+# one distro's fenix revision resolves to, libc is crates.io's LIBC_VERSION (checked, then
+# python/libc-wasm32/inject.py: it was tombl's fork until 2026-12, whose wasm32 declarations those are,
+# corrected), and std's other registry dependencies are locked by distro's Cargo.lock.
 set -euo pipefail
 
 P="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,14 +23,18 @@ U="$ROOT/userspace"
 R="$ROOT/.tools/rust-wasm"
 DISTRO="$ROOT/third_party/distro/distro/rust-toolchain"
 NIGHTLY=nightly-2026-07-22
-LIBC_REV=fc8cc62b93f1c374e944d7880e71aa16434b7c6e
+LIBC_VERSION=0.2.191
+LIBC_SHA256=65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a
+LW="$P/libc-wasm32"
 TARGET=wasm32-unknown-linux-musl
 export RUSTUP_HOME="$ROOT/.tools/rustup" CARGO_HOME="$ROOT/.tools/cargo"
 export PATH="$CARGO_HOME/bin:$PATH"
 
 STD="$R/sysroot/lib/rustlib/$TARGET/lib"
-if [[ -f "$STD/libstd.stamp" && -z "${FORCE_RUST:-}" ]]; then
-  echo "== rust-wasm: up to date ($NIGHTLY)"; exit 0
+# what std was built from: the nightly, libc, and the libc-wasm32 unit that made it the guest's
+STAMP="$NIGHTLY libc-$LIBC_VERSION $(cat "$LW/wasm32.rs" "$LW/inject.py" | sha256sum | cut -c1-16)"
+if [[ "$(cat "$STD/libstd.stamp" 2>/dev/null)" == "$STAMP" && -f "$R/libc/.collabo-libc" && -z "${FORCE_RUST:-}" ]]; then
+  echo "== rust-wasm: up to date ($NIGHTLY, libc $LIBC_VERSION)"; exit 0
 fi
 
 echo "== rust $NIGHTLY"
@@ -38,12 +45,19 @@ HOST_TRIPLE="$(rustc +"$NIGHTLY" -vV | sed -n 's/^host: //p')"
 HOST_ENV="$(echo "$HOST_TRIPLE" | tr a-z- A-Z_)"
 export "CARGO_TARGET_${HOST_ENV}_LINKER=clang-19" "CC_${HOST_TRIPLE//-/_}=clang-19" "CXX_${HOST_TRIPLE//-/_}=clang++-19"
 
-echo "== libc fork"
-if [[ ! -d "$R/libc/.git" ]]; then
-  git init -q "$R/libc"; git -C "$R/libc" remote add origin https://github.com/tombl/libc.git
+echo "== libc $LIBC_VERSION (python/libc-wasm32)"
+# crates.io's crate (cargo's download of it, or a fresh one), checked; then made the guest's
+CRATE="$(ls "$CARGO_HOME"/registry/cache/index.crates.io-*/"libc-$LIBC_VERSION.crate" 2>/dev/null | head -1)"
+if [[ -z "$CRATE" ]]; then
+  mkdir -p "$R/dl"; CRATE="$R/dl/libc-$LIBC_VERSION.crate"
+  [[ -f "$CRATE" ]] || curl -fL --retry 3 -s -S -o "$CRATE" "https://static.crates.io/crates/libc/libc-$LIBC_VERSION.crate"
 fi
-git -C "$R/libc" fetch -q --depth 1 origin "$LIBC_REV"
-git -C "$R/libc" checkout -q FETCH_HEAD
+echo "$LIBC_SHA256  $CRATE" | sha256sum -c --quiet - || { echo "checksum mismatch: $CRATE" >&2; exit 1; }
+rm -rf "$R/libc.new"; mkdir -p "$R/libc.new"
+tar -xzf "$CRATE" -C "$R/libc.new" --strip-components=1
+python3 -I "$LW/inject.py" "$R/libc.new"
+printf 'crates.io libc %s (sha256 %s) with python/libc-wasm32 (%s)\n' "$LIBC_VERSION" "$LIBC_SHA256" "${STAMP##* }" > "$R/libc.new/.collabo-libc"
+rm -rf "$R/libc"; mv "$R/libc.new" "$R/libc"
 
 # The target spec. It mirrors wasm32-wali-linux-musl where the platforms agree (musl on a wasm32
 # Linux kernel) and differs where the ABIs do: ILP32, musl's crt1 entry, static linking through
@@ -106,6 +120,15 @@ chmod -R u+w "$R/src"
 for patch in "$DISTRO"/patches/*.patch; do patch -p1 --quiet -d "$R/src" < "$patch"; done
 sed -i "s|^\[patch.crates-io\]$|[patch.crates-io]\nlibc = { path = \"$R/libc\" }|" "$R/src/library/Cargo.toml"
 install -m644 "$DISTRO/Cargo.lock" "$R/src/library/Cargo.lock"
+# distro's lock has its fork's version; std takes LIBC_VERSION (a path package: no source, no checksum)
+python3 -I - "$R/src/library/Cargo.lock" "$LIBC_VERSION" <<'PY'
+import re, sys
+path, version = sys.argv[1:]
+text = open(path).read()
+new, n = re.subn(r'(\[\[package\]\]\nname = "libc"\nversion = )"[^"]*"(\ndependencies)', rf'\1"{version}"\2', text)
+assert n == 1, f"{path}: libc's path package not found once"
+open(path, "w").write(new)
+PY
 
 mkdir -p "$R/std-build/src" "$R/std-build/.cargo"
 touch "$R/std-build/src/lib.rs"
@@ -132,5 +155,5 @@ llvm-ar-19 rcs "$STD/libunwind.a" "$R/std-build/unwind-stubs.o"
 # The license terms of the standard library that ends up in the guest (copied into the runtime's
 # licenses by scripts/build-engine.sh).
 cp "$TC/share/doc/rust/COPYRIGHT-library.html" "$R/COPYRIGHT-library.html"
-echo "$NIGHTLY $LIBC_REV" > "$STD/libstd.stamp"
+echo "$STAMP" > "$STD/libstd.stamp"
 echo "== rust-wasm ready: $(ls "$STD"/*.rlib | wc -l) std crates in $STD"

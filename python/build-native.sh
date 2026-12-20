@@ -68,13 +68,21 @@ build() {
   BUILT=1
   (
     cd "$(dirname "$manifest")"
-    # The libc crate as this platform's ABI has it (ILP32 musl), not upstream's WALI one.
+    # The libc crate as this platform's ABI has it (ILP32 musl), not upstream's WALI one: cargo's
+    # `paths` override puts it in place of crates.io's libc whatever version the lock file names (a
+    # [patch] only takes where the versions are equal, and was silently unused here until 2026-12).
     # Source paths stay in panic messages; name them for the guest, not this machine.
     RUSTFLAGS="--remap-path-prefix=$B=/usr/src --remap-path-prefix=$CARGO_HOME=/usr/src/cargo" \
     cargo +"$NIGHTLY" rustc --release --lib --target "$TARGET" --manifest-path "$manifest" \
-      --config "patch.crates-io.libc.path=\"$R/libc\"" --crate-type staticlib \
+      --config "paths=[\"$R/libc\"]" --crate-type staticlib \
       > "$B/$name.log" 2>&1 || { tail -40 "$B/$name.log"; echo "FAILED: $name (log: $B/$name.log)" >&2; exit 1; }
   )
+  # the libc in the graph must be the guest's (a crate that cargo resolved elsewhere would be WALI's)
+  local libc
+  libc="$(cargo +"$NIGHTLY" metadata --format-version 1 --filter-platform "$TARGET" --manifest-path "$manifest" \
+      --config "paths=[\"$R/libc\"]" 2>/dev/null \
+    | python3 -I -c 'import json, sys; print(" ".join(sorted({p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "libc"})))')"
+  [[ "$libc" == "$R/libc/Cargo.toml" ]] || { echo "$name: libc is not the guest's ($R/libc): ${libc:-none}" >&2; exit 1; }
   local target_dir
   target_dir="$(cargo +"$NIGHTLY" metadata --format-version 1 --no-deps --manifest-path "$manifest" \
     | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
