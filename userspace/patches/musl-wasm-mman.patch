@@ -1,4 +1,4 @@
-wasm32: memory mappings as copies in the process's memory; no shared memory between processes
+wasm32: memory mappings as copies in the process's memory (memory shared for real: musl-wasm-shared-map.patch)
 
 The guest has no MMU and a process is one wasm linear memory, so the C library had no mmap at
 all (sys/mman.h hid it) and every port either changed its code or linked an emulation of its own
@@ -10,9 +10,8 @@ coherence between two mappings of the same bytes, is refused at run time (ENODEV
 file per mapped file. The names are weak, so a program with an emulation of its own keeps it.
 Executable memory (PROT_EXEC) is refused: WebAssembly runs no code from its memory.
 
-What exists only to share memory between processes is left out: shm_open and shm_unlink, and
-SysV shmget, shmat, shmdt and shmctl (declarations and code), so that a port needing it sees that
-at build time and does it another way. memfd_create stays.
+Memory shared between processes is musl-wasm-shared-map.patch's: the file's own pages for files
+kept in memory (tmpfs, /dev/shm, memfd: shm_open), and SysV shared memory, from the kernel.
 
 diff --git a/include/sys/mman.h b/include/sys/mman.h
 index d78c398..50a900a 100644
@@ -28,37 +27,14 @@ index d78c398..50a900a 100644
  #define MAP_SHARED     0x01
  #define MAP_PRIVATE    0x02
  #define MAP_SHARED_VALIDATE 0x03
-@@ -145,10 +146,12 @@ int mincore (void *, size_t, unsigned char *);
+@@ -145,10 +146,8 @@ int mincore (void *, size_t, unsigned char *);
  #define off64_t off_t
  #endif
  
 -#endif
 -
-+/* Not on wasm: memory shared between processes is all these are for, and a process there is a
-+ * memory of its own that cannot be shared. */
-+#ifndef __wasm__
  int shm_open (const char *, int, mode_t);
  int shm_unlink (const char *);
-+#endif
- 
- #ifdef __cplusplus
- }
-diff --git a/include/sys/shm.h b/include/sys/shm.h
-index fd708ca..8a2effb 100644
---- a/include/sys/shm.h
-+++ b/include/sys/shm.h
-@@ -58,10 +58,14 @@ extern "C" {
- 
- typedef unsigned long shmatt_t;
- 
-+/* Not on wasm: memory shared between processes is all these are for, and a process there is a
-+ * memory of its own that cannot be shared. */
-+#ifndef __wasm__
- void *shmat(int, const void *, int);
- int shmctl(int, int, struct shmid_ds *);
- int shmdt(const void *);
- int shmget(key_t, size_t, int);
-+#endif
  
  #ifdef __cplusplus
  }
@@ -80,82 +56,6 @@ index 622c1b4..ae9f1aa 100644
  
  hidden char *__shm_mapname(const char *, char *);
  
-diff --git a/src/ipc/shmat.c b/src/ipc/shmat.c
-index 8c7407d..58049be 100644
---- a/src/ipc/shmat.c
-+++ b/src/ipc/shmat.c
-@@ -2,6 +2,9 @@
- #include "syscall.h"
- #include "ipc.h"
- 
-+/* Not on wasm: shared memory between processes (include/sys/shm.h). */
-+#ifndef __wasm__
-+
- #ifndef SYS_ipc
- void *shmat(int id, const void *addr, int flag)
- {
-@@ -15,3 +18,4 @@ void *shmat(int id, const void *addr, int flag)
- 	return (ret > -(unsigned long)SHMLBA) ? (void *)ret : (void *)addr;
- }
- #endif
-+#endif
-diff --git a/src/ipc/shmctl.c b/src/ipc/shmctl.c
-index 1c9f78c..b88b9df 100644
---- a/src/ipc/shmctl.c
-+++ b/src/ipc/shmctl.c
-@@ -3,6 +3,9 @@
- #include "syscall.h"
- #include "ipc.h"
- 
-+/* Not on wasm: shared memory between processes (include/sys/shm.h). */
-+#ifndef __wasm__
-+
- #if __BYTE_ORDER != __BIG_ENDIAN
- #undef SYSCALL_IPC_BROKEN_MODE
- #endif
-@@ -49,3 +52,4 @@ int shmctl(int id, int cmd, struct shmid_ds *buf)
- #endif
- 	return __syscall_ret(r);
- }
-+#endif
-diff --git a/src/ipc/shmdt.c b/src/ipc/shmdt.c
-index 5723813..45ec021 100644
---- a/src/ipc/shmdt.c
-+++ b/src/ipc/shmdt.c
-@@ -2,6 +2,9 @@
- #include "syscall.h"
- #include "ipc.h"
- 
-+/* Not on wasm: shared memory between processes (include/sys/shm.h). */
-+#ifndef __wasm__
-+
- int shmdt(const void *addr)
- {
- #ifndef SYS_ipc
-@@ -10,3 +13,4 @@ int shmdt(const void *addr)
- 	return syscall(SYS_ipc, IPCOP_shmdt, 0, 0, 0, addr);
- #endif
- }
-+#endif
-diff --git a/src/ipc/shmget.c b/src/ipc/shmget.c
-index 7521b5f..fc27d82 100644
---- a/src/ipc/shmget.c
-+++ b/src/ipc/shmget.c
-@@ -3,6 +3,9 @@
- #include "syscall.h"
- #include "ipc.h"
- 
-+/* Not on wasm: shared memory between processes (include/sys/shm.h). */
-+#ifndef __wasm__
-+
- int shmget(key_t key, size_t size, int flag)
- {
- 	if (size > PTRDIFF_MAX) size = SIZE_MAX;
-@@ -12,3 +15,4 @@ int shmget(key_t key, size_t size, int flag)
- 	return syscall(SYS_ipc, IPCOP_shmget, key, size, flag);
- #endif
- }
-+#endif
 diff --git a/src/malloc/mallocng/wasm32/map.c b/src/malloc/mallocng/wasm32/map.c
 index 5a3d02f..d3021a2 100644
 --- a/src/malloc/mallocng/wasm32/map.c
@@ -222,24 +122,6 @@ index 5a3d02f..d3021a2 100644
 +	__malloc_map_free(base, len);
 +	unlock();
 +}
-diff --git a/src/mman/shm_open.c b/src/mman/shm_open.c
-index 79784bd..9959c85 100644
---- a/src/mman/shm_open.c
-+++ b/src/mman/shm_open.c
-@@ -24,6 +24,8 @@ char *__shm_mapname(const char *name, char *buf)
- 	return buf;
- }
- 
-+/* Not on wasm (include/sys/mman.h); __shm_mapname stays: sem_open names its files with it. */
-+#ifndef __wasm__
- int shm_open(const char *name, int flag, mode_t mode)
- {
- 	int cs;
-@@ -41,3 +43,4 @@ int shm_unlink(const char *name)
- 	if (!(name = __shm_mapname(name, buf))) return -1;
- 	return unlink(name);
- }
-+#endif
 diff --git a/src/mman/wasm32/mman.c b/src/mman/wasm32/mman.c
 new file mode 100644
 index 0000000..13fcd92

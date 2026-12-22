@@ -28,6 +28,9 @@ pub struct UserContext {
     pub memory: SharedMemory,
     pub maximum_pages: u64,
     pub dylink: std::sync::Arc<crate::dylink::Process>,
+    /// The ranges of this memory that are pages of the kernel's (shared_map.rs); `None` without
+    /// a backing. Dropped with the memory.
+    pub shared: Option<std::sync::Arc<crate::shared_map::Aliases>>,
 }
 
 /// Per-thread userspace state.
@@ -266,8 +269,9 @@ pub fn compile_end(caller: &mut Caller<'_, HostState>, rlimit_pages: u32) -> Res
             return Ok(ENOMEM);
         }
     };
+    let shared = caller.data().shared.shared_backing.as_ref().map(crate::shared_map::Aliases::new);
     caller.data_mut().user.pending_context =
-        Some(UserContext { module, memory, maximum_pages: maximum, dylink: crate::dylink::Process::new() });
+        Some(UserContext { module, memory, maximum_pages: maximum, dylink: crate::dylink::Process::new(), shared });
     Ok(0)
 }
 
@@ -569,6 +573,23 @@ pub fn link(linker: &mut Linker<HostState>) -> Result<()> {
             if write_kernel_u32(&state.shared.memory, oldval as u32, old as u32) { 0 } else { EFAULT }
         },
     )?;
+
+    // Memory shared between processes (shared_map.rs): always this thread's own process memory,
+    // which its UserContext holds for the length of the call.
+    linker.func_wrap(
+        "user",
+        "map_shared",
+        |caller: Caller<'_, HostState>, user_at: i32, kernel_at: i32, len: i32| -> i32 {
+            let state = caller.data();
+            let Some(context) = state.user.context.as_ref() else { return EINVAL };
+            crate::shared_map::map(&state.shared.memory, &context.memory, context.shared.as_ref(), user_at as u32, kernel_at as u32, len as u32)
+        },
+    )?;
+    linker.func_wrap("user", "unmap_shared", |caller: Caller<'_, HostState>, user_at: i32, len: i32| -> i32 {
+        let state = caller.data();
+        let Some(context) = state.user.context.as_ref() else { return EINVAL };
+        crate::shared_map::unmap(&context.memory, context.shared.as_ref(), user_at as u32, len as u32)
+    })?;
     Ok(())
 }
 
@@ -616,7 +637,8 @@ pub fn call_siginfo_handler(mut store: impl AsContextMut<Data = HostState>, tram
 }
 
 /// A private copy of a program's memory, for `fork()`. The parent is inside a host call, so
-/// its memory is not changing under us.
+/// its memory is not changing under us. Pages it shares with other processes (shared_map.rs)
+/// are copied too: the child has its own copy of them, not the pages.
 pub fn copy_context(engine: &wasmtime::Engine, context: &UserContext) -> Result<UserContext> {
     let source = context.memory.data();
     let pages = (source.len() / 65536) as u32;
@@ -630,5 +652,7 @@ pub fn copy_context(engine: &wasmtime::Engine, context: &UserContext) -> Result<
         memory: copy,
         maximum_pages: context.maximum_pages,
         dylink: context.dylink.fork(),
+        // the child has the shared ranges' bytes, as a copy: none mapped (as the kernel's mm)
+        shared: context.shared.as_ref().map(|aliases| crate::shared_map::Aliases::new(aliases.backing())),
     })
 }

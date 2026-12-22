@@ -1,0 +1,152 @@
+wasm32: SysV IPC with this kernel (now that it has it: CONFIG_SYSVIPC, kernel/patches/wasm-shared-map.patch)
+
+diff --git a/arch/wasm32/syscall_arch.h b/arch/wasm32/syscall_arch.h
+--- a/arch/wasm32/syscall_arch.h
++++ b/arch/wasm32/syscall_arch.h
+@@ -13,3 +13,7 @@
+ static inline long __syscall4(long n, long a, long b, long c, long d)                           { return __wasm_syscall(n, a, b, c, d, 0, 0); }
+ static inline long __syscall5(long n, long a, long b, long c, long d, long e)                   { return __wasm_syscall(n, a, b, c, d, e, 0); }
+ static inline long __syscall6(long n, long a, long b, long c, long d, long e, long f)           { return __wasm_syscall(n, a, b, c, d, e, f); }
++
++/* The kernel takes the IPC commands as they are (asm-generic syscalls, no ipc_parse_version), as
++ * on riscv32: no IPC_64 bit added (src/ipc/ipc.h), which it would refuse (EINVAL). */
++#define IPC_64 0
+diff --git a/src/ipc/msgctl.c b/src/ipc/msgctl.c
+--- a/src/ipc/msgctl.c
++++ b/src/ipc/msgctl.c
+@@ -7,8 +7,33 @@
+ #undef SYSCALL_IPC_BROKEN_MODE
+ #endif
+ 
++#ifdef __wasm__
++/* The kernel's struct (asm-generic/msgbuf.h, 32 bits): each time in two halves right after the
++ * permissions, where this library's (musl's generic bits/msg.h) has a 64-bit time_t aligned to 8,
++ * 4 bytes on. Converted both ways. */
++struct kmsqid_ds {
++	struct ipc_perm msg_perm;
++	unsigned long stime, stime_hi, rtime, rtime_hi, ctime, ctime_hi;
++	unsigned long cbytes, qnum, qbytes;
++	pid_t lspid, lrpid;
++	unsigned long unused[2];
++};
++#endif
++
+ int msgctl(int q, int cmd, struct msqid_ds *buf)
+ {
++#ifdef __wasm__
++	struct kmsqid_ds k = {0};
++	struct msqid_ds *user = buf;
++	int conv = cmd == IPC_STAT || cmd == MSG_STAT || cmd == MSG_STAT_ANY || cmd == IPC_SET;
++	if (conv) {
++		if (cmd == IPC_SET) {
++			k.msg_perm = buf->msg_perm;
++			k.qbytes = buf->msg_qbytes;
++		}
++		buf = (struct msqid_ds *)&k;
++	}
++#endif
+ #if IPC_TIME64
+ 	struct msqid_ds out, *orig;
+ 	if (cmd&IPC_TIME64) {
+@@ -47,5 +72,18 @@
+ 		IPC_HILO(buf, msg_ctime);
+ 	}
+ #endif
++#ifdef __wasm__
++	if (r >= 0 && conv && cmd != IPC_SET) {
++		user->msg_perm = k.msg_perm;
++		user->msg_stime = k.stime | (long long)k.stime_hi << 32;
++		user->msg_rtime = k.rtime | (long long)k.rtime_hi << 32;
++		user->msg_ctime = k.ctime | (long long)k.ctime_hi << 32;
++		user->msg_cbytes = k.cbytes;
++		user->msg_qnum = k.qnum;
++		user->msg_qbytes = k.qbytes;
++		user->msg_lspid = k.lspid;
++		user->msg_lrpid = k.lrpid;
++	}
++#endif
+ 	return __syscall_ret(r);
+ }
+diff --git a/src/ipc/semctl.c b/src/ipc/semctl.c
+--- a/src/ipc/semctl.c
++++ b/src/ipc/semctl.c
+@@ -14,6 +14,18 @@
+ 	unsigned short *array;
+ };
+ 
++#ifdef __wasm__
++/* The kernel's struct (asm-generic/sembuf.h, 32 bits): each time in two halves right after the
++ * permissions, where this library's (musl's generic bits/sem.h) has a 64-bit time_t aligned to 8,
++ * 4 bytes on. Converted both ways. */
++struct ksemid_ds {
++	struct ipc_perm sem_perm;
++	unsigned long otime, otime_hi, ctime, ctime_hi;
++	unsigned long nsems;
++	unsigned long unused[2];
++};
++#endif
++
+ int semctl(int id, int num, int cmd, ...)
+ {
+ 	union semun arg = {0};
+@@ -28,6 +40,15 @@
+ 		arg = va_arg(ap, union semun);
+ 		va_end(ap);
+ 	}
++#ifdef __wasm__
++	struct ksemid_ds k = {0};
++	struct semid_ds *user = arg.buf;
++	int conv = cmd == IPC_STAT || cmd == SEM_STAT || cmd == SEM_STAT_ANY || cmd == IPC_SET;
++	if (conv) {
++		if (cmd == IPC_SET) k.sem_perm = arg.buf->sem_perm;
++		arg.buf = (struct semid_ds *)&k;
++	}
++#endif
+ #if IPC_TIME64
+ 	struct semid_ds out, *orig;
+ 	if (cmd&IPC_TIME64) {
+@@ -65,5 +86,13 @@
+ 		IPC_HILO(arg.buf, sem_ctime);
+ 	}
+ #endif
++#ifdef __wasm__
++	if (r >= 0 && conv && cmd != IPC_SET) {
++		user->sem_perm = k.sem_perm;
++		user->sem_otime = k.otime | (long long)k.otime_hi << 32;
++		user->sem_ctime = k.ctime | (long long)k.ctime_hi << 32;
++		user->sem_nsems = k.nsems;
++	}
++#endif
+ 	return __syscall_ret(r);
+ }
+diff --git a/arch/wasm32/bits/shm.h b/arch/wasm32/bits/shm.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm32/bits/shm.h
+@@ -0,0 +1,26 @@
++/* The kernel's (asm-generic/shmparam.h: PAGE_SIZE, 64 KiB here): shmat refuses other addresses.
++ * The rest as musl's generic bits/shm.h, which is the kernel's 32-bit layout as it is. */
++#define SHMLBA 65536
++
++struct shmid_ds {
++	struct ipc_perm shm_perm;
++	size_t shm_segsz;
++	time_t shm_atime;
++	time_t shm_dtime;
++	time_t shm_ctime;
++	pid_t shm_cpid;
++	pid_t shm_lpid;
++	unsigned long shm_nattch;
++	unsigned long __pad1;
++	unsigned long __pad2;
++};
++
++struct shminfo {
++	unsigned long shmmax, shmmin, shmmni, shmseg, shmall, __unused[4];
++};
++
++struct shm_info {
++	int __used_ids;
++	unsigned long shm_tot, shm_rss, shm_swp;
++	unsigned long __swap_attempts, __swap_successes;
++};

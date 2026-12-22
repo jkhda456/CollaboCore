@@ -505,7 +505,8 @@ fn scope_id(scope: &str) -> u32 {
     scope.parse().unwrap_or(0)
 }
 
-/// resolv.conf's `nameserver` lines.
+/// resolv.conf's `nameserver` lines (read on Unix hosts; the tests run it everywhere).
+#[cfg_attr(not(unix), allow(dead_code))]
 fn resolv_conf_servers(text: &str) -> Vec<SocketAddr> {
     text.lines()
         .filter_map(|line| {

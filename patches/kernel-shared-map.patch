@@ -1,0 +1,51 @@
+The kernel's imports for memory shared between processes (collaboCore's
+kernel/patches/wasm-shared-map.patch): user.map_shared and user.unmap_shared. The native engine maps
+the kernel's pages into a process's memory (engine/src/shared_map.rs); a browser cannot make two
+WebAssembly.Memory objects share pages, so here both answer -EOPNOTSUPP and the guest's C library
+keeps its per-process copies. Without them the kernel does not instantiate (a missing import).
+
+diff --git a/packages/kernel/src/wasm.ts b/packages/kernel/src/wasm.ts
+--- a/packages/kernel/src/wasm.ts
++++ b/packages/kernel/src/wasm.ts
+@@ -178,6 +178,10 @@
+       expected: number,
+       replacement: number,
+     ): number;
++    // Memory shared between processes (the native engine maps the kernel's pages into a
++    // process's memory): 0 or -errno. A browser cannot alias WebAssembly memories.
++    map_shared(user_addr: number, kernel_addr: number, len: number): number;
++    unmap_shared(user_addr: number, len: number): number;
+   };
+   virtio: {
+     set_features(dev: number, features: bigint): void;
+diff --git a/packages/kernel/src/worker.ts b/packages/kernel/src/worker.ts
+--- a/packages/kernel/src/worker.ts
++++ b/packages/kernel/src/worker.ts
+@@ -380,6 +380,15 @@
+         const old = Atomics.compareExchange(word, 0, expected, replacement);
+         return write_kernel_u32(oldval, old) ? 0 : -14; // bad address
+       },
++      // Memory shared between processes is the native engine's: two WebAssembly.Memory
++      // objects cannot share pages here. The kernel returns this, and the C library makes
++      // its per-process copy instead.
++      map_shared() {
++        return -95; // EOPNOTSUPP
++      },
++      unmap_shared() {
++        return -95; // EOPNOTSUPP
++      },
+     },
+   };
+ }
+diff --git a/packages/kernel/src/index.ts b/packages/kernel/src/index.ts
+--- a/packages/kernel/src/index.ts
++++ b/packages/kernel/src/index.ts
+@@ -422,6 +422,8 @@
+         write_zeroes: unavailable,
+         futex_atomic_op: unavailable,
+         futex_atomic_cmpxchg: unavailable,
++        map_shared: unavailable,
++        unmap_shared: unavailable,
+       },
+       virtio: virtio_imports({
+         memory: wasm_memory,

@@ -200,6 +200,10 @@ int main(void)
 	// Sticky and writable by all, as /tmp is elsewhere: this kernel's tmpfs (ramfs) starts at
 	// 0755, which locks out whoever drops root (perldoc runs as nobody).
 	chmod("/tmp", 01777);
+	// shm_open's files: a tmpfs, whose pages the processes that map one
+	// share for real (kernel/patches/wasm-shared-map.patch). Within the same limit as /tmp.
+	mnt("tmpfs", "/dev/shm", "tmpfs", 0);
+	chmod("/dev/shm", 01777);
 	overlay_images();
 	mkdir("/root", 0700);
 	sethostname("collabo", 7);

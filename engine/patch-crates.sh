@@ -10,7 +10,10 @@
 #                     51); the warnings it gave with our features and toolchain, fixed (a path
 #                     package's warnings show: kept on, they show for what we patch too); a
 #                     compiled module mapped from part of a file (add-ons' programs compiled
-#                     into their images, engine/src/compiled_image.rs)
+#                     into their images, engine/src/compiled_image.rs); a shared memory's
+#                     reservation made known (engine/src/shared_map.rs maps pages within it);
+#                     on Windows memories reserved as placeholders in 64 KiB pieces, which
+#                     shared_map.rs swaps for views of the guest's RAM
 set -euo pipefail
 E="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 

@@ -617,7 +617,7 @@ pub fn list_devices() -> Vec<Device> {
 
 /// Linux: /sys/class/tty, with each device's bus, driver and USB identity, and the stable names
 /// in /dev/serial/by-id. `sys` and `dev` are the roots (the tests give a tree of their own).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub fn list_linux(sys: &std::path::Path, dev: &std::path::Path) -> Vec<Device> {
     let read = |p: &std::path::Path| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let mut by_id: HashMap<String, String> = HashMap::new();
@@ -1198,6 +1198,7 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::path::PathBuf;
 
     fn usb_device() -> Device {
@@ -1260,6 +1261,7 @@ mod tests {
     /// A sysfs and /dev of our own: an FTDI adapter, a CDC-ACM board, an absent 8250 port and a
     /// real one, a virtual console.
     #[test]
+    #[cfg(unix)]
     fn linux_listing() {
         use std::os::unix::fs::symlink;
         let root = std::env::temp_dir().join(format!("serial-sys-{}", std::process::id()));

@@ -25,8 +25,10 @@
 #   PLATFORMS="linux-x64 linux-arm64" scripts/package-runtime.sh
 #   ARCHIVE=1 ...                              also write .tar.gz (.zip for Windows) next to each
 #
-# Cross-building needs the Rust target and a linker for it (rustup target add …), so a release
-# for every platform is built on each platform, as .github/workflows does. On Windows (Git Bash,
+# On x64 Linux both linux-x64 and linux-arm64 are built (scripts/linux-arm64-tools.sh gets what the
+# second needs, without root). Other cross-building needs the Rust target and a linker for it
+# (rustup target add …), so a release for every platform is built on each platform, as
+# .github/workflows does. On Windows (Git Bash,
 # MSYS2) this hands over to scripts/package-runtime-windows.ps1, which picks the toolchain for
 # each of win-x64 and win-arm64 on either machine (PLATFORMS, default: this machine's).
 set -euo pipefail
@@ -56,7 +58,11 @@ case "$(uname -s)-$(uname -m)" in
     exec powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$(dirname "${BASH_SOURCE[0]}")/package-runtime-windows.ps1")" "${args[@]}" ;;
   *) HERE="" ;;
 esac
-PLATFORMS="${PLATFORMS:-$HERE}"
+# An x64 Linux machine builds both Linux runtimes (PLATFORMS=host: only its own, sooner).
+DEFAULT="$HERE"
+[[ "$HERE" == linux-x64 ]] && DEFAULT="linux-x64 linux-arm64"
+PLATFORMS="${PLATFORMS:-$DEFAULT}"
+[[ "$PLATFORMS" == host ]] && PLATFORMS="$HERE"
 # Cargo's output folder: CARGO_TARGET_DIR (or CARGO_BUILD_TARGET_DIR) if set, else engine/target.
 # A relative one is relative to engine/, where cargo runs.
 TARGET_DIR="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}"
@@ -88,6 +94,13 @@ for platform in $PLATFORMS; do
     built="$TARGET_DIR/release/collabo-core-engine"
     launcher="$TARGET_DIR/release/launcher"
   else
+    if [[ "$HERE $platform" == "linux-x64 linux-arm64" ]]; then
+      # in engine/, whose rust-toolchain.toml may choose the toolchain
+      (cd "$ROOT/engine" && bash "$ROOT/scripts/linux-arm64-tools.sh")
+      cross="$ROOT/.tools/linux-arm64/cc"
+      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$cross" \
+        CC_aarch64_unknown_linux_gnu="$cross" AR_aarch64_unknown_linux_gnu=llvm-ar-19
+    fi
     (cd "$ROOT/engine" && cargo build --release --quiet --target "$target")
     built="$TARGET_DIR/$target/release/collabo-core-engine"
     launcher="$TARGET_DIR/$target/release/launcher"

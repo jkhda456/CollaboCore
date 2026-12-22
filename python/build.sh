@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Build CPython 3.13 for wasm32-linux (static, no fork/mmap) and pack it as python.cpio.
+# Build CPython 3.13 for wasm32-linux (static, no fork) and pack it as python.cpio.
 #
 # The goal is the standard library as python.org ships it, minus what this platform cannot have
-# (fork, memory mappings, a display), with pip preinstalled as python.org does:
+# (fork, a display), with pip preinstalled as python.org does:
 #   * every extension module whose C library ports: zlib, bz2, lzma, ssl/hashlib (OpenSSL), sqlite3,
 #     readline (over libedit) and curses (ncurses) — python/build-deps.sh; the CA bundle as
 #     /etc/ssl/cert.pem
-#   * mmap as a copy-based module with the same interface (python/lib/mmap.py)
+#   * mmap and _posixshmem, the C modules, over the C library's mappings: a file kept in memory
+#     (tmpfs, /dev/shm: multiprocessing.shared_memory) shared between processes for real, another
+#     file a copy written back (userspace/patches/musl-wasm-*.patch). python/lib/mmap.py, the
+#     copy-based stand-in from before the C library had mappings, stays in the zip unused: the
+#     built-in module comes first
 #   * pip, and the openai SDK and its dependencies preinstalled (python/packages.lock), including the Rust
 #     extensions pydantic-core and jiter, compiled for the guest and linked in as built-in modules
 #     (python/build-rust-toolchain.sh, python/build-native.sh)
@@ -122,9 +126,9 @@ if stage host "$HOSTPY"; then bash "$P/build-host.sh"; fi
 # Configure. Module switches and cache values follow distro's package.nix; each has a reason there.
 # PKG_CONFIG=false: the host's pkg-config would report host (x86) libraries as usable for the wasm
 # build, so each library is handed over by its *_CFLAGS/*_LIBS pair instead.
-# Switched off, because the platform cannot have them: _posixsubprocess (fork), mmap (the C one;
-# lib/mmap.py stands in), _posixshmem (shared memory), _ctypes (libffi has no port for this ABI),
-# _tkinter (no display). Not built for want of their library: _dbm/_gdbm (dbm.sqlite3 and
+# Switched off, because the platform cannot have them: _posixsubprocess (fork), _ctypes (libffi has
+# no port for this ABI), _tkinter (no display). (mmap and _posixshmem were off too until 2026-12-21,
+# when the C library got real mappings and shared memory.) Not built for want of their library: _dbm/_gdbm (dbm.sqlite3 and
 # dbm.dumb work) and _uuid (the uuid module works without it).
 # dlopen: the C library has it (WebAssembly side modules, through the engine), which config.site
 # (shared with the tools' builds) still denies: left out here; LINKFORSHARED=-rdynamic makes the interpreter a
@@ -160,7 +164,7 @@ if stage configure "$P/build-wasm/Makefile" "$P/build.sh"; then
     --with-openssl="$D" --with-openssl-rpath=no --with-readline=editline \
     ac_cv_file__dev_ptmx=yes ac_cv_file__dev_ptc=no ac_cv_buggy_getaddrinfo=no \
     ac_cv_posix_semaphores_enabled=yes ac_cv_broken_sem_getvalue=no \
-    py_cv_module__posixsubprocess=n/a py_cv_module_mmap=n/a py_cv_module__ctypes=n/a py_cv_module__posixshmem=n/a \
+    py_cv_module__posixsubprocess=n/a py_cv_module__ctypes=n/a \
     py_cv_module__tkinter=n/a py_cv_module__dbm=n/a py_cv_module__gdbm=n/a py_cv_module__uuid=n/a \
     > "$P/configure.log" 2>&1 || { tail -30 "$P/configure.log"; exit 1; }
   cd "$P"

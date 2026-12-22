@@ -1,0 +1,8 @@
+# The two upstream trees the build clones, at fixed commits: directory, URL, commit.
+# scripts/bootstrap-tools.sh clones them (the CI workflow runs `bootstrap-tools.sh clones`), and
+# kernel/build.sh warns when kernel/linux is at another commit. Our changes to them are patches
+# made against these commits (kernel/patches, patches/), and upstream has gone its own way since
+# (tombl/linux's syscall ABI and exec in a successor worker, with distro's host side): moving a
+# line means remaking those patches and checking the engine against the new kernel.
+kernel/linux        https://github.com/tombl/linux.git   f06dad0dcdfbc8b48309093c9abb68ba47502b7f
+third_party/distro  https://github.com/tombl/distro.git  7627e66751f9b14a187e4a40e18c8434be262b2e

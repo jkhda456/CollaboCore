@@ -1,0 +1,55 @@
+wasmtime 37.0.3: SharedMemory::reserved_byte_size, the bytes reserved for a shared memory.
+
+collaboCore maps other pages over parts of a shared memory (engine/src/shared_map.rs: the guest's
+RAM as a host file, its page-cache pages put into processes' memories), which is only safe inside
+the memory's own reservation: a shared memory never moves, so it grows within it, and nothing else
+is mapped there. The engine read that range from /proc/self/maps on Linux; macOS and Windows have
+no such file, and the reservation is wasmtime's to know. This returns the linear memory's
+byte_capacity (MmapMemory: its reservation without the guard pages).
+
+Applied by engine/patch-crates.sh to the published package, in engine/crates (Cargo.toml's
+[patch.crates-io]).
+
+--- a/src/runtime/memory.rs
++++ b/src/runtime/memory.rs
+@@ -867,6 +867,13 @@
+         self.vm.byte_size()
+     }
+ 
++    /// Returns the bytes reserved for this memory from its start: a shared
++    /// memory never moves, so it only ever grows within them, and nothing
++    /// else is mapped there (the guard pages come after).
++    pub fn reserved_byte_size(&self) -> usize {
++        self.vm.byte_capacity()
++    }
++
+     /// Return access to the available portion of the shared memory.
+     ///
+     /// The slice returned represents the region of accessible memory at the
+--- a/src/runtime/vm/memory.rs
++++ b/src/runtime/vm/memory.rs
+@@ -701,6 +701,11 @@
+         self.alloc.byte_size()
+     }
+ 
++    /// The bytes this memory can grow to without moving.
++    pub fn byte_capacity(&self) -> usize {
++        self.alloc.byte_capacity()
++    }
++
+     pub fn needs_init(&self) -> bool {
+         match &self.memory_image {
+             Some(image) => !image.has_image(),
+--- a/src/runtime/vm/memory/shared_memory.rs
++++ b/src/runtime/vm/memory/shared_memory.rs
+@@ -168,6 +168,10 @@
+         self.0.memory.read().unwrap().byte_size()
+     }
+ 
++    pub(crate) fn byte_capacity(&self) -> usize {
++        self.0.memory.read().unwrap().byte_capacity()
++    }
++
+     pub(crate) fn needs_init(&self) -> bool {
+         self.0.memory.read().unwrap().needs_init()
+     }

@@ -19,6 +19,7 @@ mod log;
 mod machine;
 mod protocol;
 mod serial;
+mod shared_map;
 mod sshagent;
 mod module_info;
 mod net;
@@ -70,6 +71,9 @@ Machine:
   --no-preempt              no tick interrupting a program in its own code: up to ~15% faster
                             interpreters (Python, shells), but a loop without syscalls then
                             keeps its CPU and cannot be stopped, not even by SIGKILL
+  --no-shared-memory        the guest's RAM stays the host's anonymous memory: no memory shared
+                            between guest processes (tmpfs/memfd maps fall back to copies).
+                            On Windows programs then start faster (about 4 ms each)
   --mount HOST:GUEST[:ro]   share a host folder at an absolute guest path (repeatable)
   --cwd PATH                the guest directory to run the command in (exec)
   --arg TEXT                an extra kernel command line argument (repeatable; a bare word
@@ -650,6 +654,7 @@ fn main() -> Result<()> {
     let mut log_limits = log::Limits::default();
     let mut raw = true;
     let mut preempt = true;
+    let mut share_memory = true;
     let mut serial_devices: Vec<String> = Vec::new();
     let mut vpn_file: Option<String> = None;
     let mut vpn_dns: Vec<std::net::IpAddr> = Vec::new();
@@ -740,6 +745,7 @@ fn main() -> Result<()> {
             }
             "--no-raw" => raw = false,
             "--no-preempt" => preempt = false,
+            "--no-shared-memory" => share_memory = false,
             "--serial" => serial_devices.push(argv.next().context("--serial needs a device (a path, a glob, usb:VID:PID[:SERIAL], or '*')")?),
             "--vpn" => vpn_file = Some(argv.next().context("--vpn needs a configuration file (wg0.conf)")?),
             "--vpn-user" => vpn_user = Some(argv.next().context("--vpn-user needs a user name")?),
@@ -982,6 +988,7 @@ fn main() -> Result<()> {
         boot_console: writer(console_to_stderr),
         exec_log,
         preempt,
+        share_memory,
     })
     .context("booting the kernel")?;
 

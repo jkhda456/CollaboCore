@@ -272,6 +272,11 @@ void main() {
       expect(text.toString(), contains('from-console-42'));
     });
 
+    test('sharedMemory goes to the runtime only when it is off', () {
+      expect(const CollaboConfig().toJson().containsKey('sharedMemory'), isFalse);
+      expect(const CollaboConfig(sharedMemory: false).toJson()['sharedMemory'], isFalse);
+    });
+
     test('a second sandbox starts and stops independently', () async {
       final other = await CollaboCore.start(const CollaboConfig(cpus: 1, python: false, networkEnabled: false, quiet: true));
       expect((await other.run('uname -n')).stdoutText.trim(), 'collabo');

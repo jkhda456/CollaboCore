@@ -72,6 +72,8 @@ pub struct Shared {
     /// same shell is compiled once and reused for the life of the machine.
     pub programs: Mutex<HashMap<u64, Module>>,
     pub memory: SharedMemory,
+    /// The guest's RAM as a host file, for memory shared between processes (shared_map.rs).
+    pub shared_backing: Option<Arc<crate::shared_map::Backing>>,
     /// Programs are interrupted on a tick (BootOptions::preempt).
     preempt: bool,
     requests: Mutex<Sender<Request>>,
@@ -527,6 +529,9 @@ pub struct BootOptions {
     /// loop and call of the guest's code: nothing for code that waits on I/O, up to about 15% for
     /// an interpreter's inner loop (Python, a shell); `--no-preempt` turns it off.
     pub preempt: bool,
+    /// Memory shared between processes (shared_map.rs): the guest's RAM is a host memfd, whose
+    /// pages the kernel can map into processes. `--no-shared-memory` turns it off.
+    pub share_memory: bool,
 }
 
 /// Native stack a guest thread's WebAssembly may use (wasmtime's `max_wasm_stack`).
@@ -590,11 +595,16 @@ impl Machine {
         if !memory_type.is_shared {
             bail!("the kernel must import a shared memory");
         }
-        let memory = SharedMemory::new(
-            &engine,
-            wasmtime::MemoryType::shared(initial_pages as u32, KERNEL_MEMORY_MAXIMUM_PAGES as u32),
-        )
-        .context("allocating the guest's memory")?;
+        // backed (shared_map.rs) before anything is written to it: the host's object takes the
+        // memory's place, not its bytes
+        let (memory, shared_backing) =
+            crate::shared_map::kernel_memory(options.share_memory, KERNEL_MEMORY_MAXIMUM_PAGES * PAGE_SIZE, || {
+                SharedMemory::new(
+                    &engine,
+                    wasmtime::MemoryType::shared(initial_pages as u32, KERNEL_MEMORY_MAXIMUM_PAGES as u32),
+                )
+                .context("allocating the guest's memory")
+            })?;
 
         let sections = crate::module_info::custom_section(&options.kernel, ".linux.sections")?;
         let initramfs = crate::module_info::custom_section(&options.kernel, ".linux.initramfs")?;
@@ -630,6 +640,7 @@ impl Machine {
             module,
             programs: Mutex::new(HashMap::new()),
             memory,
+            shared_backing,
             preempt: options.preempt,
             requests: Mutex::new(sender),
             boot_console: Mutex::new(options.boot_console),

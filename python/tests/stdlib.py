@@ -153,7 +153,27 @@ def _():
     return f"{readline.backend} {readline._READLINE_LIBRARY_VERSION}"
 
 
-@check("mmap (copy-based)")
+def shared_for_real():
+    """Whether this host shares a file's pages (the native engine does; a browser cannot: there the
+    C library makes copies, and a second writable mapping of the same bytes is refused, ENODEV)."""
+    import errno, mmap
+    fd = os.memfd_create("probe")
+    try:
+        os.ftruncate(fd, 65536)
+        with mmap.mmap(fd, 65536) as a:
+            try:
+                b = mmap.mmap(fd, 65536)
+            except OSError as e:
+                assert e.errno == errno.ENODEV, e
+                return False
+            with b:
+                a[0:5] = b"probe"
+                return b[0:5] == b"probe"
+    finally:
+        os.close(fd)
+
+
+@check("mmap: a file, anonymous memory")
 def _():
     import mmap
     with tempfile.NamedTemporaryFile(delete=False) as f:
@@ -161,8 +181,64 @@ def _():
     with open(f.name, "r+b") as f2, mmap.mmap(f2.fileno(), 0) as m:
         assert m.find(b"world") == 6 and m.readline() == b"hello world\n" and m.find(b"world") == -1
         m[0:5] = b"HELLO"
+        if shared_for_real():
+            assert os.pread(f2.fileno(), 5, 0) == b"HELLO"   # /tmp is tmpfs: the file's own pages
     assert open(f.name, "rb").read() == b"HELLO world\n"
     os.unlink(f.name)
+    with mmap.mmap(-1, 1 << 20) as m:
+        assert m[:4] == b"\0" * 4 and len(m) == 1 << 20   # size() is fstat's: EBADF here, as on Linux
+        m[-3:] = b"end"
+        assert memoryview(m)[-3:] == b"end"
+
+
+@check("multiprocessing.shared_memory and mmap of /dev/shm: shared with another process")
+def _():
+    from multiprocessing import shared_memory
+    import mmap
+    if not shared_for_real():
+        # a host that cannot (the browser): copies, and the C library says so to a second mapping
+        block = shared_memory.SharedMemory(create=True, size=100000, track=False)
+        try:
+            child = ("from multiprocessing import shared_memory; import sys\n"
+                     "try:\n"
+                     "    shared_memory.SharedMemory(name=sys.argv[1], track=False)\n"
+                     "except OSError as e:\n"
+                     "    sys.exit(0 if e.errno == 19 else 2)\n"   # ENODEV
+                     "sys.exit(3)\n")
+            subprocess.run([sys.executable, "-c", child, block.name], check=True, timeout=120)
+            # CPython's SharedMemory unlinks the name when its mmap fails, creator or not
+            assert not os.path.exists("/dev/shm/" + block.name)
+        finally:
+            block.close()
+        return "this host makes copies: a second process's mapping refused (ENODEV)"
+    # track=False: the resource tracker is a process of its own, started by fork_exec (no fork here)
+    block = shared_memory.SharedMemory(create=True, size=100000, track=False)
+    try:
+        block.buf[:5] = b"first"
+        child = ("from multiprocessing import shared_memory; import sys\n"
+                 "b = shared_memory.SharedMemory(name=sys.argv[1], track=False)\n"
+                 "assert bytes(b.buf[:5]) == b'first'\n"
+                 "b.buf[99990:99995] = b'child'\n"
+                 "b.close()\n")
+        subprocess.run([sys.executable, "-c", child, block.name], check=True, timeout=120)
+        assert bytes(block.buf[99990:99995]) == b"child", bytes(block.buf[99990:99995])
+        name = block.name
+    finally:
+        block.close()
+        block.unlink()
+    assert not os.path.exists("/dev/shm/" + name)
+    # plain mmap of a file of /dev/shm, two processes, without any msync
+    path = "/dev/shm/stdlib-test"
+    with open(path, "w+b") as f:
+        f.truncate(65536)
+        with mmap.mmap(f.fileno(), 65536) as m:
+            child = ("import mmap, sys\n"
+                     "with open(sys.argv[1], 'r+b') as f, mmap.mmap(f.fileno(), 0) as m:\n"
+                     "    m[100:104] = b'mmap'\n")
+            subprocess.run([sys.executable, "-c", child, path], check=True, timeout=120)
+            assert m[100:104] == b"mmap"
+    os.unlink(path)
+    return f"{name}"
 
 
 @check("more of the stdlib: decimal, uuid, zipfile, dbm.sqlite3, asyncio, multiprocessing, pydoc")

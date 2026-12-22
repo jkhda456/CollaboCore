@@ -20,9 +20,8 @@ import os
 import re
 import sys
 
-# The guest has no MMU: no fork (and no swap). (Its memory mappings are copies in the process's
-# memory, userspace/patches/musl-wasm-mman.patch; shm_open and SysV shared memory are out of the
-# C library and, by inject.py's rule 9, of the libc crate too: nothing to skip.)
+# The guest has no MMU: no fork (and no swap). (Its memory mappings, shm_open and SysV shared
+# memory are in the C library, musl-wasm-mman.patch and musl-wasm-shared-map.patch: nothing to skip.)
 ABSENT_FNS = ["daemon", "fork", "forkpty", "vfork", "swapon", "swapoff"]
 ABSENT_CONSTS = ["KERN_REALROOTDEV", "VM_LAPTOP_MODE",
                  # newer than the guest's kernel headers

@@ -3,6 +3,7 @@
 class CollaboConfig {
   const CollaboConfig({
     this.cpus,
+    this.sharedMemory = true,
     this.python = true,
     this.tools = true,
     this.gui,
@@ -21,6 +22,11 @@ class CollaboConfig {
 
   /// Virtual CPUs; one host thread each. Default: min(4, host CPUs).
   final int? cpus;
+
+  /// Memory shared between the sandbox's processes (shared maps of tmpfs files and memfds,
+  /// `shm_open`, SysV shared memory). false: such a map is a copy of each process's own. On
+  /// Windows programs then start faster, about 4 ms each, which shell scripts and builds notice.
+  final bool sharedMemory;
 
   /// Boot with CPython 3.13 and pip (adds ~62 MB to what is loaded at start).
   final bool python;
@@ -76,6 +82,7 @@ class CollaboConfig {
 
   Map<String, Object?> toJson() => {
         if (cpus != null) 'cpus': cpus,
+        if (!sharedMemory) 'sharedMemory': false,
         'python': python,
         'tools': tools,
         if (gui != null) 'gui': gui!.toJson(),

@@ -28,10 +28,6 @@ it is right without them.
      Linux: caio, ...) compiles. The layout stays musl's: time_t is 8-aligned here, so the struct is
      16 bytes with tv_nsec at 8 and the 4 bytes after it trailing padding, which the kernel drops
      ("In 32-bit mode, this drops the padding", get_timespec64)
-  9. linux/mod.rs, linux_like/linux_l4re_shared.rs: no shm_open, shm_unlink, shmget, shmat, shmdt,
-     shmctl on wasm32, as the guest's C library has none (userspace/patches/musl-wasm-mman.patch:
-     memory shared between processes cannot exist there, a process being a memory of its own), so
-     that Rust code asking for them stops at compile time, as C code does, not at the link
 """
 import os
 import re
@@ -123,24 +119,6 @@ def timespec_padding(text):
     return text[:start] + body + text[end:]
 
 
-WASM_OFF = '#[cfg(not(target_arch = "wasm32"))]'
-
-
-def without_on_wasm(names, where):
-    def change(text):
-        for name in names:
-            found = list(re.finditer(r'\n([ \t]*)((?:#\[[^\n]*\]\n[ \t]*)*)pub fn ' + name + r'\(', text))
-            assert len(found) == 1, f"{where}: {len(found)} declarations of {name}, not one"
-            m = found[0]
-            if WASM_OFF in m.group(2):
-                continue
-            indent = m.group(1)
-            text = (text[:m.start()] + "\n" + indent + WASM_OFF + "\n" + indent + m.group(2) + "pub fn " + name + "("
-                    + text[m.end():])
-        return text
-    return change
-
-
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -153,9 +131,6 @@ def main():
     edit(root, "src/unix/linux_like/linux/mod.rs", pthread_alignment)
     edit(root, "src/unix/linux_like/linux/arch/generic/mod.rs", socket_options)
     edit(root, "src/unix/mod.rs", timespec_padding)
-    edit(root, "src/unix/linux_like/linux/mod.rs", without_on_wasm(["shm_open", "shm_unlink"], "linux/mod.rs"))
-    edit(root, "src/unix/linux_like/linux_l4re_shared.rs",
-         without_on_wasm(["shmget", "shmat", "shmdt", "shmctl"], "linux_l4re_shared.rs"))
 
 
 if __name__ == "__main__":

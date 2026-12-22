@@ -1,0 +1,345 @@
+wasmtime 37.0.3, Windows: memories reserved as placeholders, in pieces of 64 KiB.
+
+collaboCore shares memory between guest processes by putting pages of the guest's RAM into a
+process's memory in place of the bytes that were there (engine/src/shared_map.rs). Linux and macOS
+do that with mmap(MAP_FIXED). Windows replaces a range only where it is a placeholder
+(VirtualAlloc2 MEM_RESERVE_PLACEHOLDER, Windows 10 1803 on), and swaps only whole allocations:
+wasmtime reserves a memory with VirtualAlloc(MEM_RESERVE) and commits it as it grows, one
+allocation, so nothing in it can be swapped.
+
+SharedMemory::use_placeholders(true), which the engine calls before it makes the guest's memories,
+makes every memory reserved from then on (sys::mmap::Mmap::reserve) a placeholder, and each 64 KiB
+that make_accessible makes accessible an allocation of its own (the placeholder split, the piece
+replaced with private memory: two calls a piece, where there was one a growth). Where a view of a
+section has been put in place of the placeholders (the engine's: the guest's RAM), its pages are
+committed as before. Drop gives back every allocation in the reservation, whatever it is by then
+(pieces, placeholders, views), and panics on none. VirtualAlloc2 is looked up (GetProcAddress),
+not linked, so that the engine still starts on an older Windows; use_placeholders(true) answers
+false there, and with an allocation granularity other than 64 KiB, and nothing changes.
+
+Applied by engine/patch-crates.sh to the published package, in engine/crates (Cargo.toml's
+[patch.crates-io]).
+
+diff -ruN a/src/runtime/memory.rs b/src/runtime/memory.rs
+--- a/src/runtime/memory.rs
++++ b/src/runtime/memory.rs
+@@ -874,6 +874,16 @@
+         self.vm.byte_capacity()
+     }
+ 
++    /// Windows: whether shared memories made from now on are reserved as
++    /// placeholders, each 64 KiB made accessible an allocation of its own, so
++    /// that a piece can be swapped for a view of a section and back (VirtualAlloc2,
++    /// MapViewOfFile3). Turning it on answers false, and leaves it off, where
++    /// this Windows cannot (before Windows 10).
++    #[cfg(all(windows, feature = "std", not(miri)))]
++    pub fn use_placeholders(on: bool) -> bool {
++        vm::use_placeholders(on)
++    }
++
+     /// Return access to the available portion of the shared memory.
+     ///
+     /// The slice returned represents the region of accessible memory at the
+diff -ruN a/src/runtime/vm/sys/windows/mmap.rs b/src/runtime/vm/sys/windows/mmap.rs
+--- a/src/runtime/vm/sys/windows/mmap.rs
++++ b/src/runtime/vm/sys/windows/mmap.rs
+@@ -1,15 +1,95 @@
+ use crate::prelude::*;
+ use crate::runtime::vm::sys::vm::MemoryImageSource;
+ use crate::runtime::vm::{HostAlignedByteCount, SendSyncPtr};
++use core::ffi::c_void;
++use core::sync::atomic::{AtomicBool, Ordering};
+ use std::fs::{File, OpenOptions};
+ use std::io;
+ use std::ops::Range;
+ use std::os::windows::prelude::*;
+ use std::path::Path;
+ use std::ptr::{self, NonNull};
++use std::sync::OnceLock;
+ use windows_sys::Win32::Foundation::*;
+ use windows_sys::Win32::Storage::FileSystem::*;
+ use windows_sys::Win32::System::Memory::*;
++use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
++
++// collaboCore: memories reserved as placeholders, in pieces of 64 KiB.
++//
++// The engine (engine/src/shared_map.rs) puts views of a section (the guest's RAM) in place of
++// pieces of a shared memory, and gives a piece memory of its own back again. Windows swaps only
++// whole allocations, and only where the range is a placeholder: so with `use_placeholders(true)`
++// a memory's reservation is a placeholder, and each 64 KiB of it made accessible is an
++// allocation of its own (two calls a piece where there was one a growth). A view put there (the
++// engine's) has its pages committed as before. VirtualAlloc2 comes from Windows 10 on: it is
++// looked up, not linked, so that the engine still starts on older Windows (without placeholders).
++
++/// The allocation granularity: what a placeholder is split into, and swapped, at least.
++const PIECE: usize = 0x10000;
++
++type VirtualAlloc2Fn = unsafe extern "system" fn(
++    HANDLE,
++    *const c_void,
++    usize,
++    VIRTUAL_ALLOCATION_TYPE,
++    u32,
++    *mut MEM_EXTENDED_PARAMETER,
++    u32,
++) -> *mut c_void;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
++    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
++}
++
++static PLACEHOLDERS: AtomicBool = AtomicBool::new(false);
++
++/// `name` from kernelbase.dll, else kernel32.dll (both in every process), if this Windows has it.
++fn system_function(name: &core::ffi::CStr) -> Option<*const c_void> {
++    for dll in ["kernelbase.dll", "kernel32.dll"] {
++        let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
++        let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
++        if module.is_null() {
++            continue;
++        }
++        let function = unsafe { GetProcAddress(module, name.as_ptr().cast()) };
++        if !function.is_null() {
++            return Some(function);
++        }
++    }
++    None
++}
++
++fn virtual_alloc2() -> Option<VirtualAlloc2Fn> {
++    static FUNCTION: OnceLock<Option<VirtualAlloc2Fn>> = OnceLock::new();
++    *FUNCTION.get_or_init(|| {
++        let mut info: SYSTEM_INFO = unsafe { core::mem::zeroed() };
++        unsafe { GetSystemInfo(&mut info) };
++        if info.dwAllocationGranularity as usize != PIECE {
++            return None;
++        }
++        system_function(c"VirtualAlloc2")
++            .map(|function| unsafe { core::mem::transmute::<*const c_void, VirtualAlloc2Fn>(function) })
++    })
++}
++
++/// Whether memories reserved from now on are placeholders in pieces (see above). Turning it on
++/// answers false, and leaves it off, where this Windows cannot.
++pub fn use_placeholders(on: bool) -> bool {
++    if on && virtual_alloc2().is_none() {
++        return false;
++    }
++    PLACEHOLDERS.store(on, Ordering::SeqCst);
++    on
++}
++
++fn query(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
++    let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
++    let size = core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
++    (unsafe { VirtualQuery(at as *const c_void, &mut info, size) } == size).then_some(info)
++}
+ 
+ /// Open a file so that it can be mmap'd for executing.
+ ///
+@@ -30,6 +110,8 @@
+ pub struct Mmap {
+     memory: SendSyncPtr<[u8]>,
+     is_file: bool,
++    /// collaboCore: reserved as a placeholder, made accessible in pieces (see above).
++    pieces: bool,
+ }
+ 
+ impl Mmap {
+@@ -37,6 +119,7 @@
+         Mmap {
+             memory: crate::vm::sys::empty_mmap(),
+             is_file: false,
++            pieces: false,
+         }
+     }
+ 
+@@ -58,10 +141,36 @@
+         Ok(Self {
+             memory,
+             is_file: false,
++            pieces: false,
+         })
+     }
+ 
+     pub fn reserve(size: HostAlignedByteCount) -> Result<Self> {
++        if let Some(virtual_alloc2) = virtual_alloc2().filter(|_| PLACEHOLDERS.load(Ordering::SeqCst)) {
++            if size.byte_count() % PIECE == 0 {
++                let ptr = unsafe {
++                    virtual_alloc2(
++                        ptr::null_mut(),
++                        ptr::null(),
++                        size.byte_count(),
++                        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
++                        PAGE_NOACCESS,
++                        ptr::null_mut(),
++                        0,
++                    )
++                };
++                if ptr.is_null() {
++                    bail!(io::Error::last_os_error())
++                }
++                let memory = std::ptr::slice_from_raw_parts_mut(ptr.cast(), size.byte_count());
++                let memory = SendSyncPtr::new(NonNull::new(memory).unwrap());
++                return Ok(Self {
++                    memory,
++                    is_file: false,
++                    pieces: true,
++                });
++            }
++        }
+         let ptr = unsafe {
+             VirtualAlloc(
+                 ptr::null_mut(),
+@@ -78,6 +187,7 @@
+         Ok(Self {
+             memory,
+             is_file: false,
++            pieces: false,
+         })
+     }
+ 
+@@ -135,6 +245,7 @@
+             let ret = Self {
+                 memory,
+                 is_file: true,
++                pieces: false,
+             };
+ 
+             // Protect the entire file as PAGE_WRITECOPY to start (i.e.
+@@ -160,6 +271,10 @@
+         start: HostAlignedByteCount,
+         len: HostAlignedByteCount,
+     ) -> Result<()> {
++        if self.pieces {
++            let base = self.as_send_sync_ptr().as_ptr() as usize;
++            return unsafe { pieces_accessible(base + start.byte_count(), len.byte_count()) };
++        }
+         if unsafe {
+             VirtualAlloc(
+                 self.as_send_sync_ptr()
+@@ -265,13 +380,108 @@
+     }
+ }
+ 
++/// `[start, start + len)` of a placeholder reservation made accessible: each 64 KiB of a
++/// placeholder an allocation of its own, the pages of a view put there committed. On a failure,
++/// the pieces this made are placeholders again.
++unsafe fn pieces_accessible(start: usize, len: usize) -> Result<()> {
++    let end = start + len;
++    if start % PIECE != 0 || len % PIECE != 0 {
++        bail!("{len:#x} bytes at {start:#x}: not whole pieces of 64 KiB");
++    }
++    let virtual_alloc2 = virtual_alloc2().context("no VirtualAlloc2")?;
++    let mut made = Vec::new();
++    let result = (|| -> Result<()> {
++        let mut at = start;
++        while at < end {
++            let info = query(at).context("VirtualQuery")?;
++            let region_end = info.BaseAddress as usize + info.RegionSize;
++            let run_end = region_end.min(end);
++            if info.Type == MEM_MAPPED {
++                // a view of a section (the engine's): its pages committed, as wasmtime does
++                let committed = unsafe {
++                    VirtualAlloc(at as *const c_void, run_end - at, MEM_COMMIT, PAGE_READWRITE)
++                };
++                if committed.is_null() {
++                    bail!(io::Error::last_os_error());
++                }
++            } else if info.State == MEM_RESERVE && info.Type == MEM_PRIVATE {
++                // a placeholder, [AllocationBase, region_end): split, a piece at a time
++                let mut placeholder = info.AllocationBase as usize;
++                let mut piece = at;
++                while piece < run_end {
++                    // (a split that is the whole placeholder fails: there is nothing to split)
++                    if piece != placeholder || piece + PIECE != region_end {
++                        let split = unsafe {
++                            VirtualFree(piece as *mut c_void, PIECE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
++                        };
++                        if split == 0 {
++                            bail!(io::Error::last_os_error());
++                        }
++                    }
++                    let allocated = unsafe {
++                        virtual_alloc2(
++                            ptr::null_mut(),
++                            piece as *const c_void,
++                            PIECE,
++                            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
++                            PAGE_READWRITE,
++                            ptr::null_mut(),
++                            0,
++                        )
++                    };
++                    if allocated as usize != piece {
++                        bail!(io::Error::last_os_error());
++                    }
++                    made.push(piece);
++                    placeholder = piece + PIECE;
++                    piece += PIECE;
++                }
++            } else if info.State != MEM_COMMIT {
++                bail!("{at:#x} is neither a placeholder, nor a view, nor accessible");
++            }
++            at = run_end;
++        }
++        Ok(())
++    })();
++    if result.is_err() {
++        for piece in made {
++            unsafe { VirtualFree(piece as *mut c_void, PIECE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
++        }
++    }
++    result
++}
++
++/// A placeholder reservation given back: every allocation in it, whatever it is now (pieces,
++/// placeholders, views). From the end down: each step frees the allocation that holds the byte
++/// below the last one freed, so every address asked about is still this reservation's own (a
++/// range freed may be taken at once by another thread's allocation, which a walk upwards would
++/// then free too). Nothing panics here: what cannot be freed stays (address space only).
++unsafe fn free_pieces(start: usize, len: usize) {
++    let mut end = start + len;
++    while end > start {
++        let Some(info) = query(end - 1) else { return };
++        let base = info.AllocationBase as usize;
++        if info.State == MEM_FREE || base < start || base >= end {
++            return;
++        }
++        if info.Type == MEM_MAPPED {
++            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: info.AllocationBase }) };
++        } else {
++            unsafe { VirtualFree(info.AllocationBase, 0, MEM_RELEASE) };
++        }
++        end = base;
++    }
++}
++
+ impl Drop for Mmap {
+     fn drop(&mut self) {
+         if self.len() == 0 {
+             return;
+         }
+ 
+-        if self.is_file {
++        if self.pieces {
++            unsafe { free_pieces(self.memory.as_ptr() as *mut u8 as usize, self.len()) };
++        } else if self.is_file {
+             let r = unsafe {
+                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                     Value: self.memory.as_ptr().cast(),
+diff -ruN a/src/runtime/vm.rs b/src/runtime/vm.rs
+--- a/src/runtime/vm.rs
++++ b/src/runtime/vm.rs
+@@ -118,6 +118,9 @@
+ pub use crate::runtime::vm::store_box::*;
+ #[cfg(feature = "std")]
+ pub use crate::runtime::vm::sys::mmap::open_file_for_mmap;
++// collaboCore: placeholder reservations (sys/windows/mmap.rs)
++#[cfg(all(windows, feature = "std", not(miri)))]
++pub use crate::runtime::vm::sys::mmap::use_placeholders;
+ #[cfg(has_host_compiler_backend)]
+ pub use crate::runtime::vm::sys::unwind::UnwindRegistration;
+ pub use crate::runtime::vm::table::{Table, TableElementType};

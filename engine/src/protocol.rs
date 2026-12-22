@@ -11,7 +11,8 @@
 //! reply, exportZip, stop. Events: ready, console, network, execOutput, hostCall, permission,
 //! sshAgent, serial, vpn ({status: "connecting"/"up"/"down", detail}), exit.
 //!
-//! start.config: cpus, preempt (false: no tick interrupting programs, machine.rs), python, tools,
+//! start.config: cpus, preempt (false: no tick interrupting programs, machine.rs), sharedMemory
+//! (false: no memory shared between guest processes, shared_map.rs), python, tools,
 //! gui {settings of the display in tools.cpio}, addons {name:
 //! settings} (addons.rs), mounts, network {allow,
 //! deny, allowHostLoopback, secrets, extraAllowedHeaders, ask, skipTlsVerify, privateNetworks
@@ -242,6 +243,7 @@ impl Server {
         let config = params.get("config").cloned().unwrap_or_else(|| json!({}));
         let cpus = config.get("cpus").and_then(Value::as_u64).unwrap_or(2).clamp(1, 32) as u32;
         let preempt = config.get("preempt").and_then(Value::as_bool).unwrap_or(true);
+        let share_memory = config.get("sharedMemory").and_then(Value::as_bool).unwrap_or(true);
         let python = config.get("python").and_then(Value::as_bool).unwrap_or(true);
         let tools = config.get("tools").and_then(Value::as_bool).unwrap_or(true);
         let gui_config = match config.get("gui") {
@@ -667,6 +669,7 @@ impl Server {
             }),
             exec_log: None,
             preempt,
+            share_memory,
         })
         .context("booting the kernel")?;
 

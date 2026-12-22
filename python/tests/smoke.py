@@ -128,12 +128,14 @@ def _():
         finally:
             sys.path.remove(d)
 
-@check("no fork, no C mmap: only what the platform cannot have is missing")
+@check("no fork: only what the platform cannot have is missing")
 def _():
     assert not hasattr(os, "fork") and not hasattr(os, "vfork")
-    notes = [must_not_import(m) for m in ("_ctypes", "_posixsubprocess", "_posixshmem", "_tkinter")]
-    import mmap  # the copy-based stand-in (python/lib/mmap.py), not the C module
-    assert "mmap" not in sys.builtin_module_names and mmap.__file__.endswith((".py", ".pyc"))
+    notes = [must_not_import(m) for m in ("_ctypes", "_posixsubprocess", "_tkinter")]
+    # the C modules (since 2026-12-21), built in: python/lib/mmap.py, still in the zip, is not used
+    import mmap, _posixshmem
+    assert "mmap" in sys.builtin_module_names and not hasattr(mmap, "__file__")
+    assert "_posixshmem" in sys.builtin_module_names and hasattr(os, "memfd_create")
     return f"{len(notes)} platform-impossible modules absent"
 
 # ---- files ------------------------------------------------------------------------------------

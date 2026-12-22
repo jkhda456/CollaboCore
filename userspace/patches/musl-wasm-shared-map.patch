@@ -1,0 +1,494 @@
+Memory shared between processes for real, where the kernel can (kernel/patches/wasm-shared-map.patch):
+a shared mapping of a file kept in memory (tmpfs, /dev/shm, memfd) through a descriptor open for
+reading and writing gets the file's own pages, put into the process's memory by the host at the
+address the page arena gave out (wasm_map_shared), instead of a copy. Every process mapping the file
+sees the same bytes, atomics and futexes included, and read(2)/write(2) too; munmap gives the range
+zero memory of its own back first (wasm_unmap_shared). The kernel holds the file, so no descriptor
+is kept here (as mmap takes none on Linux: a thousand mappings must not run out of them); mremap and
+remap_file_pages ask the kernel for the file of the range (wasm_remap_shared). Any other file, a
+descriptor open only for reading, or a kernel or host without it (ENODEV, EACCES, ENOSYS,
+EOPNOTSUPP): the copy, as before. msync, mprotect and madvise have nothing to keep in step for those
+pages. shm_open (back from musl-wasm-mman.patch) is a file of /dev/shm, a tmpfs the guest's init
+mounts. SysV shared memory: shmat/shmdt here (src/ipc's are not built for wasm), the range from the
+arena or the address given, the segment's pages put there by the kernel, which counts the attach;
+such a range is not moved, grown or remapped. Test: tests/test_shared_map.py.
+
+diff --git a/arch/wasm32/bits/syscall.h.in b/arch/wasm32/bits/syscall.h.in
+--- a/arch/wasm32/bits/syscall.h.in
++++ b/arch/wasm32/bits/syscall.h.in
+@@ -336,5 +336,8 @@
+ #define __NR_wasm_sem_trywait (__NR_arch_specific_syscall + 5)
+ #define __NR_wasm_sem_unlink (__NR_arch_specific_syscall + 3)
+ #define __NR_wasm_sem_wait (__NR_arch_specific_syscall + 4)
++#define __NR_wasm_map_shared (__NR_arch_specific_syscall + 9)
++#define __NR_wasm_unmap_shared (__NR_arch_specific_syscall + 10)
++#define __NR_wasm_remap_shared (__NR_arch_specific_syscall + 11)
+ #define __NR_write 64
+ #define __NR_writev 66
+diff --git a/src/ipc/shmat.c b/src/ipc/shmat.c
+--- a/src/ipc/shmat.c
++++ b/src/ipc/shmat.c
+@@ -2,6 +2,8 @@
+ #include "syscall.h"
+ #include "ipc.h"
+ 
++/* On wasm: src/mman/wasm32/mman.c (the address comes from the page arena). */
++#ifndef __wasm__
+ #ifndef SYS_ipc
+ void *shmat(int id, const void *addr, int flag)
+ {
+@@ -15,3 +17,4 @@
+ 	return (ret > -(unsigned long)SHMLBA) ? (void *)ret : (void *)addr;
+ }
+ #endif
++#endif
+diff --git a/src/ipc/shmdt.c b/src/ipc/shmdt.c
+--- a/src/ipc/shmdt.c
++++ b/src/ipc/shmdt.c
+@@ -2,6 +2,8 @@
+ #include "syscall.h"
+ #include "ipc.h"
+ 
++/* On wasm: src/mman/wasm32/mman.c (the range goes back to the page arena). */
++#ifndef __wasm__
+ int shmdt(const void *addr)
+ {
+ #ifndef SYS_ipc
+@@ -10,3 +12,4 @@
+ 	return syscall(SYS_ipc, IPCOP_shmdt, 0, 0, 0, addr);
+ #endif
+ }
++#endif
+diff --git a/src/mman/wasm32/mman.c b/src/mman/wasm32/mman.c
+--- a/src/mman/wasm32/mman.c
++++ b/src/mman/wasm32/mman.c
+@@ -11,16 +11,30 @@
+  *    writable one writes back the 4 KiB blocks that changed (found by a checksum taken when the
+  *    block was last in step with the file) at msync, munmap, mprotect without PROT_WRITE and
+  *    madvise(MADV_DONTNEED); never past the end of the file, as the kernel does not either.
++ *  - A shared mapping of a file kept in memory (tmpfs, /dev/shm, memfd: ramfs in this kernel)
++ *    through a descriptor open for reading and writing is no copy: the kernel has the host put
++ *    the file's own pages (the page cache's) into the process's memory at the address picked here
++ *    (wasm_map_shared), so every process mapping it sees the same bytes, atomics and futexes
++ *    included, and so do read(2) and write(2). Its protection is not enforced either: the pages
++ *    are writable whatever prot says (the descriptor may write the file anyway). The kernel holds
++ *    the file, as a mapping does on Linux: no descriptor is kept here (mremap and
++ *    remap_file_pages ask the kernel for the file of the range, wasm_remap_shared). munmap gives
++ *    the range zero memory of its own back (wasm_unmap_shared) before it returns to the arena. A
++ *    fork's child gets a copy of it, not the pages. shm_open is open(2) in /dev/shm (a tmpfs).
++ *  - SysV shared memory: shmat takes the range from the arena (or the address given) and the
++ *    kernel puts the segment's pages there (ipc/shm.c); shmdt gives them back, then the range to
++ *    the arena. Such a range may be unmapped in part, or shrunk; not moved, grown nor remapped
++ *    (mremap ENOMEM, remap_file_pages EINVAL).
+  *  - What a copy cannot have is coherence: another mapping of the same bytes does not see the
+- *    changes. A shared mapping of a file open for writing therefore locks its byte range (an
++ *    changes. A shared mapping of another file open for writing therefore locks its byte range (an
+  *    open file description lock on a file of /tmp/.collabo-mmap named after the file's device
+  *    and inode): a shared writable range excludes every other such mapping of those bytes, in
+  *    this process or another, and the later mmap fails with ENODEV, as for a file system that
+  *    cannot map, the error after which programs read and write the file instead. Processes that
+- *    share memory through a file have to do it another way (shm_open and SysV shared memory are
+- *    left out of this C library for the same reason). Not seen, nor detected: a shared mapping of
+- *    a file open only for reading (it takes no lock, nor a file descriptor: the common case of
+- *    reading a file through a mapping), and write(2) to the file by others. Without /tmp (or
++ *    share memory through a file do it through one kept in memory (above). Not seen, nor
++ *    detected: a shared mapping of a file open only for reading (it takes no lock, nor a file
++ *    descriptor: the common case of reading a file through a mapping; of a file kept in memory
++ *    too, then a copy as of the mmap), and write(2) to the file by others. Without /tmp (or
+  *    without file locks) mappings go on unlocked.
+  *  - Executable memory cannot exist (WebAssembly runs no code from its memory): PROT_EXEC is
+  *    refused with EACCES, as where writable code is forbidden, so that JIT compilers fall back.
+@@ -39,6 +53,7 @@
+  */
+ #define _GNU_SOURCE
+ #include <sys/mman.h>
++#include <sys/shm.h>
+ #include <sys/stat.h>
+ #include <sys/sysmacros.h>
+ #include <errno.h>
+@@ -51,6 +66,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include "lock.h"
++#include "syscall.h"
+ 
+ #define PAGE PAGESIZE
+ #define BLOCK 4096
+@@ -82,6 +98,9 @@
+ 	struct ref *file;   /* shared mapping of a file open for writing: a duplicate, for write-back */
+ 	struct ref *lock;   /* the same mappings: the lock file, holding [off, off+len) */
+ 	uint64_t *sums;     /* with file and PROT_WRITE: per BLOCK, as last in step with the file */
++	int alias;          /* the file's own pages, put here by the kernel (which holds the file:
++	                       no file, lock or sums here) */
++	unsigned sysv;      /* with alias: a SysV attach, its number (its pieces share it) */
+ };
+ 
+ /* memory from the arena: given back at munmap (MAP_FIXED over it keeps it ours) */
+@@ -328,11 +347,34 @@
+ 	return 0;
+ }
+ 
+-/* [a, b) taken out of the mappings: changed blocks written back, locks let go. The memory stays
+- * (the caller gives it back to the arena, or maps over it). */
++/* The file's own pages over [p, p+len) (a file kept in memory, open for reading and writing):
++ * 0, or an errno. ENODEV: not here (another kind of file; a kernel, or a host, without it), and
++ * the caller makes the copy instead. */
++static int alias_file(char *p, size_t len, int fd, off_t off)
++{
++	long r;
++
++	if ((uint64_t)off / PAGE > ULONG_MAX) return ENODEV;
++	r = __syscall(SYS_wasm_map_shared, p, len, fd, (unsigned long)(off / PAGE));
++	if (r == -ENOSYS || r == -EOPNOTSUPP || r == -EACCES) return ENODEV;
++	return -r;
++}
++
++/* the kernel's pages in [a, b), if any, replaced by zero memory of the process's own: -1 if the
++ * kernel could not (the mappings then stay as they were) */
++static int unalias(char *a, char *b)
++{
++	for (struct map *m = maps; m; m = m->next)
++		if (m->alias && m->addr < b && a < m->addr + m->len)
++			return __syscall(SYS_wasm_unmap_shared, a, b - a) ? -1 : 0;
++	return 0;
++}
++
++/* [a, b) taken out of the mappings: changed blocks written back, locks let go, the kernel's pages
++ * given back. The memory stays (the caller gives it back to the arena, or maps over it). */
+ static int drop(char *a, char *b)
+ {
+-	if (cut(a, b)) return -1;
++	if (cut(a, b) || unalias(a, b)) return -1;
+ 	for (struct map **l = &maps, *m; (m = *l); ) {
+ 		if (m->addr >= a && m->addr + m->len <= b) {
+ 			write_back(m, m->addr, m->addr + m->len);   /* munmap reports no write errors */
+@@ -409,7 +451,7 @@
+ 
+ void *__mmap(void *start, size_t len, int prot, int flags, int fd, off_t off)
+ {
+-	int type = flags & MAP_TYPE, anon = !!(flags & MAP_ANONYMOUS), shared, fl = 0, cs, e;
++	int type = flags & MAP_TYPE, anon = !!(flags & MAP_ANONYMOUS), shared, fl = 0, cs, e, alias = 0;
+ 	int fixed = flags & MAP_FIXED, zeroed = 0;
+ 	struct stat st;
+ 	struct ref *file = 0, *lk = 0;
+@@ -446,43 +488,54 @@
+ 		e = ENOMEM;
+ 		goto out;
+ 	}
+-	if (shared && !anon && (fl & O_ACCMODE) == O_RDWR && !(fl & O_APPEND)) {
+-		int dfd = fcntl(fd, F_DUPFD_CLOEXEC, HIGH_FD), lfd;
+-		if (dfd < 0) dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+-		if (dfd < 0 || !(file = new_ref(dfd))) {
+-			if (dfd >= 0) close(dfd);
+-			e = dfd < 0 ? errno : ENOMEM;
++	if (fixed) {
++		p = start;
++	} else {
++		if ((p = take(len)) == MAP_FAILED) {
++			e = ENOMEM;
+ 			goto out;
+ 		}
+-		if ((lfd = open_lock(&st)) >= 0) {
++		zeroed = 1;
++	}
++	/* a file kept in memory: its own pages, shared for real; any other file: a copy, with a
++	 * duplicate of the descriptor to write it back and a lock on the range */
++	if (shared && !anon && (fl & O_ACCMODE) == O_RDWR && !(fl & O_APPEND)) {
++		e = alias_file(p, len, fd, off);
++		if (!e) {
++			alias = 1;
++		} else if (e != ENODEV) {
++			goto undo;
++		} else {
++			int dfd = fcntl(fd, F_DUPFD_CLOEXEC, HIGH_FD);
++			if (dfd < 0) dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++			if (dfd < 0 || !(file = new_ref(dfd))) {
++				if (dfd >= 0) close(dfd);
++				e = dfd < 0 ? errno : ENOMEM;
++				goto undo;
++			}
++		}
++	}
++	if (file) {
++		int lfd = open_lock(&st);
++		if (lfd >= 0) {
+ 			if (set_lock(&(struct ref){ .fd = lfd }, prot & PROT_WRITE ? F_WRLCK : F_RDLCK, off, len)) {
+ 				e = errno;
+ 				close(lfd);
+ 				if (e == EAGAIN || e == EACCES) {   /* those bytes are another mapping's */
+ 					e = ENODEV;
+-					goto out;
++					goto undo;
+ 				}
+ 				/* no file locks here: mapped without */
+ 			} else if (!(lk = new_ref(lfd))) {
+ 				close(lfd);
+ 				e = ENOMEM;
+-				goto out;
++				goto undo;
+ 			}
+ 		}
+ 	}
+-
+-	if (fixed) {
+-		p = start;
+-	} else {
+-		if ((p = take(len)) == MAP_FAILED) {
+-			e = ENOMEM;
+-			goto out;
+-		}
+-		zeroed = 1;
+-	}
+ 	if (anon) {
+ 		if (!zeroed) memset(p, 0, len);
+-	} else if (fill(p, len, fd, off, zeroed)) {
++	} else if (!alias && fill(p, len, fd, off, zeroed)) {
+ 		e = errno;
+ 		goto undo;
+ 	}
+@@ -498,6 +551,7 @@
+ 	m->off = anon ? 0 : off;
+ 	m->file = file;
+ 	m->lock = lk;
++	m->alias = alias;
+ 	if (file && prot & PROT_WRITE && take_sums(m)) {
+ 		free(m);
+ 		e = ENOMEM;
+@@ -508,6 +562,8 @@
+ 	end(cs);
+ 	return p;
+ undo:
++	/* never the kernel's pages to the arena: kept (a leak) if they cannot be given back */
++	if (alias && __syscall(SYS_wasm_unmap_shared, p, len)) goto out;
+ 	if (!fixed) give(p, p + len);
+ out:
+ 	put_ref(lk);
+@@ -546,7 +602,7 @@
+ 		if (s >= t || !m->file) continue;
+ 		if (write_back(m, s, t)) e = EIO;
+ 		if (flags & MS_SYNC && fdatasync(m->file->fd)) e = EIO;
+-		if (flags & MS_INVALIDATE) refill(m, s, t);
++		if (flags & MS_INVALIDATE && !m->alias) refill(m, s, t);
+ 	}
+ 	end(cs);
+ 	return e ? fail(e) : 0;
+@@ -571,13 +627,15 @@
+ 	/* first what may refuse: write access to a shared mapping of a file not open for writing */
+ 	for (struct map *m = maps; m; m = m->next)
+ 		if (m->addr >= a && m->addr + m->len <= b && prot & PROT_WRITE && !(m->prot & PROT_WRITE)
+-		    && m->shared && !m->anon && !m->file) {
++		    && m->shared && !m->anon && !m->file && !m->alias) {
+ 			e = EACCES;
+ 			goto out;
+ 		}
+ 	for (struct map *m = maps; m; m = m->next) {
+ 		if (m->addr < a || m->addr + m->len > b) continue;
+-		if (m->file && prot & PROT_WRITE && !(m->prot & PROT_WRITE)) {
++		if (m->alias) {
++			/* the file's pages: nothing to keep in step */
++		} else if (m->file && prot & PROT_WRITE && !(m->prot & PROT_WRITE)) {
+ 			if (m->lock && set_lock(m->lock, F_WRLCK, m->off, m->len)) {
+ 				e = EACCES;   /* those bytes are another mapping's too */
+ 				goto out;
+@@ -630,7 +688,7 @@
+ 		char *s = m->addr > a ? m->addr : a, *t = m->addr + m->len < b ? m->addr + m->len : b;
+ 		if (s >= t) continue;
+ 		if (m->anon) memset(s, 0, t - s);
+-		else if (m->file) refill(m, s, t);
++		else if (m->file && !m->alias) refill(m, s, t);   /* the kernel's pages are the file */
+ 	}
+ 	end(cs);
+ 	return 0;
+@@ -682,7 +740,7 @@
+ 			goto out;
+ 		}
+ 	}
+-	if (!m->anon && !m->file && new_len > old_len) {
++	if (!m->anon && !m->file && !m->alias && new_len > old_len) {
+ 		e = ENOMEM;   /* growing it needs the file, which only shared writable mappings keep */
+ 		goto out;
+ 	}
+@@ -692,6 +750,49 @@
+ 		goto out;
+ 	}
+ 	for (m = maps; m->addr != a; m = m->next);
++	if (m->sysv) {
++		e = ENOMEM;   /* a SysV attach stays where it is */
++		goto out;
++	}
++	if (m->alias) {
++		/* the file's pages put at the new place by the kernel, then the old place given back */
++		if (flags & MREMAP_FIXED) {
++			p = dest;
++			if (drop(p, p + new_len)) {
++				e = ENOMEM;
++				goto out;
++			}
++		} else if ((p = take(new_len)) == MAP_FAILED) {
++			e = ENOMEM;
++			goto out;
++		}
++		if (__syscall(SYS_wasm_remap_shared, p, new_len, a, (unsigned long)(m->off / PAGE))) {
++			e = ENOMEM;
++			if (!(flags & MREMAP_FIXED)) give(p, p + new_len);
++			goto out;
++		}
++		if (!(n = malloc(sizeof *n)) || __syscall(SYS_wasm_unmap_shared, a, old_len)) {
++			free(n);
++			e = ENOMEM;
++			if (!__syscall(SYS_wasm_unmap_shared, p, new_len) && !(flags & MREMAP_FIXED))
++				give(p, p + new_len);
++			goto out;
++		}
++		*n = *m;
++		n->addr = p;
++		n->len = new_len;
++		n->next = maps;
++		maps = n;
++		for (struct map **l = &maps; *l; l = &(*l)->next)
++			if (*l == m) {
++				*l = m->next;
++				break;
++			}
++		free(m);
++		give(a, a + old_len);
++		end(cs);
++		return p;
++	}
+ 	/* A part of a mapping that grows must not grow over the file range of another part (the
+ 	 * two would be one file range twice, the incoherent case; their one lock could not tell). */
+ 	if (m->lock && new_len > old_len)
+@@ -821,7 +922,20 @@
+ 		return fail(EINVAL);
+ 	cs = begin();
+ 	for (struct map *m = maps; m; m = m->next)
+-		if (m->addr <= a && a + size <= m->addr + m->len && m->shared && m->file) {
++		if (m->addr <= a && a + size <= m->addr + m->len && m->sysv) {
++			end(cs);
++			return fail(EINVAL);
++		} else if (m->addr <= a && a + size <= m->addr + m->len && m->alias) {
++			/* the kernel's pages: it maps its file again, in place */
++			int e = cut(a, a + size) ? ENOMEM : 0;
++			if (!e && __syscall(SYS_wasm_remap_shared, a, size, a, pgoff)) e = ENOMEM;
++			if (!e)
++				for (struct map *n = maps; n; n = n->next)
++					if (n->addr >= a && n->addr + n->len <= a + size)
++						n->off = (off_t)pgoff * PAGE + (n->addr - a);
++			end(cs);
++			return e ? fail(e) : 0;
++		} else if (m->addr <= a && a + size <= m->addr + m->len && m->shared && m->file) {
+ 			fd = fcntl(m->file->fd, F_DUPFD_CLOEXEC, HIGH_FD);
+ 			mprot = m->prot;
+ 			break;
+@@ -833,6 +947,105 @@
+ 	return p == MAP_FAILED ? -1 : 0;
+ }
+ 
++/* SysV shared memory: the segment's pages at a range of the arena (or the address given), put
++ * there by the kernel, which counts the attach (shm_nattch) until shmdt, munmap or exit. */
++static void *do_shmat(int id, const void *addr, int flag)
++{
++	static unsigned attaches;
++	struct shmid_ds ds;
++	struct map *m;
++	size_t len;
++	char *p = (char *)addr;
++	int cs, e = 0;
++	long r;
++
++	if (flag & SHM_EXEC) return fail_map(EACCES);   /* no code runs from memory here */
++	if (shmctl(id, IPC_STAT, &ds)) return MAP_FAILED;
++	len = ds.shm_segsz;
++	if (!len || !round_len(&len)) return fail_map(EINVAL);
++	if (p) {
++		if ((uintptr_t)p & (PAGE-1)) {
++			if (!(flag & SHM_RND)) return fail_map(EINVAL);
++			p = (char *)((uintptr_t)p & -(uintptr_t)PAGE);
++		}
++		if (!p || !below_break(p, len)) return fail_map(EINVAL);
++	}
++	cs = begin();
++	if (!p) {
++		if ((p = take(len)) == MAP_FAILED) {
++			e = ENOMEM;
++			goto out;
++		}
++	} else if (flag & SHM_REMAP) {
++		if (drop(p, p + len)) {
++			e = ENOMEM;
++			goto out;
++		}
++	} else {
++		for (m = maps; m; m = m->next)
++			if (m->addr < p + len && p < m->addr + m->len) {
++				e = EINVAL;   /* as over another mapping without SHM_REMAP */
++				goto out;
++			}
++	}
++	r = __syscall(SYS_shmat, id, p, flag & ~SHM_RND);
++	if ((unsigned long)r > -4096UL) {
++		e = -r;
++		goto undo;
++	}
++	if (!(m = calloc(1, sizeof *m))) {
++		e = ENOMEM;
++		if (__syscall(SYS_shmdt, p)) goto out;   /* still attached: kept, not given back */
++		goto undo;
++	}
++	m->addr = p;
++	m->len = len;
++	m->prot = flag & SHM_RDONLY ? PROT_READ : PROT_READ|PROT_WRITE;
++	m->shared = 1;
++	m->alias = 1;
++	if (!++attaches) attaches++;
++	m->sysv = attaches;
++	m->next = maps;
++	maps = m;
++	end(cs);
++	return p;
++undo:
++	if (!addr) give(p, p + len);
++out:
++	end(cs);
++	return fail_map(e);
++}
++
++static int do_shmdt(const void *addr)
++{
++	char *a = (char *)addr;
++	unsigned sysv = 0;
++	int cs;
++	long r;
++
++	cs = begin();
++	/* the kernel gives back every piece of the attach at a, then they go here too */
++	r = __syscall(SYS_shmdt, a);
++	if (r) {
++		end(cs);
++		return fail(-r);
++	}
++	for (struct map *m = maps; m; m = m->next)
++		if (m->addr == a && m->sysv) sysv = m->sysv;
++	for (struct map *m = maps; sysv && m; ) {
++		if (m->sysv == sysv) {
++			char *s = m->addr, *t = m->addr + m->len;
++			if (drop(s, t)) break;   /* nothing of the kernel's left there: cannot fail */
++			give(s, t);
++			m = maps;   /* the list changed */
++		} else {
++			m = m->next;
++		}
++	}
++	end(cs);
++	return 0;
++}
++
+ /* weak: a program with mappings of its own (an emulation linked into it) keeps its names */
+ weak_alias(__mmap, mmap);
+ weak_alias(__munmap, munmap);
+@@ -848,3 +1061,5 @@
+ weak_alias(do_posix_madvise, posix_madvise);
+ weak_alias(do_mlock2, mlock2);
+ weak_alias(do_remap_file_pages, remap_file_pages);
++weak_alias(do_shmat, shmat);
++weak_alias(do_shmdt, shmdt);
