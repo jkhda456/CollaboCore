@@ -25,6 +25,8 @@ RG_COMMIT=e89fff89ac9af12e8d4ce9d5fd07beb408ca730f   # tag 15.2.0
 
 [[ -f "$U/sysroot/lib/crt1.o" ]] || { echo "missing userspace/sysroot; run: ./build.sh userspace" >&2; exit 1; }
 bash "$ROOT/python/build-rust-toolchain.sh" >/dev/null
+# shellcheck source=../python/rust-guest.sh
+source "$ROOT/python/rust-guest.sh"   # guest_target_std
 
 export RUSTUP_HOME="$ROOT/.tools/rustup" CARGO_HOME="$ROOT/.tools/cargo"
 export PATH="$CARGO_HOME/bin:$PATH"
@@ -54,6 +56,7 @@ exec "$U/bin/wasm-cc" "\$@"
 SH
 chmod +x "$B/wasm-cc-rust"
 # The lock file may name a newer libc than the fork; resolve libc to the fork so the patch takes.
+guest_target_std "$B/target"   # crates built against an older std: E0463 "can't find crate"
 LIBC_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$R/libc/Cargo.toml" | head -1)"
 cargo +"$NIGHTLY" update --manifest-path "$SRC/Cargo.toml" --config "patch.crates-io.libc.path=\"$R/libc\"" \
   -p libc --precise "$LIBC_VERSION" > "$LOG" 2>&1 || true

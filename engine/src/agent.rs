@@ -130,6 +130,50 @@ pub fn run(
     }
 }
 
+/// A command whose stdin is written bit by bit (its output is not kept): `cat > FILE`, for output
+/// saved in the guest as it comes. Dropping it unfinished ends the command.
+pub struct Feed(VsockStream);
+
+impl Feed {
+    /// Starts `command` (its `stdin` is not used).
+    pub fn start(stream: VsockStream, command: &Command) -> Result<Feed> {
+        for argument in &command.argv {
+            stream.write_all(&frame(b'A', argument.as_bytes()))?;
+        }
+        stream.write_all(&frame(b'S', &[]))?;
+        Ok(Feed(stream))
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        for chunk in bytes.chunks(32 * 1024) {
+            self.0.write_all(&frame(b'I', chunk))?;
+        }
+        Ok(())
+    }
+
+    /// Ends its stdin and waits for it; an error when it failed.
+    pub fn finish(self) -> Result<()> {
+        // (one that ended early closed the connection: how it ended says more)
+        let _ = self.0.write_all(&frame(b'I', &[]));
+        self.0.set_deadline(Some(Instant::now() + Duration::from_secs(30)));
+        let mut said = Vec::new();
+        loop {
+            let header = self.0.read_exact(5)?;
+            if header.len() < 5 {
+                bail!("the guest agent closed the connection before the command ended");
+            }
+            let payload = self.0.read_exact(u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize)?;
+            match header[0] {
+                b'X' if payload == [0; 4] => return Ok(()),
+                b'X' if said.is_empty() => bail!("the command failed"),
+                b'X' => bail!("{}", String::from_utf8_lossy(&said).trim()),
+                b'F' => bail!("{}", String::from_utf8_lossy(&payload)),
+                _ => said.extend_from_slice(&payload[..payload.len().min(4096usize.saturating_sub(said.len()))]),
+            }
+        }
+    }
+}
+
 /// Sets the guest console's window size (the kernel then signals SIGWINCH to the program in
 /// front): the virtio console's size is fixed at boot, the tty's is not.
 pub fn resize_console(vsock: &crate::vsock::Vsock, columns: u16, rows: u16) -> Result<()> {

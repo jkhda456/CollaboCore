@@ -1,6 +1,7 @@
 //! collaboCore engine: runs the sandbox's WebAssembly Linux kernel natively (no browser, no
 //! Node.js). The command line is `USAGE` below (`collabo-core-engine --help`); `--stdio` is the
-//! control protocol the Flutter/Dart package speaks (protocol.rs).
+//! control protocol the Flutter/Dart package speaks (protocol.rs); `--mcp` serves the sandbox to an
+//! MCP client (mcp.rs).
 mod addons;
 mod agent;
 mod compiled_image;
@@ -17,8 +18,10 @@ mod image_fs;
 mod intercept;
 mod log;
 mod machine;
+mod mcp;
 mod protocol;
 mod serial;
+mod share_dir;
 mod shared_map;
 mod sshagent;
 mod module_info;
@@ -49,6 +52,10 @@ Usage:
                                                  its exit status (125: it could not be run)
   collabo-core-engine --stdio [IMAGES]           the control protocol on stdin/stdout, for an app
                                                  (the app describes the sandbox in `start`)
+  collabo-core-engine --mcp [OPTIONS]            an MCP server on stdin/stdout, for an MCP client
+                                                 (Claude Code, an IDE, ...) to start: its model
+                                                 runs commands and reads, writes and edits files
+                                                 in the guest, in the sandbox the options describe
   collabo-core-engine compile [--no-preempt] IMAGE...
                                                  compile the programs in cpio images (an add-on's)
                                                  ahead, into the image files themselves: a
@@ -75,7 +82,12 @@ Machine:
                             between guest processes (tmpfs/memfd maps fall back to copies).
                             On Windows programs then start faster (about 4 ms each)
   --mount HOST:GUEST[:ro]   share a host folder at an absolute guest path (repeatable)
-  --cwd PATH                the guest directory to run the command in (exec)
+  --allow-outside-links     symbolic links the guest makes in a shared folder that lead out of it
+                            (/etc/passwd, ../../x) become real links of the host's, which its
+                            programs may follow. By default they are links to the guest only,
+                            small files to the host
+  --cwd PATH                the guest directory to run the command in (exec), or the commands
+                            (--mcp; default: the first --mount's, else /)
   --arg TEXT                an extra kernel command line argument (repeatable; a bare word
                             that is not an option counts as one too)
 
@@ -199,6 +211,9 @@ Examples (in a runtime folder):
       --mount \"$PWD:/work\"
   bin/collabo-core-engine exec --kernel app/images/vmlinux.wasm \\
       --initramfs app/images/initramfs.cpio --no-network -- uname -a
+  claude mcp add sandbox -- \"$PWD/bin/collabo-core-engine\" --mcp \\
+      --kernel \"$PWD/app/images/vmlinux.wasm\" --initramfs \"$PWD/app/images/initramfs.cpio\" \\
+      --mount \"$HOME/project:/work\"     (or, with launcher.conf's options: launcher --mcp)
   manifest.json's `entry` holds the arguments an app starts it with, before --stdio.
 ";
 
@@ -310,7 +325,17 @@ fn parse_mount(spec: &str, index: usize) -> Result<fs::Share> {
         host_path: body[..cut].into(),
         guest_path,
         read_only,
+        outside_links: false,
     })
+}
+
+/// A shared folder as a person knows it: absolute, links resolved, without Windows' `\\\\?\\`.
+fn host_path(path: &std::path::Path) -> String {
+    let full = path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).display().to_string();
+    match full.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => rest.to_string(),
+        _ => full,
+    }
 }
 
 /// This process's terminal in raw mode while the guest's console owns it; restored on exit.
@@ -626,6 +651,30 @@ fn writer(to_stderr: bool) -> Box<dyn FnMut(&[u8]) + Send> {
     })
 }
 
+/// The end of the guest's console output, kept instead of shown: an MCP client logs all of stderr,
+/// and wants it only when the machine fails.
+#[derive(Clone, Default)]
+struct KeptConsole(Arc<Mutex<std::collections::VecDeque<u8>>>);
+
+impl KeptConsole {
+    const LIMIT: usize = 16 * 1024;
+
+    fn writer(&self) -> Box<dyn FnMut(&[u8]) + Send> {
+        let kept = self.0.clone();
+        Box::new(move |bytes: &[u8]| {
+            let mut kept = kept.lock().unwrap();
+            kept.extend(bytes);
+            let extra = kept.len().saturating_sub(KeptConsole::LIMIT);
+            kept.drain(..extra);
+        })
+    }
+
+    fn say(&self) {
+        let kept: Vec<u8> = self.0.lock().unwrap().iter().copied().collect();
+        eprintln!("[collabo-core] the end of the guest's console:\n{}", String::from_utf8_lossy(&kept));
+    }
+}
+
 fn main() -> Result<()> {
     let mut kernel_path = None;
     let mut initramfs_paths: Vec<String> = Vec::new();
@@ -635,6 +684,7 @@ fn main() -> Result<()> {
     let mut cwd = None;
     let mut exec = false;
     let mut stdio = false;
+    let mut mcp = false;
     let mut python_image: Option<String> = None;
     let mut tools_image: Option<String> = None;
     let mut addon_dir: Option<String> = None;
@@ -655,6 +705,7 @@ fn main() -> Result<()> {
     let mut raw = true;
     let mut preempt = true;
     let mut share_memory = true;
+    let mut outside_links = false;
     let mut serial_devices: Vec<String> = Vec::new();
     let mut vpn_file: Option<String> = None;
     let mut vpn_dns: Vec<std::net::IpAddr> = Vec::new();
@@ -683,6 +734,7 @@ fn main() -> Result<()> {
         match argument.as_str() {
             "exec" => exec = true,
             "--stdio" => stdio = true,
+            "--mcp" => mcp = true,
             "--python-image" => python_image = argv.next(),
             "--tools-image" => tools_image = argv.next(),
             "--addon-dir" => addon_dir = argv.next(),
@@ -746,6 +798,7 @@ fn main() -> Result<()> {
             "--no-raw" => raw = false,
             "--no-preempt" => preempt = false,
             "--no-shared-memory" => share_memory = false,
+            "--allow-outside-links" => outside_links = true,
             "--serial" => serial_devices.push(argv.next().context("--serial needs a device (a path, a glob, usb:VID:PID[:SERIAL], or '*')")?),
             "--vpn" => vpn_file = Some(argv.next().context("--vpn needs a configuration file (wg0.conf)")?),
             "--vpn-user" => vpn_user = Some(argv.next().context("--vpn-user needs a user name")?),
@@ -763,6 +816,9 @@ fn main() -> Result<()> {
             }
             other => args.push(other.to_string()),
         }
+    }
+    if mcp && (exec || stdio || !command.is_empty()) {
+        anyhow::bail!("--mcp goes with neither exec nor --stdio, and takes its commands from the MCP client");
     }
     if exec && command.is_empty() {
         anyhow::bail!("exec needs a command after --");
@@ -811,9 +867,14 @@ fn main() -> Result<()> {
     policy.addon_headers = addons.headers;
     policy.addon_secrets = addons.secrets;
 
-    // The guest's own output stays out of the command's stdout, which belongs to the command.
+    // The guest's own output stays out of stdout, which belongs to the command (or to MCP).
     let console_to_stderr = exec;
-    if exec {
+    let kept_console = mcp.then(KeptConsole::default);
+    let console_writer = || match &kept_console {
+        Some(kept) => kept.writer(),
+        None => writer(console_to_stderr),
+    };
+    if exec || mcp {
         args.push("collabo.agent=1".into());
         args.push("collabo.quiet=1".into());
     }
@@ -828,6 +889,16 @@ fn main() -> Result<()> {
     if policy.skip_tls_verify {
         eprintln!("collabo-core: --skip-tls-verify: https certificates are not checked (for development only)");
     }
+
+    // What the MCP client's model is told of the machine.
+    let about = mcp.then(|| mcp::About {
+        cwd: cwd.clone().or_else(|| mounts.first().map(|share| share.guest_path.clone())),
+        mounts: mounts.iter().map(|share| (host_path(&share.host_path), share.guest_path.clone(), share.read_only)).collect(),
+        network: network.then(|| policy.in_words()),
+        python: python_image.is_some(),
+        tools: tools_image.is_some(),
+        addons: addons.names.clone(),
+    });
 
     // Each log goes where its own option says, else to --log-file; one place is opened once, so
     // two logs in one file share its size limit.
@@ -868,7 +939,7 @@ fn main() -> Result<()> {
             });
             let vpn = vpn::Vpn::start(settings, Some(observer))?;
             match vpn.wait_up(Duration::from_secs(10)) {
-                (vpn::Status::Up, detail) if !exec => eprintln!("collabo-core: VPN {}: up, {detail}", vpn.describe()),
+                (vpn::Status::Up, detail) if !exec && !mcp => eprintln!("collabo-core: VPN {}: up, {detail}", vpn.describe()),
                 (vpn::Status::Up, _) => {}
                 (status, detail) => eprintln!(
                     "collabo-core: VPN {}: {} ({detail}); the guest's network waits for it, and goes nowhere else",
@@ -923,7 +994,7 @@ fn main() -> Result<()> {
     )?;
     // The guest's shell gets this terminal, raw and at its size (not for one command: its
     // output is this process's output, and Ctrl-C ends it).
-    let raw = raw && !exec && host_tty::enter();
+    let raw = raw && !exec && !mcp && host_tty::enter();
     let (columns, rows) = if raw { host_tty::size().unwrap_or((100, 30)) } else { (100, 30) };
     if raw {
         // Which terminal program this is (macOS sets TERM_PROGRAM: Apple_Terminal, iTerm.app),
@@ -950,7 +1021,7 @@ fn main() -> Result<()> {
             }
         });
     }
-    let console = console::Console::new(columns, rows, writer(console_to_stderr));
+    let console = console::Console::new(columns, rows, console_writer());
     let mut devices: Vec<Box<dyn virtio::Device>> = vec![Box::new(console), vsock.device()];
 
     // The guest's own sockets, through a NIC whose gateway is this process.
@@ -971,7 +1042,7 @@ fn main() -> Result<()> {
         // The guest's /etc/rc mounts what the kernel command line names.
         let option = if share.read_only { ":ro" } else { "" };
         args.push(format!("collabo.mount={}:{}{option}", share.tag, share.guest_path));
-        devices.push(Box::new(fs::FsDevice::new(share)?));
+        devices.push(Box::new(fs::FsDevice::new(fs::Share { outside_links, ..share })?));
     }
     // /init lays the images over the initramfs.
     if let Some(images) = images {
@@ -985,48 +1056,66 @@ fn main() -> Result<()> {
         args,
         cpus,
         initcpio,
-        boot_console: writer(console_to_stderr),
+        boot_console: console_writer(),
         exec_log,
         preempt,
         share_memory,
     })
     .context("booting the kernel")?;
 
-    // Whatever is typed here goes to the guest's console.
+    // Whatever is typed here goes to the guest's console (or it is the MCP client's).
     let input = machine.console_input();
-    std::thread::spawn(move || {
-        let mut stdin = host_tty::input();
-        let mut buffer = [0u8; 1024];
-        // Ctrl-] then q leaves; Ctrl-] then anything else sends both on.
-        let mut escaped = false;
-        while let Ok(read) = stdin.read(&mut buffer) {
-            if read == 0 {
-                break;
-            }
-            let mut bytes = Vec::with_capacity(read + 1);
-            let typed = if raw { plain_ctrl_bracket(&buffer[..read]) } else { std::borrow::Cow::Borrowed(&buffer[..read]) };
-            for &byte in typed.iter() {
-                match (raw, escaped, byte) {
-                    (true, false, 0x1d) => escaped = true,
-                    (true, true, b'q' | b'Q' | b'.') => {
-                        eprint!("\r\n[collabo-core] left the guest\r\n");
-                        exit(0);
+    if !mcp {
+        std::thread::spawn(move || {
+            let mut stdin = host_tty::input();
+            let mut buffer = [0u8; 1024];
+            // Ctrl-] then q leaves; Ctrl-] then anything else sends both on.
+            let mut escaped = false;
+            while let Ok(read) = stdin.read(&mut buffer) {
+                if read == 0 {
+                    break;
+                }
+                let mut bytes = Vec::with_capacity(read + 1);
+                let typed = if raw { plain_ctrl_bracket(&buffer[..read]) } else { std::borrow::Cow::Borrowed(&buffer[..read]) };
+                for &byte in typed.iter() {
+                    match (raw, escaped, byte) {
+                        (true, false, 0x1d) => escaped = true,
+                        (true, true, b'q' | b'Q' | b'.') => {
+                            eprint!("\r\n[collabo-core] left the guest\r\n");
+                            exit(0);
+                        }
+                        (true, true, other) => {
+                            escaped = false;
+                            bytes.extend_from_slice(&[0x1d, other]);
+                        }
+                        _ => bytes.push(byte),
                     }
-                    (true, true, other) => {
-                        escaped = false;
-                        bytes.extend_from_slice(&[0x1d, other]);
-                    }
-                    _ => bytes.push(byte),
+                }
+                if !bytes.is_empty() && input.send(bytes).is_err() {
+                    break;
                 }
             }
-            if !bytes.is_empty() && input.send(bytes).is_err() {
-                break;
-            }
-        }
-    });
+        });
+    }
 
     // One command: run it on a thread of its own, then stop the machine.
     let result: Arc<Mutex<Option<Result<(agent::Exit, bool)>>>> = Arc::new(Mutex::new(None));
+    // MCP: answer the client until it closes stdin, then stop the machine.
+    let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = about.map(|about| {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            eprintln!("collabo-core: --mcp: waiting for an MCP client's messages on stdin (Ctrl-C ends it)");
+        }
+        let server = mcp::Server::new(vsock.clone(), about, run_log.clone());
+        let (stopper, left, serving) = (machine.stopper(), left.clone(), server.clone());
+        std::thread::spawn(move || {
+            serving.serve(std::io::stdin().lock());
+            left.store(true, std::sync::atomic::Ordering::SeqCst);
+            stopper.stop();
+        });
+        server
+    });
     if exec {
         let (vsock, stopper, result) = (vsock.clone(), machine.stopper(), result.clone());
         let command = agent::Command { argv: command, env: Vec::new(), cwd, stdin: Vec::new() };
@@ -1052,7 +1141,23 @@ fn main() -> Result<()> {
         });
     }
 
-    let termination = machine.run()?;
+    let termination = machine.run();
+    if let Some(kept) = kept_console.filter(|_| !matches!(termination, Ok(machine::Termination::Clean | machine::Termination::PowerOff))) {
+        kept.say();
+    }
+    let termination = termination?;
+    if let Some(server) = server {
+        if left.load(std::sync::atomic::Ordering::SeqCst) {
+            exit(0);
+        }
+        let why = match termination {
+            machine::Termination::Panic => "the sandbox's kernel panicked; the server has stopped",
+            _ => "the sandbox was shut down; the server has stopped",
+        };
+        server.machine_stopped(why);
+        eprintln!("collabo-core: --mcp: {why}");
+        exit((termination == machine::Termination::Panic) as i32);
+    }
     let outcome = result.lock().unwrap().take();
     match outcome {
         Some(Ok((status, _))) => exit(status.status()),

@@ -1,18 +1,17 @@
 //! Writes a "stored" zip archive (method 0, no compression), the same container as
 //! `host/zip.js`: UTF-8 names, the Unix mode in the external attributes and an exact mtime in
 //! the "UT" extra field. No compression, no encryption, no zip64 (4 GiB / 65535 entries).
-use std::io::{Seek, Write};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, Write};
+use std::path::Path;
 
 use anyhow::{bail, Result};
+
+use crate::share_dir::{Dir, Open, S_IFDIR, S_IFLNK, S_IFREG};
 
 const SIG_LOCAL: u32 = 0x04034b50;
 const SIG_CENTRAL: u32 = 0x02014b50;
 const SIG_END: u32 = 0x06054b50;
 const UNIX: u16 = 3;
-const S_IFDIR: u32 = 0o040000;
-const S_IFREG: u32 = 0o100000;
-const S_IFLNK: u32 = 0o120000;
 
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -96,36 +95,30 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-/// Collects a host folder, in a stable order, as archive entries.
-fn collect(root: &Path, directory: &Path, entries: &mut Vec<Entry>) -> Result<()> {
-    let mut names: Vec<PathBuf> = std::fs::read_dir(directory)?.map(|entry| Ok(entry?.path())).collect::<Result<_>>()?;
+/// Collects a host folder, in a stable order, as archive entries. The guest may be changing it
+/// meanwhile: it goes by handles, never through a link (share_dir.rs).
+fn collect(directory: &Dir, prefix: &str, entries: &mut Vec<Entry>) -> Result<()> {
+    let mut names = directory.names()?;
     names.sort();
-    for full in names {
-        let metadata = std::fs::symlink_metadata(&full)?;
-        let relative = full.strip_prefix(root).unwrap_or(&full);
-        let path = relative.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-        let mtime = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|since| since.as_secs())
-            .unwrap_or(0);
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::MetadataExt;
-            metadata.mode() & 0o7777
+    for name in names {
+        let stat = directory.stat(&name)?;
+        let path = format!("{prefix}{}", name.to_string_lossy());
+        let mtime = stat.mtime.0;
+        let mode = match cfg!(unix) {
+            true => stat.mode & 0o7777,
+            false if stat.is_dir() => 0o755,
+            false => 0o644,
         };
-        #[cfg(not(unix))]
-        let mode = if metadata.is_dir() { 0o755 } else { 0o644 };
-
-        if metadata.is_symlink() {
-            let target = std::fs::read_link(&full)?;
-            entries.push(Entry { path, kind: Kind::Symlink(target.to_string_lossy().into_owned().into_bytes()), mode, mtime });
-        } else if metadata.is_dir() {
-            entries.push(Entry { path: format!("{path}/"), kind: Kind::Directory, mode, mtime });
-            collect(root, &full, entries)?;
-        } else if metadata.is_file() {
-            entries.push(Entry { path, kind: Kind::File(std::fs::read(&full)?), mode, mtime });
+        if stat.is_symlink() {
+            entries.push(Entry { path, kind: Kind::Symlink(directory.read_link(&name)?.into_bytes()), mode, mtime });
+        } else if stat.is_dir() {
+            let path = format!("{path}/");
+            entries.push(Entry { path: path.clone(), kind: Kind::Directory, mode, mtime });
+            collect(&directory.walk(&[&name])?, &path, entries)?;
+        } else if stat.is_file() {
+            let mut bytes = Vec::new();
+            directory.open(&name, &Open { read: true, ..Default::default() })?.read_to_end(&mut bytes)?;
+            entries.push(Entry { path, kind: Kind::File(bytes), mode, mtime });
         }
     }
     Ok(())
@@ -134,7 +127,7 @@ fn collect(root: &Path, directory: &Path, entries: &mut Vec<Entry>) -> Result<()
 /// Writes `directory` into `out_file` as a stored zip. Returns (entries, bytes).
 pub fn write_folder(directory: &Path, out_file: &Path) -> Result<(usize, u64)> {
     let mut entries = Vec::new();
-    collect(directory, directory, &mut entries)?;
+    collect(&Dir::open_root(directory)?, "", &mut entries)?;
     if entries.len() > 0xffff {
         bail!("{} entries is more than a zip without zip64 can hold", entries.len());
     }

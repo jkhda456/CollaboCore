@@ -4,6 +4,7 @@ class CollaboConfig {
   const CollaboConfig({
     this.cpus,
     this.sharedMemory = true,
+    this.allowOutsideLinks = false,
     this.python = true,
     this.tools = true,
     this.gui,
@@ -27,6 +28,11 @@ class CollaboConfig {
   /// `shm_open`, SysV shared memory). false: such a map is a copy of each process's own. On
   /// Windows programs then start faster, about 4 ms each, which shell scripts and builds notice.
   final bool sharedMemory;
+
+  /// Symbolic links the sandbox makes in a mount that lead out of it (`/etc/passwd`, `../../x`)
+  /// become real links of the host's, which its programs may follow. false: they are links to the
+  /// sandbox only, and small files to the host.
+  final bool allowOutsideLinks;
 
   /// Boot with CPython 3.13 and pip (adds ~62 MB to what is loaded at start).
   final bool python;
@@ -83,6 +89,7 @@ class CollaboConfig {
   Map<String, Object?> toJson() => {
         if (cpus != null) 'cpus': cpus,
         if (!sharedMemory) 'sharedMemory': false,
+        if (allowOutsideLinks) 'allowOutsideLinks': true,
         'python': python,
         'tools': tools,
         if (gui != null) 'gui': gui!.toJson(),

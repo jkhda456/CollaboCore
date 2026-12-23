@@ -73,7 +73,7 @@ const VALUE_KEYS: &[&str] = &[
 ];
 /// Engine options that are flags.
 const FLAG_KEYS: &[&str] =
-    &["no-network", "allow-loopback", "skip-tls-verify", "log-requests", "no-raw", "no-preempt", "no-shared-memory"];
+    &["no-network", "allow-loopback", "skip-tls-verify", "log-requests", "no-raw", "no-preempt", "no-shared-memory", "allow-outside-links"];
 /// The keys whose value is a host path, relative to the runtime folder.
 const PATH_KEYS: &[&str] =
     &["kernel", "initramfs", "python-image", "tools-image", "addon-dir", "log-network", "log-exec", "log-file", "vpn", "mcpb"];
@@ -91,6 +91,10 @@ Usage:
   launcher --dry-run                      print the engine command line instead (secrets hidden)
   launcher --config FILE                  read FILE instead of launcher.conf (with --dry-run too;
                                           both go before the engine options)
+  launcher --mcp                          an MCP server on stdin/stdout whose tools work in this
+                                          sandbox, for an MCP client to start (launcher.conf's
+                                          `command` is not run); e.g. in Claude Code:
+                                          claude mcp add sandbox -- /path/to/launcher --mcp
   launcher --addons [list]                the add-ons in the add-on repository (and which are here)
   launcher --addons get [--compile] NAME...
                                           download those add-ons (always the latest) into this runtime;
@@ -128,7 +132,7 @@ Usage:
 launcher.conf (beside this program): `key = value` per line, `#` for comments.
   <option> = VALUE    an engine option without its dashes, e.g. mount = work:/work (repeatable)
   <flag> = yes|no     no-network, allow-loopback, skip-tls-verify, log-requests, no-raw, no-preempt,
-                      no-shared-memory
+                      no-shared-memory, allow-outside-links
   python = off        leave out the CPython overlay; tools = off: curl, ssh, git
   command = CMD...    run one command in the guest instead of the shell
   bin = DIR           the folder collabo-core-engine is in (default: bin beside this program)
@@ -352,12 +356,13 @@ fn entry_args(manifest: &str, python: bool, tools: bool, app: Option<&Path>) -> 
 }
 
 /// The engine's arguments: the manifest's, launcher.conf's, then the launcher's own. Arguments
-/// with a `--` bring their own command; otherwise launcher.conf's `command` runs, through exec.
+/// with a `--` bring their own command, and `--mcp` takes them from its client; otherwise
+/// launcher.conf's `command` runs, through exec.
 fn engine_args(entry: Vec<String>, conf: &Conf, extra: &[String]) -> Vec<String> {
     let mut args = entry;
     args.extend(conf.args.iter().cloned());
     args.extend(extra.iter().cloned());
-    if !conf.command.is_empty() && !extra.iter().any(|a| a == "--") {
+    if !conf.command.is_empty() && !extra.iter().any(|a| a == "--" || a == "--mcp") {
         if !args.iter().any(|a| a == "exec") {
             args.insert(0, "exec".into());
         }
@@ -687,6 +692,14 @@ mod tests {
     }
 
     #[test]
+    fn mcp_takes_the_place_of_the_command() {
+        let conf = parse_conf("command = ls -l\n", Path::new("/rt"), &env).unwrap();
+        let args = |extra: &[&str]| engine_args(vec!["--kernel".into(), "k".into()], &conf, &extra.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert_eq!(args(&["--mcp"]), ["--kernel", "k", "--mcp"]);
+        assert_eq!(args(&[]), ["exec", "--kernel", "k", "--", "ls", "-l"]);
+    }
+
+    #[test]
     fn the_wizard_shows_by_itself_unless_the_conf_says_no() {
         let base = Path::new("/rt");
         let none = parse_conf("", base, &env).unwrap();
@@ -823,7 +836,7 @@ mod tests {
         for line in include_str!("../main.rs").lines().map(str::trim) {
             let Some(rest) = line.strip_prefix("\"--").filter(|_| line.contains("\" => ")) else { continue };
             let option = &rest[..rest.find('"').unwrap()];
-            if option.is_empty() || option == "stdio" {
+            if option.is_empty() || ["stdio", "mcp"].contains(&option) {
                 continue;
             }
             let takes_value = line.contains("argv.next()") || line.ends_with("=> {");

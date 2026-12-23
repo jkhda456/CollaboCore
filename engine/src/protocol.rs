@@ -12,7 +12,8 @@
 //! sshAgent, serial, vpn ({status: "connecting"/"up"/"down", detail}), exit.
 //!
 //! start.config: cpus, preempt (false: no tick interrupting programs, machine.rs), sharedMemory
-//! (false: no memory shared between guest processes, shared_map.rs), python, tools,
+//! (false: no memory shared between guest processes, shared_map.rs), allowOutsideLinks (true: links
+//! the guest makes in a mount that lead out of it are real links of the host's, fs.rs), python, tools,
 //! gui {settings of the display in tools.cpio}, addons {name:
 //! settings} (addons.rs), mounts, network {allow,
 //! deny, allowHostLoopback, secrets, extraAllowedHeaders, ask, skipTlsVerify, privateNetworks
@@ -39,7 +40,7 @@ use crate::{addons, agent, console, egress, fs, hostfn, http, image_fs, intercep
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -244,6 +245,7 @@ impl Server {
         let cpus = config.get("cpus").and_then(Value::as_u64).unwrap_or(2).clamp(1, 32) as u32;
         let preempt = config.get("preempt").and_then(Value::as_bool).unwrap_or(true);
         let share_memory = config.get("sharedMemory").and_then(Value::as_bool).unwrap_or(true);
+        let outside_links = config.get("allowOutsideLinks").and_then(Value::as_bool).unwrap_or(false);
         let python = config.get("python").and_then(Value::as_bool).unwrap_or(true);
         let tools = config.get("tools").and_then(Value::as_bool).unwrap_or(true);
         let gui_config = match config.get("gui") {
@@ -614,6 +616,7 @@ impl Server {
                 host_path: mount.host_path.clone(),
                 guest_path: mount.guest_path.clone(),
                 read_only: mount.read_only,
+                outside_links,
             })?));
         }
 

@@ -391,6 +391,29 @@ impl Policy {
         })
     }
 
+    /// What it lets out, for a model that works in the guest (mcp.rs): the rules, and no secret,
+    /// only the hosts the engine adds one for.
+    pub fn in_words(&self) -> String {
+        let mut words = match self.allow.iter().any(|rule| rule == "*") {
+            true => "any host".to_string(),
+            false if self.allow.is_empty() => "no host".to_string(),
+            false => format!("only {}", self.allow.join(", ")),
+        };
+        if !self.deny.is_empty() {
+            words += &format!("; never {}", self.deny.join(", "));
+        }
+        words += match self.private_networks {
+            PrivateNetworks::Allow => "",
+            PrivateNetworks::Deny => "; no private networks",
+            PrivateNetworks::Only => "; private networks only",
+        };
+        words += match self.allow_loopback {
+            true => "; the host itself too (localhost through hfetch, 192.0.2.1 for sockets)",
+            false => "; not the host itself",
+        };
+        words
+    }
+
     /// Neither list names this host (and it is not this computer): what `ask` asks about.
     pub fn unlisted(&self, host: &str) -> bool {
         !is_loopback(host)

@@ -282,6 +282,6 @@ mod tests {
         let lines: Vec<&str> = added.lines().collect();
         let at = lines.iter().position(|l| *l == "mount = src:/work").unwrap();
         assert_eq!(lines[at + 1], "");
-        assert!(lines[at - 1].starts_with("# tools"), "{}", lines[at - 1]);
+        assert!(lines[at - 1].starts_with("# arg = quiet"), "{}", lines[at - 1]);
     }
 }

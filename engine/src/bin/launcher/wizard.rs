@@ -71,6 +71,8 @@ struct Found {
     work: Option<String>,
     python: bool,
     tools: bool,
+    /// `arg = quiet`, the kernel's own option: no boot messages of its.
+    quiet: bool,
     /// launcher-wizard
     wizard: bool,
 }
@@ -120,6 +122,7 @@ fn read(text: &str) -> Found {
         work: None,
         python: true,
         tools: true,
+        quiet: false,
         wizard: true,
     };
     let mut put_away = AgentConf::default();
@@ -152,6 +155,7 @@ fn read(text: &str) -> Found {
             }
             "python" => found.python = flag(true),
             "tools" => found.tools = flag(true),
+            "arg" if value == "quiet" => found.quiet = true,
             "launcher-wizard" => found.wizard = flag(true),
             _ => {}
         }
@@ -309,6 +313,7 @@ enum Field {
     Work,
     Python,
     Tools,
+    KernelLog,
     Show,
     Button(Action),
 }
@@ -535,6 +540,7 @@ struct Wizard<'a> {
     work: String,
     python: bool,
     tools: bool,
+    kernel_log: bool,
     show: bool,
     focus: Field,
     scroll: usize,
@@ -625,6 +631,7 @@ impl<'a> Wizard<'a> {
             work: found.work.clone().unwrap_or_default(),
             python: found.python,
             tools: found.tools,
+            kernel_log: !found.quiet,
             show: found.wizard,
             focus: Field::Internet,
             scroll: 0,
@@ -743,6 +750,7 @@ impl<'a> Wizard<'a> {
             work: non_empty(&self.work),
             python: self.python,
             tools: self.tools,
+            quiet: !self.kernel_log,
             wizard: self.show,
         }
     }
@@ -814,6 +822,13 @@ impl<'a> Wizard<'a> {
                 step!(confedit::set(&text, key, (!is).then_some("off"), "machine"), format!("machine: {key}"));
             }
         }
+        if found.quiet != wanted.quiet {
+            // (`arg` may be there for other options too: their lines stay)
+            let mut values: Vec<String> =
+                text.lines().filter_map(switch::setting).filter(|(key, value)| *key == "arg" && *value != "quiet").map(|(_, value)| value.to_string()).collect();
+            values.extend(wanted.quiet.then(|| "quiet".to_string()));
+            step!(confedit::set_list(&text, "arg", &values, "machine"), "machine: kernel messages".into());
+        }
         if found.wizard != wanted.wizard {
             step!(confedit::set(&text, "launcher-wizard", (!wanted.wizard).then_some("no"), "setup"), "launcher-wizard".into());
         }
@@ -844,7 +859,7 @@ impl<'a> Wizard<'a> {
         if self.addons.iter().any(|a| a.downloads()) {
             rows.push(Row::Field(Compile));
         }
-        rows.extend([Row::Blank, Row::Title("Machine"), Row::Field(Cpus), Row::Field(Work), Row::Field(Python), Row::Field(Tools)]);
+        rows.extend([Row::Blank, Row::Title("Machine"), Row::Field(Cpus), Row::Field(Work), Row::Field(Python), Row::Field(Tools), Row::Field(KernelLog)]);
         rows.extend([Row::Blank, Row::Title("Starting"), Row::Field(Show), Row::Blank]);
         let side_by_side: usize = BUTTONS.iter().map(|action| text_width(self.button_label(*action)) + 7).sum::<usize>() + 3;
         if side_by_side <= self.columns {
@@ -1017,6 +1032,7 @@ impl<'a> Wizard<'a> {
             }
             Field::Python => vec![seg(on_off(self.python), PLAIN)],
             Field::Tools => vec![seg(on_off(self.tools), PLAIN)],
+            Field::KernelLog => vec![seg(on_off(self.kernel_log), PLAIN)],
             Field::Show => vec![seg(choice(SHOW[if self.show { 0 } else { 1 }]), PLAIN)],
             Field::Button(_) => Vec::new(),
         };
@@ -1041,6 +1057,7 @@ impl<'a> Wizard<'a> {
             Field::Work => "Folder at /work".into(),
             Field::Python => "Python".into(),
             Field::Tools => "curl, ssh, git (tools)".into(),
+            Field::KernelLog => "Kernel messages".into(),
             Field::Show => "Show this wizard".into(),
             Field::Button(_) => String::new(),
         };
@@ -1079,6 +1096,7 @@ impl<'a> Wizard<'a> {
             Field::Work => "The host folder shared with the guest as /work, where the agent works on your files (relative: to the conf's folder; empty: none).".into(),
             Field::Python => "The CPython overlay; off boots smaller and faster.".into(),
             Field::Tools => "The tools image: curl, ssh, git and the other command-line tools.".into(),
+            Field::KernelLog => "What the guest's kernel prints as it boots; off (arg = quiet) leaves its warnings and errors, and the first lines.".into(),
             Field::Show => "Whether `launcher` shows this wizard by itself when no add-on is on (launcher-wizard). `launcher --wizard` always does.".into(),
             Field::Button(Action::SaveStart) => format!("Writes the changes into {} and starts the guest.", self.place.conf.display()),
             Field::Button(Action::Save) => format!("Writes the changes into {} and ends the launcher.", self.place.conf.display()),
@@ -1319,6 +1337,7 @@ impl<'a> Wizard<'a> {
             Field::Cpus => self.cpus = (self.cpus as isize + by).clamp(1, 64) as u32,
             Field::Python => self.python = !self.python,
             Field::Tools => self.tools = !self.tools,
+            Field::KernelLog => self.kernel_log = !self.kernel_log,
             Field::Show => self.show = !self.show,
             Field::Button(action) => {
                 let at = BUTTONS.iter().position(|a| *a == action).unwrap_or(0) as isize;
@@ -1951,6 +1970,27 @@ mod tests {
         (back.cpus, back.work, back.python, back.show, back.private) = (2, "work".into(), true, true, 0);
         let (text, _) = back.compose(&[], false).unwrap();
         assert_eq!(args(&text), args(TEMPLATE));
+        std::fs::remove_dir_all(place.dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn kernel_messages_are_the_quiet_argument_and_other_arguments_stay() {
+        let place = place("quiet", &[]);
+        let turn = |text: &str, on: bool| {
+            let mut wizard = Wizard::new(&place, Mode::Asked, text.into(), true);
+            wizard.addons.iter_mut().for_each(|a| a.on = false);
+            assert!(!wizard.dirty() && wizard.kernel_log != on);
+            wizard.kernel_log = on;
+            wizard.compose(&[], false).unwrap().0
+        };
+        // the template's example is uncommented, and commented again
+        let quiet = turn(TEMPLATE, false);
+        assert!(has(&args(&quiet), "--arg", "quiet"));
+        assert_eq!(quiet, TEMPLATE.replace("\n# arg = quiet\n", "\narg = quiet\n"));
+        assert_eq!(turn(&quiet, true), TEMPLATE);
+        let both = turn("arg = foo=1\narg = bar\n", false);
+        assert_eq!(both, "arg = foo=1\narg = bar\narg = quiet\n");
+        assert_eq!(turn(&both, true), "arg = foo=1\narg = bar\n# arg = quiet\n");
         std::fs::remove_dir_all(place.dir.parent().unwrap()).unwrap();
     }
 

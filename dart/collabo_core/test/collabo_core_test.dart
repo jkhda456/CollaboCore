@@ -277,6 +277,11 @@ void main() {
       expect(const CollaboConfig(sharedMemory: false).toJson()['sharedMemory'], isFalse);
     });
 
+    test('allowOutsideLinks goes to the runtime only when it is on', () {
+      expect(const CollaboConfig().toJson().containsKey('allowOutsideLinks'), isFalse);
+      expect(const CollaboConfig(allowOutsideLinks: true).toJson()['allowOutsideLinks'], isTrue);
+    });
+
     test('a second sandbox starts and stops independently', () async {
       final other = await CollaboCore.start(const CollaboConfig(cpus: 1, python: false, networkEnabled: false, quiet: true));
       expect((await other.run('uname -n')).stdoutText.trim(), 'collabo');

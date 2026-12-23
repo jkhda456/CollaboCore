@@ -28,6 +28,8 @@ LINK_FLAGS=(-Wl,--import-memory -Wl,--max-memory=4294967296 -Wl,--shared-memory 
 
 [[ -f "$U/sysroot/lib/crt1.o" ]] || { echo "missing userspace/sysroot; run: ./build.sh userspace" >&2; exit 1; }
 bash "$ROOT/python/build-rust-toolchain.sh" >/dev/null
+# shellcheck source=../../python/rust-guest.sh
+source "$ROOT/python/rust-guest.sh"   # guest_target_std
 
 export RUSTUP_HOME="$ROOT/.tools/rustup" CARGO_HOME="$ROOT/.tools/cargo"
 export PATH="$CARGO_HOME/bin:$PATH"
@@ -57,6 +59,7 @@ for a; do shift; case "\$a" in --target=*) ;; *) set -- "\$@" "\$a" ;; esac; don
 exec "$U/bin/wasm-cc" "\$@"
 SH
 chmod +x "$B/wasm-cc-rust"
+guest_target_std "$B/wasm"   # crates built against an older std: E0463 "can't find crate"
 LIBC_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$R/libc/Cargo.toml" | head -1)"
 cargo +"$NIGHTLY" update --manifest-path "$B/src/Cargo.toml" --config "patch.crates-io.libc.path=\"$R/libc\"" \
   -p libc --precise "$LIBC_VERSION" > "$B/gui.log" 2>&1 || true

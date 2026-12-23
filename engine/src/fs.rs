@@ -5,15 +5,21 @@
 //! the port follows the host JavaScript `virtio/fs.ts` — including its rule that the guest
 //! resolves paths one component at a time, so a symlink is handed back as a symlink and is
 //! never followed on the host.
+//!
+//! A node is a name in its parent node, not a path: a request walks from the share's own handle
+//! down those names, and no step of it follows a link (share_dir.rs). So a folder that was moved
+//! takes everything under it along, and a link put where something else was leads nowhere,
+//! whoever put it there: this guest, another mount of the same folder, a program of the host.
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 use wasmtime::SharedMemory;
 
+pub(crate) use crate::share_dir::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+use crate::share_dir::{Dir, Kind, Open, SetTime, Stat, ITSELF};
 use crate::virtio::{write_bytes, Device, Queue};
 
 const IN_HEADER_SIZE: usize = 40;
@@ -68,12 +74,7 @@ const SETATTR_FH: u32 = 1 << 6;
 const SETATTR_ATIME_NOW: u32 = 1 << 7;
 const SETATTR_MTIME_NOW: u32 = 1 << 8;
 
-pub(crate) const S_IFMT: u32 = 0o170000;
-pub(crate) const S_IFDIR: u32 = 0o040000;
-pub(crate) const S_IFREG: u32 = 0o100000;
-pub(crate) const S_IFLNK: u32 = 0o120000;
 
-const EPERM: i32 = 1;
 pub(crate) const ENOENT: i32 = 2;
 pub(crate) const EIO: i32 = 5;
 pub(crate) const EBADF: i32 = 9;
@@ -84,7 +85,12 @@ pub(crate) const EISDIR: i32 = 21;
 pub(crate) const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
 pub(crate) const EROFS: i32 = 30;
+const EXDEV: i32 = 18;
+#[cfg(unix)]
+const EOPNOTSUPP: i32 = 95;
+const ENAMETOOLONG: i32 = 36;
 const ENOTEMPTY: i32 = 39;
+const ELOOP: i32 = 40;
 pub(crate) const ENOSYS: i32 = 38;
 
 /// A failure the guest should see as an errno rather than a broken device.
@@ -107,6 +113,13 @@ impl From<std::io::Error> for FsError {
             ReadOnlyFilesystem => EROFS,
             StorageFull => ENOSPC,
             Unsupported => ENOSYS,
+            CrossesDevices => EXDEV,
+            ResourceBusy => 16,
+            // (Windows: a name with a character it does not take)
+            InvalidFilename => if cfg!(windows) { EINVAL } else { ENAMETOOLONG },
+            // (macOS has another number for it)
+            #[cfg(unix)]
+            _ if error.raw_os_error() == Some(libc::ELOOP) => ELOOP,
             _ => match error.raw_os_error() {
                 Some(code) if code > 0 => code,
                 _ => EIO,
@@ -213,51 +226,21 @@ pub(crate) struct Attributes {
     pub(crate) ctime: (u64, u32),
 }
 
-fn seconds(time: std::io::Result<SystemTime>) -> (u64, u32) {
-    match time.ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()) {
-        Some(since) => (since.as_secs(), since.subsec_nanos()),
-        None => (0, 0),
-    }
-}
-
-/// Unix permissions where the platform has them; elsewhere the read-only flag decides.
-fn attributes(ino: u64, metadata: &std::fs::Metadata) -> Attributes {
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::MetadataExt;
-        metadata.mode()
-    };
-    #[cfg(not(unix))]
-    let mode = {
-        let permissions = if metadata.permissions().readonly() { 0o555 } else { 0o755 };
-        let kind = metadata.file_type();
-        if kind.is_dir() {
-            S_IFDIR | permissions
-        } else if kind.is_symlink() {
-            S_IFLNK | 0o777
-        } else {
-            S_IFREG | permissions
+impl Attributes {
+    fn of(ino: u64, stat: &Stat) -> Attributes {
+        Attributes {
+            ino,
+            size: stat.size,
+            mode: stat.mode,
+            nlink: stat.nlink,
+            // the guest runs as root, and the host's ids mean nothing to it
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            atime: stat.atime,
+            mtime: stat.mtime,
+            ctime: stat.mtime,
         }
-    };
-    #[cfg(unix)]
-    let nlink = {
-        use std::os::unix::fs::MetadataExt;
-        metadata.nlink() as u32
-    };
-    #[cfg(not(unix))]
-    let nlink = if metadata.is_dir() { 2 } else { 1 };
-    Attributes {
-        ino,
-        size: metadata.len(),
-        mode,
-        nlink,
-        // the guest runs as root, and the host's ids mean nothing to it
-        uid: 0,
-        gid: 0,
-        rdev: 0,
-        atime: seconds(metadata.accessed()),
-        mtime: seconds(metadata.modified()),
-        ctime: seconds(metadata.modified()),
     }
 }
 
@@ -298,16 +281,21 @@ fn validate_name(name: &str) -> FsResult<&str> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err(FsError(EINVAL));
     }
-    if cfg!(windows) && name.contains('\\') {
+    // (a ':' would name a stream of a file, or a drive)
+    if cfg!(windows) && name.contains(['\\', ':']) {
         return Err(FsError(EINVAL));
     }
     Ok(name)
 }
 
-/// One file or directory the guest knows about, addressed by its FUSE node id.
+/// One file or directory the guest knows about, addressed by its FUSE node id: `name` in the
+/// node `parent` (the root, 1, is its own parent and has no name).
 struct NodeRecord {
-    path: PathBuf,
+    name: String,
     parent: u64,
+    /// No longer there: removed, or something else renamed over it. Only its open handles are
+    /// left; what has its name now is another node.
+    gone: bool,
     lookups: u64,
     handles: u32,
     children: u32,
@@ -317,9 +305,9 @@ struct HandleRecord {
     node: u64,
     directory: bool,
     file: Option<File>,
-    /// A directory's listing as its first READDIR read it (names and paths, "." and ".." first),
-    /// which the later ones continue: see OP_READDIR.
-    listing: Option<Vec<(String, PathBuf)>>,
+    /// A directory's names as its first READDIR read them, which the later ones continue: see
+    /// OP_READDIR.
+    listing: Option<Vec<String>>,
 }
 
 /// A host folder shared with the guest.
@@ -330,17 +318,71 @@ pub struct Share {
     /// Where the guest mounts it.
     pub guest_path: String,
     pub read_only: bool,
+    /// Whether the guest may leave links on the host that lead out of the folder. Otherwise it
+    /// keeps them, but as marked files (share_dir.rs), which no program of the host follows.
+    pub outside_links: bool,
+}
+
+/// Whether a link to `target`, in a folder `depth` folders below the share's, leads to something
+/// in the share, however the folders on the way are arranged.
+///
+/// `..` may only come first, as there it goes up from where the link really is; after a name it
+/// goes up from wherever that name, itself a link perhaps, leads.
+fn stays_inside(target: &str, depth: usize) -> bool {
+    if target.starts_with('/') || (cfg!(windows) && target.contains(['\\', ':'])) {
+        return false;
+    }
+    let (mut up, mut named) = (0, false);
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if named => return false,
+            ".." => up += 1,
+            // (Windows drops these ends, and "..  " may be "..")
+            _ if cfg!(windows) && part.ends_with(['.', ' ']) => return false,
+            _ => named = true,
+        }
+    }
+    up <= depth
 }
 
 /// The virtio-fs device serving one share.
 pub struct FsDevice {
     share: Share,
+    /// The shared folder, held open.
+    root: Dir,
     nodes: HashMap<u64, NodeRecord>,
-    ids: HashMap<PathBuf, u64>,
+    /// The node of a name in a parent node.
+    ids: HashMap<(u64, String), u64>,
     handles: HashMap<u64, HandleRecord>,
     next_node: u64,
     next_handle: u64,
 }
+
+/// Whether a link in `dir`, or below it, leads out of the share once `dir`, now `was` folders
+/// below the share's, is only `is`. (`below`: how far down the search is.)
+fn leads_out_after(dir: &Dir, was: usize, is: usize, below: usize) -> FsResult<bool> {
+    if below > DEEPEST {
+        return Err(FsError(ELOOP));
+    }
+    for (name, kind) in dir.entries()? {
+        let out = match kind {
+            Kind::Folder => leads_out_after(&dir.walk(&[&name])?, was + 1, is + 1, below + 1)?,
+            Kind::Link => {
+                let target = dir.link_itself(&name)?;
+                stays_inside(&target, was) && !stays_inside(&target, is)
+            }
+            Kind::Other => false,
+        };
+        if out {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// How many folders down a node may be: what a guest nests deeper, it cannot use.
+const DEEPEST: usize = 4096;
 
 impl FsDevice {
     pub fn new(share: Share) -> Result<FsDevice> {
@@ -356,16 +398,18 @@ impl FsDevice {
             bail!("{} is not a directory", root.display());
         }
 
+        let folder = Dir::open_root(&root).map_err(|error| anyhow::anyhow!("mounting {}: {error}", root.display()))?;
+
         let mut device = FsDevice {
-            share: Share { host_path: root.clone(), ..share },
+            share: Share { host_path: root, ..share },
+            root: folder,
             nodes: HashMap::new(),
             ids: HashMap::new(),
             handles: HashMap::new(),
             next_node: 2,
             next_handle: 1,
         };
-        device.nodes.insert(1, NodeRecord { path: root.clone(), parent: 1, lookups: 1, handles: 0, children: 0 });
-        device.ids.insert(root, 1);
+        device.nodes.insert(1, NodeRecord { name: String::new(), parent: 1, gone: false, lookups: 1, handles: 0, children: 0 });
         Ok(device)
     }
 
@@ -373,23 +417,80 @@ impl FsDevice {
         self.nodes.get(&id).ok_or(FsError(ENOENT))
     }
 
-    fn path(&self, id: u64) -> FsResult<PathBuf> {
-        Ok(self.node(id)?.path.clone())
+    /// The names that lead to a node from the root.
+    fn names(&self, id: u64) -> FsResult<Vec<&str>> {
+        let mut names = Vec::new();
+        let mut current = id;
+        while current != 1 {
+            let record = self.node(current)?;
+            if record.gone {
+                return Err(FsError(ENOENT));
+            }
+            if names.len() == DEEPEST {
+                return Err(FsError(ELOOP));
+            }
+            names.push(record.name.as_str());
+            current = record.parent;
+        }
+        names.reverse();
+        Ok(names)
     }
 
-    /// The node id for a path, remembering it so the guest can refer to it again.
-    fn intern(&mut self, path: PathBuf, parent: u64) -> u64 {
-        if let Some(id) = self.ids.get(&path) {
+    /// The folder a node is, opened: an error when it is none, or a link is on the way.
+    fn dir(&self, id: u64) -> FsResult<Dir> {
+        Ok(self.root.walk(&self.names(id)?)?)
+    }
+
+    /// Where a node is: the folder it is in, and its name there.
+    fn place(&self, id: u64) -> FsResult<(Dir, &str)> {
+        if id == 1 {
+            return Ok((self.root.clone(), ITSELF));
+        }
+        let record = self.node(id)?;
+        if record.gone {
+            return Err(FsError(ENOENT));
+        }
+        Ok((self.dir(record.parent)?, &record.name))
+    }
+
+    /// An open file of a node that is gone, which is all that is left of it.
+    fn left_open(&self, id: u64) -> Option<&File> {
+        self.nodes.get(&id).filter(|record| record.gone)?;
+        self.handles.values().filter(|handle| handle.node == id).find_map(|handle| handle.file.as_ref())
+    }
+
+    fn stat(&self, id: u64) -> FsResult<Stat> {
+        if let Some(file) = self.left_open(id) {
+            return Ok(Stat::of(&file.metadata()?));
+        }
+        let (dir, name) = self.place(id)?;
+        Ok(dir.stat(name)?)
+    }
+
+    /// The node id for a name, remembering it so the guest can refer to it again.
+    fn intern(&mut self, parent: u64, name: &str) -> u64 {
+        let key = (parent, name.to_string());
+        if let Some(id) = self.ids.get(&key) {
             return *id;
         }
         let id = self.next_node;
         self.next_node += 1;
-        self.ids.insert(path.clone(), id);
-        self.nodes.insert(id, NodeRecord { path, parent, lookups: 0, handles: 0, children: 0 });
+        self.ids.insert(key, id);
+        self.nodes.insert(id, NodeRecord { name: name.to_string(), parent, gone: false, lookups: 0, handles: 0, children: 0 });
         if let Some(record) = self.nodes.get_mut(&parent) {
             record.children += 1;
         }
         id
+    }
+
+    /// A node is no longer at its name.
+    fn detach(&mut self, id: u64) {
+        if let Some(record) = self.nodes.get_mut(&id) {
+            if !record.gone {
+                record.gone = true;
+                self.ids.remove(&(record.parent, record.name.clone()));
+            }
+        }
     }
 
     /// Drops a node the guest has forgotten, and any parent kept alive only by it.
@@ -400,9 +501,9 @@ impl FsDevice {
             if record.lookups > 0 || record.handles > 0 || record.children > 0 {
                 return;
             }
-            let (path, parent) = (record.path.clone(), record.parent);
+            let parent = record.parent;
+            self.detach(current);
             self.nodes.remove(&current);
-            self.ids.remove(&path);
             if let Some(record) = self.nodes.get_mut(&parent) {
                 record.children = record.children.saturating_sub(1);
             }
@@ -450,61 +551,141 @@ impl FsDevice {
         }
     }
 
-    /// A child path that is still inside the share. `..` and separators are already refused,
-    /// so this only guards against a host path that resolves elsewhere.
-    fn child(&self, parent: u64, name: &str) -> FsResult<PathBuf> {
-        let path = self.path(parent)?.join(validate_name(name)?);
-        match path.starts_with(&self.share.host_path) {
-            true => Ok(path),
-            false => Err(FsError(EPERM)),
-        }
-    }
-
     /// Writes an entry (a node plus its attributes) for LOOKUP, MKDIR, SYMLINK and CREATE.
-    fn write_entry(&mut self, out: &mut Writer, id: u64, validity: u64) -> FsResult<()> {
-        let metadata = std::fs::symlink_metadata(self.path(id)?)?;
+    fn write_entry(&mut self, out: &mut Writer, id: u64, stat: &Stat, validity: u64) {
         if let Some(record) = self.nodes.get_mut(&id) {
             record.lookups += 1;
         }
         out.u64(id).u64(1).u64(validity).u64(validity).u32(0).u32(0);
-        write_attr(out, &attributes(id, &metadata));
-        Ok(())
+        write_attr(out, &Attributes::of(id, stat));
     }
 
-    fn open_file(&self, path: &Path, flags: u32, create: bool, mode: u32) -> FsResult<File> {
+    /// The guest's open flags, as the share allows them.
+    fn how(&self, flags: u32) -> FsResult<Open> {
         const O_WRONLY: u32 = 1;
         const O_RDWR: u32 = 2;
-        const O_APPEND: u32 = 0o2000;
+        const O_EXCL: u32 = 0o200;
         const O_TRUNC: u32 = 0o1000;
+        const O_APPEND: u32 = 0o2000;
         let access = flags & 3;
-        let mut options = OpenOptions::new();
-        options.read(access == 0 || access == O_RDWR);
-        options.write(access == O_WRONLY || access == O_RDWR);
-        if flags & O_APPEND != 0 {
-            options.append(true);
+        let how = Open {
+            read: access == 0 || access == O_RDWR,
+            write: access == O_WRONLY || access == O_RDWR,
+            append: flags & O_APPEND != 0,
+            truncate: flags & O_TRUNC != 0,
+            exclusive: flags & O_EXCL != 0,
+            ..Default::default()
+        };
+        if how.write || how.truncate {
+            self.writable()?;
         }
-        if flags & O_TRUNC != 0 {
-            options.truncate(true);
+        Ok(how)
+    }
+
+    /// Makes a link in `dir`, the folder that node `parent` is.
+    fn link(&self, dir: &Dir, parent: u64, name: &str, target: &str) -> FsResult<()> {
+        if !self.share.outside_links && !stays_inside(target, self.names(parent)?.len()) {
+            return Ok(dir.mark_link(target, name)?);
         }
-        if create {
-            options.create(true);
+        #[cfg(windows)]
+        let folder = self.leads_to_folder(parent, target);
+        #[cfg(not(windows))]
+        let folder = false;
+        match dir.symlink(target, name, folder) {
+            // ERROR_PRIVILEGE_NOT_HELD: without Developer Mode, the guest has its links this way.
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(1314) => Ok(dir.mark_link(target, name)?),
+            result => Ok(result?),
         }
-        if (access != 0 || create) && self.share.read_only {
-            return Err(FsError(EROFS));
-        }
-        // The guest resolves symlinks itself, so a symlink appearing here is a race or an
-        // escape attempt: refuse to follow it where the platform can say so.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc_o_nofollow());
-            if create {
-                options.mode(mode & 0o777);
+    }
+
+    /// Renames on the host. A link moved up may lead out from there: it is marked instead. A
+    /// folder with such a link in it is refused as if it were on another file system, on which
+    /// `mv` and the like copy it, and so make its links anew.
+    fn move_entry(&self, from: u64, old: &str, to: u64, new: &str) -> FsResult<()> {
+        let (from_dir, to_dir) = (self.dir(from)?, self.dir(to)?);
+        let (was, is) = (self.names(from)?.len(), self.names(to)?.len());
+        if is < was && !self.share.outside_links {
+            let stat = from_dir.stat_itself(old)?;
+            if stat.is_dir() && leads_out_after(&from_dir.walk(&[old])?, was + 1, is + 1, 0)? {
+                return Err(FsError(EXDEV));
+            }
+            if stat.is_symlink() {
+                let target = from_dir.link_itself(old)?;
+                if stays_inside(&target, was) && !stays_inside(&target, is) {
+                    // (a name of its own first: what is at `new` is replaced at once)
+                    let made = format!(".collabo-link-{}-{}", std::process::id(), self.next_node);
+                    to_dir.mark_link(&target, &made)?;
+                    if let Err(error) = to_dir.rename(&made, &to_dir, new) {
+                        let _ = to_dir.unlink(&made);
+                        return Err(error.into());
+                    }
+                    return Ok(from_dir.unlink(old)?);
+                }
             }
         }
-        #[cfg(not(unix))]
-        let _ = mode;
-        Ok(options.open(path)?)
+        Ok(from_dir.rename(old, &to_dir, new)?)
+    }
+
+    /// Whether a link's target is a folder of the share, which Windows wants to know of a link it
+    /// makes. Looked for inside the share only: asking the host about a target the guest chose
+    /// (`\\server\share`) would have it connect there.
+    #[cfg(any(windows, test))]
+    fn leads_to_folder(&self, parent: u64, target: &str) -> bool {
+        if target.starts_with(['/', '\\']) {
+            return false;
+        }
+        let Ok(mut names) = self.names(parent) else { return false };
+        for part in target.split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if names.pop().is_none() {
+                        return false;
+                    }
+                }
+                part if validate_name(part).is_ok() => names.push(part),
+                _ => return false,
+            }
+        }
+        self.root.walk(&names).is_ok()
+    }
+
+    /// The nodes after a rename: the one moved keeps its id, under its new name (and all below it
+    /// with it, their names being in it); what it replaced is gone.
+    fn renamed(&mut self, from: (u64, String), to: (u64, String)) {
+        if from == to {
+            return;
+        }
+        let moved = self.ids.get(&from).copied();
+        if let Some(replaced) = self.ids.get(&to).copied() {
+            self.detach(replaced);
+            self.collect(replaced);
+        }
+        let Some(id) = moved else { return };
+        // The host does not move a folder into itself; a node that says so is out of date.
+        let mut above = to.0;
+        while above != 1 {
+            if above == id {
+                self.detach(id);
+                return;
+            }
+            above = self.nodes.get(&above).map_or(1, |record| record.parent);
+        }
+        self.ids.remove(&from);
+        if let Some(record) = self.nodes.get_mut(&id) {
+            record.name = to.1.clone();
+            record.parent = to.0;
+        }
+        self.ids.insert(to.clone(), id);
+        if from.0 != to.0 {
+            if let Some(record) = self.nodes.get_mut(&to.0) {
+                record.children += 1;
+            }
+            if let Some(record) = self.nodes.get_mut(&from.0) {
+                record.children = record.children.saturating_sub(1);
+            }
+            self.collect(from.0);
+        }
     }
 
     /// Handles one FUSE request, returning the payload that follows `fuse_out_header`.
@@ -518,10 +699,9 @@ impl FsDevice {
             OP_INIT => out = init(body, 0)?,
             OP_LOOKUP => {
                 let name = body.cstring()?;
-                let path = self.child(nodeid, &name)?;
-                std::fs::symlink_metadata(&path)?;
-                let id = self.intern(path, nodeid);
-                self.write_entry(&mut out, id, VALIDITY)?;
+                let stat = self.dir(nodeid)?.stat(validate_name(&name)?)?;
+                let id = self.intern(nodeid, &name);
+                self.write_entry(&mut out, id, &stat, VALIDITY);
             }
             OP_FORGET => {
                 let count = body.u64()?;
@@ -539,10 +719,9 @@ impl FsDevice {
                 return Ok(None);
             }
             OP_GETATTR => {
-                let path = self.path(nodeid)?;
-                let metadata = std::fs::symlink_metadata(path)?;
+                let stat = self.stat(nodeid)?;
                 out.u64(VALIDITY).u32(0).u32(0);
-                write_attr(&mut out, &attributes(nodeid, &metadata));
+                write_attr(&mut out, &Attributes::of(nodeid, &stat));
             }
             OP_SETATTR => {
                 let valid = body.u32()?;
@@ -557,22 +736,36 @@ impl FsDevice {
                 let mtime_nsec = body.u32()?;
                 body.skip(4)?; // ctimensec
                 let mode = body.u32()?;
-                let path = self.path(nodeid)?;
-
                 if valid & (SETATTR_SIZE | SETATTR_MODE | SETATTR_ATIME | SETATTR_MTIME) != 0 {
                     self.writable()?;
                 }
                 if valid & SETATTR_SIZE != 0 {
                     // Truncating through the handle keeps an open file's position valid.
-                    match valid & SETATTR_FH {
-                        0 => OpenOptions::new().write(true).open(&path)?.set_len(size)?,
-                        _ => self.handle(fh, false)?.file.as_ref().ok_or(FsError(EBADF))?.set_len(size)?,
+                    if valid & SETATTR_FH != 0 {
+                        self.handle(fh, false)?.file.as_ref().ok_or(FsError(EBADF))?.set_len(size)?;
+                    } else if let Some(file) = self.left_open(nodeid) {
+                        file.set_len(size)?;
+                    } else {
+                        let (dir, name) = self.place(nodeid)?;
+                        dir.open(name, &Open { write: true, ..Default::default() })?.set_len(size)?;
                     }
                 }
                 #[cfg(unix)]
                 if valid & SETATTR_MODE != 0 {
                     use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o7777))?;
+                    // A set-id file would run as this user for the host's other users.
+                    let mode = match self.stat(nodeid)? {
+                        stat if stat.is_symlink() => return Err(FsError(EOPNOTSUPP)),
+                        stat if stat.is_dir() => mode & 0o7777,
+                        _ => mode & 0o1777,
+                    };
+                    match self.left_open(nodeid) {
+                        Some(file) => file.set_permissions(std::fs::Permissions::from_mode(mode))?,
+                        None => {
+                            let (dir, name) = self.place(nodeid)?;
+                            dir.set_mode(name, mode)?;
+                        }
+                    }
                 }
                 #[cfg(not(unix))]
                 let _ = mode;
@@ -585,49 +778,64 @@ impl FsDevice {
                         (true, true) => SetTime::Now,
                         (true, false) => SetTime::At(sec, nsec),
                     };
-                    set_times(
-                        &path,
-                        time(SETATTR_ATIME, SETATTR_ATIME_NOW, atime_sec, atime_nsec),
-                        time(SETATTR_MTIME, SETATTR_MTIME_NOW, mtime_sec, mtime_nsec),
-                    )?;
+                    let atime = time(SETATTR_ATIME, SETATTR_ATIME_NOW, atime_sec, atime_nsec);
+                    let mtime = time(SETATTR_MTIME, SETATTR_MTIME_NOW, mtime_sec, mtime_nsec);
+                    if let Some(file) = self.left_open(nodeid) {
+                        let mut times = std::fs::FileTimes::new();
+                        if let Some(time) = atime.time()? {
+                            times = times.set_accessed(time);
+                        }
+                        if let Some(time) = mtime.time()? {
+                            times = times.set_modified(time);
+                        }
+                        file.set_times(times)?;
+                    } else {
+                        let (dir, name) = self.place(nodeid)?;
+                        dir.set_times(name, atime, mtime)?;
+                    }
                 }
-                let metadata = std::fs::symlink_metadata(&path)?;
+                let stat = self.stat(nodeid)?;
                 out.u64(VALIDITY).u32(0).u32(0);
-                write_attr(&mut out, &attributes(nodeid, &metadata));
+                write_attr(&mut out, &Attributes::of(nodeid, &stat));
             }
             OP_READLINK => {
-                let target = std::fs::read_link(self.path(nodeid)?)?;
-                out.bytes(target.to_string_lossy().as_bytes());
+                let (dir, name) = self.place(nodeid)?;
+                out.bytes(dir.read_link(name)?.as_bytes());
             }
             OP_SYMLINK => {
                 self.writable()?;
                 let name = body.cstring()?;
                 let target = body.cstring()?;
-                let path = self.child(nodeid, &name)?;
-                symlink(&target, &path)?;
-                let id = self.intern(path, nodeid);
-                self.write_entry(&mut out, id, VALIDITY)?;
+                let dir = self.dir(nodeid)?;
+                self.link(&dir, nodeid, validate_name(&name)?, &target)?;
+                let stat = dir.stat(&name)?;
+                let id = self.intern(nodeid, &name);
+                self.write_entry(&mut out, id, &stat, VALIDITY);
             }
             OP_MKDIR => {
                 self.writable()?;
                 let mode = body.u32()?;
                 let umask = body.u32()?;
                 let name = body.cstring()?;
-                let path = self.child(nodeid, &name)?;
-                std::fs::create_dir(&path)?;
-                set_mode(&path, mode & !umask & 0o7777);
-                let id = self.intern(path, nodeid);
-                self.write_entry(&mut out, id, VALIDITY)?;
+                let dir = self.dir(nodeid)?;
+                let mode = mode & !umask & 0o7777;
+                dir.mkdir(validate_name(&name)?, mode)?;
+                // (what the host's own umask took off)
+                let _ = dir.set_mode(&name, mode);
+                let stat = dir.stat(&name)?;
+                let id = self.intern(nodeid, &name);
+                self.write_entry(&mut out, id, &stat, VALIDITY);
             }
             OP_UNLINK | OP_RMDIR => {
                 self.writable()?;
                 let name = body.cstring()?;
-                let path = self.child(nodeid, &name)?;
+                let dir = self.dir(nodeid)?;
                 match opcode {
-                    OP_UNLINK => std::fs::remove_file(&path)?,
-                    _ => std::fs::remove_dir(&path)?,
+                    OP_UNLINK => dir.unlink(validate_name(&name)?)?,
+                    _ => dir.rmdir(validate_name(&name)?)?,
                 }
-                if let Some(id) = self.ids.get(&path).copied() {
+                if let Some(id) = self.ids.get(&(nodeid, name)).copied() {
+                    self.detach(id);
                     self.forget(id, u64::MAX);
                 }
             }
@@ -636,42 +844,21 @@ impl FsDevice {
                 let new_parent = body.u64()?;
                 let old_name = body.cstring()?;
                 let new_name = body.cstring()?;
-                let from = self.child(nodeid, &old_name)?;
-                let to = self.child(new_parent, &new_name)?;
-                std::fs::rename(&from, &to)?;
-                // The moved node keeps its id, so its path and parent have to follow it.
-                if let Some(id) = self.ids.remove(&from) {
-                    let previous = self.nodes.get(&id).map(|record| record.parent);
-                    if let Some(record) = self.nodes.get_mut(&id) {
-                        record.path = to.clone();
-                        record.parent = new_parent;
-                    }
-                    self.ids.insert(to, id);
-                    if previous != Some(new_parent) {
-                        if let Some(record) = self.nodes.get_mut(&new_parent) {
-                            record.children += 1;
-                        }
-                        if let Some(record) = previous.and_then(|id| self.nodes.get_mut(&id)) {
-                            record.children = record.children.saturating_sub(1);
-                        }
-                        if let Some(previous) = previous {
-                            self.collect(previous);
-                        }
-                    }
-                }
+                validate_name(&old_name)?;
+                validate_name(&new_name)?;
+                self.move_entry(nodeid, &old_name, new_parent, &new_name)?;
+                self.renamed((nodeid, old_name), (new_parent, new_name));
             }
             OP_OPEN => {
                 let flags = body.u32()?;
-                let path = self.path(nodeid)?;
-                let file = self.open_file(&path, flags, false, 0)?;
+                let how = self.how(flags)?;
+                let (dir, name) = self.place(nodeid)?;
+                let file = dir.open(name, &how)?;
                 let fh = self.add_handle(nodeid, false, Some(file));
                 out.u64(fh).u32(0).i32(-1);
             }
             OP_OPENDIR => {
-                let path = self.path(nodeid)?;
-                if !path.is_dir() {
-                    return Err(FsError(ENOTDIR));
-                }
+                self.dir(nodeid)?;
                 let fh = self.add_handle(nodeid, true, None);
                 out.u64(fh).u32(0).i32(-1);
             }
@@ -682,10 +869,11 @@ impl FsDevice {
                 let umask = body.u32()?;
                 body.skip(4)?;
                 let name = body.cstring()?;
-                let path = self.child(nodeid, &name)?;
-                let file = self.open_file(&path, flags, true, mode & !umask)?;
-                let id = self.intern(path, nodeid);
-                self.write_entry(&mut out, id, VALIDITY)?;
+                let how = Open { create: true, mode: mode & !umask & 0o777, ..self.how(flags)? };
+                let file = self.dir(nodeid)?.open(validate_name(&name)?, &how)?;
+                let stat = Stat::of(&file.metadata()?);
+                let id = self.intern(nodeid, &name);
+                self.write_entry(&mut out, id, &stat, VALIDITY);
                 let fh = self.add_handle(id, false, Some(file));
                 out.u64(fh).u32(0).i32(-1);
             }
@@ -693,7 +881,8 @@ impl FsDevice {
                 let fh = body.u64()?;
                 let offset = body.u64()?;
                 let size = body.u32()? as usize;
-                let want = size.min(room);
+                // (the guest reads at most 1 MiB at once, INIT's 16 pages)
+                let want = size.min(room).min(4 << 20);
                 let mut buffer = vec![0u8; want];
                 let record = self.handles.get_mut(&fh).filter(|record| !record.directory).ok_or(FsError(EBADF))?;
                 let file = record.file.as_mut().ok_or(FsError(EBADF))?;
@@ -744,64 +933,50 @@ impl FsDevice {
                 let offset = body.u64()? as usize;
                 let size = body.u32()? as usize;
                 let node = self.handle(fh, true)?.node;
-                let path = self.path(node)?;
                 let limit = size.min(room);
-
-                // The guest resumes by index, into the listing this handle's first READDIR read
-                // ("." and ".." first, then the directory in whatever order the host gives),
-                // which it keeps: a listing read again would shift under entries removed in
-                // between, as `rm -rf` removes them while it reads, and skip some (it then
-                // found the directory not empty). Offset 0 (a rewinddir) reads it anew.
                 let parent = self.node(node)?.parent;
-                let cached = match self.handles.get(&fh) {
-                    Some(HandleRecord { listing: Some(listing), .. }) if offset > 0 => Some(listing.clone()),
-                    _ => None,
-                };
+                let dir = self.dir(node)?;
+
+                // The guest resumes by index, into the names this handle's first READDIR read
+                // (after "." and "..", in whatever order the host gives), which it keeps: a
+                // listing read again would shift under entries removed in between, as `rm -rf`
+                // removes them while it reads, and skip some (it then found the directory not
+                // empty). Offset 0 (a rewinddir) reads it anew.
+                let cached = self.handles.get_mut(&fh).and_then(|record| record.listing.take()).filter(|_| offset > 0);
                 let listing = match cached {
                     Some(listing) => listing,
+                    // (a name that is not UTF-8 is one the guest could not ask for)
                     None => {
-                        let mut listing: Vec<(String, PathBuf)> =
-                            vec![(".".into(), path.clone()), ("..".into(), self.path(parent)?)];
-                        for entry in std::fs::read_dir(&path)? {
-                            let entry = entry?;
-                            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
-                            if validate_name(&name).is_err() {
-                                continue;
-                            }
-                            listing.push((name, entry.path()));
-                        }
-                        if let Some(record) = self.handles.get_mut(&fh) {
-                            record.listing = Some(listing.clone());
-                        }
-                        listing
+                        let names = dir.names()?.into_iter().filter_map(|name| name.into_string().ok());
+                        names.filter(|name| validate_name(name).is_ok()).collect()
                     }
                 };
-                let mut entries: Vec<(String, u64, PathBuf)> = Vec::with_capacity(listing.len());
-                for (index, (name, child)) in listing.into_iter().enumerate() {
-                    let id = match index {
-                        0 => node,
-                        1 => parent,
-                        _ if index < offset => 0, // given already: keeps its place, not interned
-                        _ => self.intern(child.clone(), node),
+                for index in offset..listing.len() + 2 {
+                    let name = match index {
+                        0 => ".",
+                        1 => "..",
+                        _ => listing[index - 2].as_str(),
                     };
-                    entries.push((name, id, child));
-                }
-
-                for (index, (name, id, path)) in entries.iter().enumerate().skip(offset) {
                     let length = (24 + name.len() + 7) & !7;
                     if out.bytes.len() + length > limit {
                         break;
                     }
-                    let Ok(metadata) = std::fs::symlink_metadata(path) else { continue };
-                    let mode = attributes(*id, &metadata).mode;
-                    out.u64(*id).u64(index as u64 + 1).u32(name.len() as u32).u32(dirent_type(mode));
+                    let (id, mode) = match index {
+                        0 => (node, S_IFDIR),
+                        1 => (parent, S_IFDIR),
+                        _ => match dir.stat(name) {
+                            Ok(stat) => (self.intern(node, name), stat.mode),
+                            Err(_) => continue,
+                        },
+                    };
+                    out.u64(id).u64(index as u64 + 1).u32(name.len() as u32).u32(dirent_type(mode));
                     out.bytes(name.as_bytes());
                     out.pad8();
-                }
-                // Entries the guest did not ask about again must not pin nodes forever.
-                let ids: Vec<u64> = entries.iter().map(|(_, id, _)| *id).collect();
-                for id in ids {
+                    // An entry the guest does not go on to look up must not pin its node forever.
                     self.collect(id);
+                }
+                if let Some(record) = self.handles.get_mut(&fh) {
+                    record.listing = Some(listing);
                 }
             }
             OP_STATFS => {
@@ -821,7 +996,7 @@ impl FsDevice {
             }
             OP_ACCESS => {
                 let _mask = body.u32()?;
-                std::fs::symlink_metadata(self.path(nodeid)?)?;
+                self.stat(nodeid)?;
             }
             OP_INTERRUPT => return Ok(None),
             OP_DESTROY => {
@@ -875,26 +1050,6 @@ pub(crate) fn init(body: &mut Reader, extra: u32) -> FsResult<Writer> {
     Ok(out)
 }
 
-#[cfg(unix)]
-fn libc_o_nofollow() -> i32 {
-    0o400000 // O_NOFOLLOW on Linux; harmless elsewhere on unix where it differs
-}
-
-#[cfg(unix)]
-fn symlink(target: &str, path: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, path)
-}
-
-#[cfg(windows)]
-fn symlink(target: &str, path: &Path) -> std::io::Result<()> {
-    // Windows needs to know whether the target is a directory, and needs the privilege to
-    // create links at all; the guest sees the failure as EPERM.
-    match Path::new(target).is_dir() {
-        true => std::os::windows::fs::symlink_dir(target, path),
-        false => std::os::windows::fs::symlink_file(target, path),
-    }
-}
-
 /// Push a file's writes to disk (only its data when `data_only`, as fdatasync).
 fn sync(file: &std::fs::File, data_only: bool) -> std::io::Result<()> {
     let result = match data_only {
@@ -909,66 +1064,6 @@ fn sync(file: &std::fs::File, data_only: bool) -> std::io::Result<()> {
         result => result,
     }
 }
-
-/// A time SETATTR sets: left as it is, the host's now, or the one given (seconds, nanoseconds
-/// since the epoch).
-#[derive(Clone, Copy)]
-enum SetTime {
-    Omit,
-    Now,
-    At(u64, u32),
-}
-
-#[cfg(unix)]
-fn set_times(path: &Path, atime: SetTime, mtime: SetTime) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let spec = |time: SetTime| match time {
-        SetTime::Omit => libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT as _ },
-        SetTime::Now => libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW as _ },
-        SetTime::At(sec, nsec) => libc::timespec { tv_sec: sec as _, tv_nsec: nsec as _ },
-    };
-    let times = [spec(atime), spec(mtime)];
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: a NUL-terminated path and two timespecs, which utimensat only reads.
-    match unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
-    }
-}
-
-#[cfg(windows)]
-fn set_times(path: &Path, atime: SetTime, mtime: SetTime) -> std::io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES};
-    let at = |time: SetTime| match time {
-        SetTime::Omit => None,
-        SetTime::Now => Some(SystemTime::now()),
-        SetTime::At(sec, nsec) => Some(UNIX_EPOCH + std::time::Duration::new(sec, nsec)),
-    };
-    let mut times = std::fs::FileTimes::new();
-    if let Some(time) = at(atime) {
-        times = times.set_accessed(time);
-    }
-    if let Some(time) = at(mtime) {
-        times = times.set_modified(time);
-    }
-    // FILE_WRITE_ATTRIBUTES is all SetFileTime needs (a read-only file too); backup semantics
-    // open a directory, the reparse point flag the link itself
-    let file = std::fs::OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    file.set_times(times)
-}
-
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) {}
 
 impl Device for FsDevice {
     fn device_id(&self) -> u32 {
@@ -1106,4 +1201,356 @@ fn scatter(memory: &SharedMemory, targets: &[(u64, usize)], bytes: &[u8]) -> Res
         bail!("virtio-fs response does not fit the guest's buffers");
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A guest that sends what it likes, as a kernel taken over would.
+    struct Guest(FsDevice);
+
+    impl Guest {
+        /// (With links as the guest asks for them, for the tests to have links that lead out.)
+        fn new(path: &std::path::Path, read_only: bool) -> Guest {
+            let share = Share { tag: "t".into(), host_path: path.into(), guest_path: "/work".into(), read_only, outside_links: true };
+            Guest(FsDevice::new(share).unwrap())
+        }
+
+        fn careful(path: &std::path::Path) -> Guest {
+            let mut guest = Guest::new(path, false);
+            guest.0.share.outside_links = false;
+            guest
+        }
+
+        fn read_link(&mut self, parent: u64, name: &str) -> String {
+            let out = self.ask(OP_LOOKUP, parent, &text(&[name])).unwrap();
+            // fuse_entry_out: the node, then its attributes at 40, whose mode is at 60
+            assert_eq!(u32::from_le_bytes(out[100..104].try_into().unwrap()) & S_IFMT, S_IFLNK, "{name}");
+            let node = u64::from_le_bytes(out[..8].try_into().unwrap());
+            String::from_utf8(self.ask(OP_READLINK, node, &[]).unwrap()).unwrap()
+        }
+
+        fn ask(&mut self, opcode: u32, node: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
+            match self.0.process(opcode, node, &mut Reader::new(body), 1 << 20) {
+                Ok(out) => Ok(out.map(|out| out.bytes).unwrap_or_default()),
+                Err(FsError(errno)) => Err(errno),
+            }
+        }
+
+        /// A request whose answer begins with a node or a handle.
+        fn id(&mut self, opcode: u32, node: u64, body: &[u8]) -> Result<u64, i32> {
+            self.ask(opcode, node, body).map(|out| u64::from_le_bytes(out[..8].try_into().unwrap()))
+        }
+
+        fn lookup(&mut self, node: u64, name: &str) -> Result<u64, i32> {
+            self.id(OP_LOOKUP, node, &text(&[name]))
+        }
+
+        fn mkdir(&mut self, node: u64, name: &str) -> Result<u64, i32> {
+            self.id(OP_MKDIR, node, &[numbers(&[0o755, 0]), text(&[name])].concat())
+        }
+
+        fn symlink(&mut self, node: u64, name: &str, target: &str) -> Result<u64, i32> {
+            self.id(OP_SYMLINK, node, &text(&[name, target]))
+        }
+
+        fn rename(&mut self, from: u64, old: &str, to: u64, new: &str) -> Result<(), i32> {
+            self.ask(OP_RENAME, from, &[to.to_le_bytes().to_vec(), text(&[old, new])].concat()).map(|_| ())
+        }
+
+        /// The new node, and its handle.
+        fn create(&mut self, node: u64, name: &str) -> Result<(u64, u64), i32> {
+            let out = self.ask(OP_CREATE, node, &[numbers(&[2, 0o644, 0, 0]), text(&[name])].concat())?;
+            let at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
+            Ok((at(0), at(out.len() - 16)))
+        }
+
+        fn setattr(&mut self, node: u64, valid: u32, size: u64, mode: u32) -> Result<Vec<u8>, i32> {
+            let mut body = numbers(&[valid, 0, 0, 0]);
+            body.extend(size.to_le_bytes());
+            body.extend([0u8; 44]); // lock_owner, times
+            body.extend(numbers(&[mode, 0, 0, 0, 0]));
+            self.ask(OP_SETATTR, node, &body)
+        }
+
+        fn names(&mut self, node: u64) -> Result<String, i32> {
+            let fh = self.id(OP_OPENDIR, node, &numbers(&[0, 0]))?;
+            let out = self.ask(OP_READDIR, node, &[fh.to_le_bytes().to_vec(), 0u64.to_le_bytes().to_vec(), numbers(&[65536, 0])].concat());
+            self.ask(OP_RELEASEDIR, node, &fh.to_le_bytes()).unwrap();
+            Ok(String::from_utf8_lossy(&out?).into_owned())
+        }
+
+        /// Everything that would touch `victim`, were `node` the folder it is in; all must fail.
+        fn reaches_nothing(&mut self, node: u64) {
+            assert!(self.lookup(node, "victim").is_err());
+            assert!(self.create(node, "planted").is_err());
+            assert!(self.mkdir(node, "planted").is_err());
+            assert!(self.symlink(node, "planted", "x").is_err());
+            assert!(self.ask(OP_UNLINK, node, &text(&["victim"])).is_err());
+            assert!(self.ask(OP_RMDIR, node, &text(&["folder"])).is_err());
+            assert!(self.rename(node, "victim", 1, "taken").is_err());
+            assert!(self.rename(1, "bait", node, "planted").is_err());
+            assert!(self.names(node).is_err());
+        }
+    }
+
+    fn numbers(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|value| value.to_le_bytes()).collect()
+    }
+
+    fn text(values: &[&str]) -> Vec<u8> {
+        values.iter().flat_map(|value| value.bytes().chain([0])).collect()
+    }
+
+    /// `share/` with a file `bait`, beside an `outside/` that has to stay as it is. None where
+    /// this user may not make links (Windows).
+    fn folders(name: &str) -> Option<PathBuf> {
+        let base = std::env::temp_dir().join(format!("collabo-fs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("share")).unwrap();
+        std::fs::create_dir_all(base.join("outside/folder")).unwrap();
+        std::fs::write(base.join("outside/victim"), "0123456789").unwrap();
+        std::fs::write(base.join("share/bait"), "").unwrap();
+        let base = base.canonicalize().unwrap();
+        let mut guest = Guest::new(&base.join("share"), false);
+        if guest.symlink(1, "try", "bait").is_err() && cfg!(windows) {
+            eprintln!("no symbolic links here: not tested");
+            return None;
+        }
+        guest.ask(OP_UNLINK, 1, &text(&["try"])).unwrap();
+        Some(base)
+    }
+
+    fn untouched(base: PathBuf) {
+        let outside = base.join("outside");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 2);
+        assert!(outside.join("folder").is_dir());
+        assert_eq!(std::fs::read(outside.join("victim")).unwrap(), b"0123456789");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(outside.join("victim")).unwrap().permissions().mode() & 0o111, 0);
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// `cd a/outside; mv a b; ln -s .. a`: the node of a/outside is b/outside now, not ../outside.
+    #[test]
+    fn a_link_where_a_moved_folder_was_leads_nowhere() {
+        let Some(base) = folders("moved") else { return };
+        let mut guest = Guest::new(&base.join("share"), false);
+        let a = guest.mkdir(1, "a").unwrap();
+        let inner = guest.mkdir(a, "outside").unwrap();
+        guest.rename(1, "a", 1, "b").unwrap();
+        guest.symlink(1, "a", "..").unwrap();
+        assert_eq!(guest.lookup(inner, "victim"), Err(ENOENT));
+        guest.create(inner, "planted").unwrap();
+        assert!(base.join("share/b/outside/planted").is_file());
+        assert_eq!(guest.lookup(1, "b"), Ok(a));
+        assert_eq!(guest.lookup(a, "outside"), Ok(inner));
+        untouched(base);
+    }
+
+    /// The same folder shared twice: one is not told what the other renames.
+    #[test]
+    fn a_link_put_by_another_mount_leads_nowhere() {
+        let Some(base) = folders("twice") else { return };
+        let mut one = Guest::new(&base.join("share"), false);
+        let mut two = Guest::new(&base.join("share"), false);
+        let d = one.mkdir(1, "d").unwrap();
+        let inner = one.mkdir(d, "outside").unwrap();
+        two.rename(1, "d", 1, "e").unwrap();
+        two.symlink(1, "d", "..").unwrap();
+        one.reaches_nothing(inner);
+        two.ask(OP_UNLINK, 1, &text(&["d"])).unwrap();
+        two.symlink(1, "d", if cfg!(windows) { r"..\outside" } else { "../outside" }).unwrap();
+        one.reaches_nothing(d);
+        untouched(base);
+    }
+
+    /// A link's node used as a folder or a file, which the guest's own kernel never does.
+    #[test]
+    fn a_links_node_is_only_a_link() {
+        let Some(base) = folders("node") else { return };
+        let mut guest = Guest::new(&base.join("share"), false);
+        let folder = guest.symlink(1, "d", if cfg!(windows) { r"..\outside" } else { "../outside" }).unwrap();
+        guest.reaches_nothing(folder);
+        let file = guest.symlink(1, "f", if cfg!(windows) { r"..\outside\victim" } else { "../outside/victim" }).unwrap();
+        for flags in [0, 1, 2, 0o1001, 0o2001] {
+            assert!(guest.ask(OP_OPEN, file, &numbers(&[flags, 0])).is_err());
+        }
+        assert!(guest.create(1, "f").is_err());
+        assert!(guest.setattr(file, SETATTR_SIZE, 3, 0).is_err());
+        let _ = guest.setattr(file, SETATTR_MODE, 0, 0o777);
+        untouched(base);
+    }
+
+    /// A link renamed over a file that is open: the handle's file is what changes.
+    #[test]
+    fn an_open_file_replaced_by_a_link() {
+        let Some(base) = folders("replaced") else { return };
+        let mut guest = Guest::new(&base.join("share"), false);
+        let (file, fh) = guest.create(1, "f").unwrap();
+        guest.symlink(1, "l", if cfg!(windows) { r"..\outside\victim" } else { "../outside/victim" }).unwrap();
+        guest.rename(1, "l", 1, "f").unwrap();
+        guest.setattr(file, SETATTR_SIZE, 3, 0).unwrap();
+        guest.setattr(file, SETATTR_MODE, 0, 0o777).unwrap();
+        assert!(guest.ask(OP_OPEN, file, &numbers(&[2, 0])).is_err());
+        // the size it was given, in the file that is left (fuse_attr after fuse_attr_out's 16)
+        assert_eq!(guest.ask(OP_GETATTR, file, &[0; 16]).unwrap()[24..32], 3u64.to_le_bytes());
+        guest.ask(OP_RELEASE, file, &fh.to_le_bytes()).unwrap();
+        assert_eq!(guest.ask(OP_GETATTR, file, &[0; 16]), Err(ENOENT));
+        untouched(base);
+    }
+
+    #[test]
+    fn which_links_stay_inside() {
+        for (target, depth) in [("x", 0), ("x/y", 0), (".", 0), ("./x", 0), ("..", 1), ("../x", 1), ("../../x/y", 2), (".././../x", 2), ("...", 0), ("..x/y", 0)] {
+            assert!(stays_inside(target, depth) || (cfg!(windows) && target == "..."), "{target} at {depth}");
+        }
+        for (target, depth) in [("/", 9), ("/etc/passwd", 9), ("..", 0), ("../x", 0), ("../../x", 1), (".././../x", 1), ("x/../y", 9), ("x/../../y", 9), ("../x/..", 9)] {
+            assert!(!stays_inside(target, depth), "{target} at {depth}");
+        }
+    }
+
+    /// Links that lead out are links to the guest, and nothing to follow for the host.
+    #[test]
+    fn links_out_are_marked_files() {
+        let Some(base) = folders("out") else { return };
+        let share = base.join("share");
+        let mut guest = Guest::careful(&share);
+        let is_link = |path: &str| std::fs::symlink_metadata(share.join(path)).unwrap().is_symlink();
+        let a = guest.mkdir(1, "a").unwrap();
+        let b = guest.mkdir(a, "b").unwrap();
+        if let Err(error) = guest.symlink(1, "etc", "/etc") {
+            assert_eq!(error, EACCES);
+            eprintln!("no marks on this file system: not tested");
+            return;
+        }
+        guest.symlink(1, "up", "../outside/victim").unwrap();
+        guest.symlink(b, "in", "../../bait").unwrap();
+        guest.symlink(b, "through", "x/../../..").unwrap();
+        assert!(!is_link("etc") && !is_link("up") && !is_link("a/b/through"));
+        assert!(is_link("a/b/in") || cfg!(windows));
+        assert_eq!((guest.read_link(1, "etc"), guest.read_link(1, "up")), ("/etc".into(), "../outside/victim".into()));
+        assert_eq!((guest.read_link(b, "in"), guest.read_link(b, "through")), ("../../bait".into(), "x/../../..".into()));
+
+        // moved up, over a file: it would lead out from there
+        guest.rename(b, "in", 1, "bait").unwrap();
+        assert!(!is_link("bait"));
+        assert_eq!(guest.read_link(1, "bait"), "../../bait");
+        assert_eq!(guest.lookup(b, "in"), Err(ENOENT));
+        // moved up as far as it may
+        guest.symlink(b, "one", "../x").unwrap();
+        guest.rename(b, "one", a, "one").unwrap();
+        assert!(is_link("a/one") || cfg!(windows));
+
+        // folders: refused only when a link in them would lead out
+        let c = guest.mkdir(b, "c").unwrap();
+        guest.symlink(c, "deep", "../../../bait").unwrap();
+        guest.rename(b, "c", b, "d").unwrap();
+        if is_link("a/b/d/deep") {
+            assert_eq!(guest.rename(a, "b", 1, "b"), Err(EXDEV));
+            assert_eq!(guest.rename(b, "d", a, "d"), Err(EXDEV));
+        }
+        guest.ask(OP_UNLINK, c, &text(&["deep"])).unwrap();
+        guest.rename(a, "b", 1, "b").unwrap();
+        assert_eq!(guest.read_link(b, "through"), "x/../../..");
+
+        // no link of the host's leads out, and the guest can take its own away
+        let left: Vec<_> = std::fs::read_dir(&share).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert!(!left.iter().any(|name| name.to_string_lossy().starts_with(".collabo-link")), "{left:?}");
+        guest.ask(OP_UNLINK, 1, &text(&["etc"])).unwrap();
+        assert!(!share.join("etc").exists());
+        untouched(base);
+    }
+
+    #[test]
+    fn names_that_are_no_name() {
+        let Some(base) = folders("names") else { return };
+        let mut guest = Guest::new(&base.join("share"), false);
+        for name in ["", ".", "..", "../outside", "/etc", "a/b"] {
+            assert!(guest.lookup(1, name).is_err() && guest.create(1, name).is_err() && guest.mkdir(1, name).is_err(), "{name:?}");
+            assert!(guest.symlink(1, name, "x").is_err() && guest.rename(1, "bait", 1, name).is_err() && guest.rename(1, name, 1, "x").is_err());
+        }
+        if cfg!(windows) {
+            assert!(guest.lookup(1, r"..\outside").is_err() && guest.create(1, "bait:stream").is_err() && guest.lookup(1, "C:").is_err());
+        }
+        untouched(base);
+    }
+
+    #[test]
+    fn a_read_only_share_changes_nothing() {
+        let Some(base) = folders("ro") else { return };
+        let mut guest = Guest::new(&base.join("share"), true);
+        let bait = guest.lookup(1, "bait").unwrap();
+        for result in [
+            guest.create(1, "x").map(|_| ()),
+            guest.mkdir(1, "x").map(|_| ()),
+            guest.symlink(1, "x", "y").map(|_| ()),
+            guest.rename(1, "bait", 1, "x"),
+            guest.ask(OP_UNLINK, 1, &text(&["bait"])).map(|_| ()),
+            guest.ask(OP_OPEN, bait, &numbers(&[1, 0])).map(|_| ()),
+            guest.ask(OP_OPEN, bait, &numbers(&[0o1000, 0])).map(|_| ()),
+            guest.setattr(bait, SETATTR_SIZE, 0, 0).map(|_| ()),
+            guest.setattr(bait, SETATTR_MODE, 0, 0o777).map(|_| ()),
+        ] {
+            assert_eq!(result, Err(EROFS));
+        }
+        untouched(base);
+    }
+
+    /// Set-id bits would let the host's other users run the guest's program as this one.
+    #[cfg(unix)]
+    #[test]
+    fn no_set_id_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(base) = folders("setid") else { return };
+        let mut guest = Guest::new(&base.join("share"), false);
+        let bait = guest.lookup(1, "bait").unwrap();
+        guest.setattr(bait, SETATTR_MODE, 0, 0o6755).unwrap();
+        assert_eq!(std::fs::metadata(base.join("share/bait")).unwrap().permissions().mode() & 0o7777, 0o755);
+        untouched(base);
+    }
+
+    /// Nodes follow renames, over other nodes too, and none is left behind once forgotten.
+    #[test]
+    fn renames_keep_the_nodes_right() {
+        let Some(base) = folders("nodes") else { return };
+        let mut guest = Guest::new(&base.join("share"), false);
+        let a = guest.mkdir(1, "a").unwrap();
+        let b = guest.mkdir(1, "b").unwrap();
+        let (x, x_handle) = guest.create(a, "x").unwrap();
+        let (y, y_handle) = guest.create(b, "y").unwrap();
+        guest.rename(a, "x", b, "y").unwrap(); // y is gone
+        guest.rename(1, "b", a, "b").unwrap(); // a/b/y
+        assert_eq!((guest.lookup(1, "a"), guest.lookup(a, "b"), guest.lookup(b, "y")), (Ok(a), Ok(b), Ok(x)));
+        assert_eq!(guest.lookup(1, "b"), Err(ENOENT));
+        assert!(guest.rename(1, "a", b, "a").is_err()); // into itself
+        for (node, handle) in [(x, x_handle), (y, y_handle)] {
+            guest.ask(OP_RELEASE, node, &handle.to_le_bytes()).unwrap();
+        }
+        for node in [y, x, b, a] {
+            guest.ask(OP_FORGET, node, &u64::MAX.to_le_bytes()).unwrap();
+        }
+        assert_eq!((guest.0.nodes.len(), guest.0.ids.len()), (1, 0));
+        untouched(base);
+    }
+
+    /// What a link leads to is looked for in the share alone.
+    #[test]
+    fn a_links_target_is_not_asked_of_the_host() {
+        let Some(base) = folders("target") else { return };
+        let mut guest = Guest::new(&base.join("share"), false);
+        let a = guest.mkdir(1, "a").unwrap();
+        guest.mkdir(a, "b").unwrap();
+        for (target, folder) in [("b", true), ("../a", true), ("..", true), ("../bait", false), ("../../outside", false), ("nowhere", false)] {
+            assert_eq!(guest.0.leads_to_folder(a, target), folder, "{target}");
+        }
+        for target in ["/", "/etc", r"\\server\share", "//server/share", r"C:\Windows", "C:"] {
+            assert!(!guest.0.leads_to_folder(a, target), "{target}");
+        }
+        untouched(base);
+    }
 }
