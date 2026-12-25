@@ -819,7 +819,8 @@
 +			/* "rd_fd<<<word": the word expanded as a file name is
 +			 * (one word: no splitting, no globbing), and a newline */
 +			char *word, *p;
-+
+ 
+-		if (redir->rd_dup == REDIRFD_TO_FILE) {
 +			if (redir->rd_filename == NULL) {
 +				syntax_error("invalid redirect");
 +				return 1;
@@ -833,8 +834,7 @@
 +			setup_heredoc_text(redir, p, p);
 +			continue;
 +		}
- 
--		if (redir->rd_dup == REDIRFD_TO_FILE) {
++
 +		if (redir->rd_dup == REDIRFD_TO_WORD) {
 +			/* "rd_fd>&word", "rd_fd<&word": the word expanded now, to
 +			 * a number (dup it) or "-" (close rd_fd); else, as bash
@@ -923,7 +923,57 @@
  		int rcode;
  		debug_printf_exec("pseudo_exec: run_list\n");
  		reset_traps_to_defaults();
-@@ -10008,7 +10558,7 @@
+@@ -9496,6 +10046,12 @@
+ //and in SH_STANDALONE mode, "find" is not execed,
+ //therefore CLOEXEC on saved fd does not help.
+ 			rcode = run_list(command->group) & 0xff;
++		} else if (G.o_opt[OPT_O_ERREXIT] && G.errexit_depth == 0) {
++			/* run_list() takes a failed group for one whose failure
++			 * was ignored inside; this one did not run at all */
++			restore_redirects(squirrel);
++			G.last_exitcode = rcode;
++			hush_exit(rcode);
+ 		}
+ 		restore_redirects(squirrel);
+ 		IF_HAS_KEYWORDS(if (pi->pi_inverted) rcode = !rcode;)
+@@ -9810,6 +10366,7 @@
+ #endif
+ 	smallint last_followup;
+ 	smalluint rcode;
++	int sv_errexit_depth = G.errexit_depth;
+ #if ENABLE_HUSH_IF || ENABLE_HUSH_CASE
+ 	smalluint cond_code = 0;
+ #else
+@@ -9873,7 +10430,9 @@
+ 	/* Go through list of pipes, (maybe) executing them. */
+ 	for (; pi; pi = IF_HUSH_LOOPS(rword == RES_DONE ? loop_top : ) pi->next) {
+ 		int r;
+-		int sv_errexit_depth;
++
++		/* However the previous pipe ended (skipped, "continue"...) */
++		G.errexit_depth = sv_errexit_depth;
+ 
+ 		if (G.flag_SIGINT)
+ 			break;
+@@ -9884,11 +10443,16 @@
+ 		debug_printf_exec(": rword:%d cond_code:%d last_rword:%d\n",
+ 				rword, cond_code, last_rword);
+ 
+-		sv_errexit_depth = G.errexit_depth;
++		/* "set -e" ignores failures in conditions, before && and ||,
++		 * and in "! cmd" */
+ 		if (
+ #if ENABLE_HUSH_IF
+ 		    rword == RES_IF || rword == RES_ELIF ||
+ #endif
++#if ENABLE_HUSH_LOOPS
++		    rword == RES_WHILE || rword == RES_UNTIL ||
++#endif
++		    IF_HAS_KEYWORDS(pi->pi_inverted ||)
+ 		    pi->followup != PIPE_SEQ
+ 		) {
+ 			G.errexit_depth++;
+@@ -10008,7 +10572,7 @@
  				char *pattern;
  				debug_printf_exec("expand_string_to_string('%s')\n", *argv);
  				pattern = expand_string_to_string(*argv,
@@ -932,7 +982,35 @@
  						/*unbackslash:*/ 0
  				);
  				/* TODO: which FNM_xxx flags to use? */
-@@ -10312,6 +10862,9 @@
+@@ -10132,10 +10696,17 @@
+ 		/* Handle "set -e" */
+ 		if (rcode != 0 && G.o_opt[OPT_O_ERREXIT]) {
+ 			debug_printf_exec("ERREXIT:1 errexit_depth:%d\n", G.errexit_depth);
+-			if (G.errexit_depth == 0)
++			/* A failure inside {...}, if, for, while, case which is
++			 * not ignored has exited already. If we are here, it was
++			 * ignored there: "{ false && true; }; echo ALIVE" */
++			if (G.errexit_depth == 0
++			 && !(pi->num_cmds == 1
++			     && pi->cmds[0].group
++			     && pi->cmds[0].cmd_type == CMD_NORMAL)
++			) {
+ 				hush_exit(rcode);
++			}
+ 		}
+-		G.errexit_depth = sv_errexit_depth;
+ 
+ 		/* Analyze how result affects subsequent commands */
+ #if ENABLE_HUSH_IF
+@@ -10170,6 +10741,7 @@
+ 		}
+ #endif
+ 	} /* for (pi) */
++	G.errexit_depth = sv_errexit_depth;
+ 
+ #if ENABLE_HUSH_JOB
+ 	G.run_list_level--;
+@@ -10312,6 +10884,9 @@
  	case 'e':
  		G.o_opt[OPT_O_ERREXIT] = state;
  		break;
@@ -942,7 +1020,7 @@
  	case 'o':
  		if (!o_opt) {
  			/* "set -o" or "set +o" without parameter.
-@@ -10500,7 +11053,7 @@
+@@ -10500,7 +11075,7 @@
  	flags = (argv[0] && argv[0][0] == '-') ? OPT_login : 0;
  	while (1) {
  		int opt = getopt(argc, argv, "+" /* stop at 1st non-option */
@@ -951,7 +1029,7 @@
  #if !BB_MMU
  				"$:R:V:"
  # if ENABLE_HUSH_LINENO_VAR
-@@ -10624,6 +11177,7 @@
+@@ -10624,6 +11199,7 @@
  		/*case 'n':*/
  		/*case 'x':*/
  		/*case 'e':*/
@@ -959,7 +1037,7 @@
  		default:
  			if (set_mode(1, opt, NULL) == 0) /* no error */
  				break;
-@@ -10938,6 +11492,28 @@
+@@ -10938,6 +11514,28 @@
  		if (x->b_descr)
  			printf("%-10s%s\n", x->b_cmd, x->b_descr);
  	}

@@ -1524,13 +1524,14 @@ mod tests {
         let (x, x_handle) = guest.create(a, "x").unwrap();
         let (y, y_handle) = guest.create(b, "y").unwrap();
         guest.rename(a, "x", b, "y").unwrap(); // y is gone
+        // (closed first: Windows does not move a folder with an open file in it)
+        for (node, handle) in [(x, x_handle), (y, y_handle)] {
+            guest.ask(OP_RELEASE, node, &handle.to_le_bytes()).unwrap();
+        }
         guest.rename(1, "b", a, "b").unwrap(); // a/b/y
         assert_eq!((guest.lookup(1, "a"), guest.lookup(a, "b"), guest.lookup(b, "y")), (Ok(a), Ok(b), Ok(x)));
         assert_eq!(guest.lookup(1, "b"), Err(ENOENT));
         assert!(guest.rename(1, "a", b, "a").is_err()); // into itself
-        for (node, handle) in [(x, x_handle), (y, y_handle)] {
-            guest.ask(OP_RELEASE, node, &handle.to_le_bytes()).unwrap();
-        }
         for node in [y, x, b, a] {
             guest.ask(OP_FORGET, node, &u64::MAX.to_le_bytes()).unwrap();
         }
