@@ -7,7 +7,7 @@
 #
 #   bash build.sh                    # all stages
 #   FORCE=musl,sysroot,rt bash build.sh
-#   stages: src kheaders musl sysroot rt busybox init hfetch collabo-agentd hostcall collabo-sshagent cpio
+#   stages: src kheaders musl sysroot rt busybox arm64-musl init hfetch collabo-agentd hostcall collabo-sshagent cpio
 set -euo pipefail
 
 U="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -130,6 +130,11 @@ if stage busybox "$U/out/busybox/bin/busybox" "$U/build-busybox.sh" "$U"/patches
   bash "$U/build-busybox.sh"
 fi
 
+# musl's loader for arm64 programs (kernel/arm64-compat), an arm64 file
+if stage arm64-musl "$U/out/arm64-musl/ld-musl-aarch64.so.1" "$U/build-arm64-musl.sh" "$U"/patches/arm64-musl/*.patch; then
+  bash "$U/build-arm64-musl.sh"
+fi
+
 # The kernel rejects modules that V8 refuses to compile, and the host swallows the reason
 # (worker.ts compile_end -> ENOEXEC). Validate here so a bad link fails loudly.
 validate() {
@@ -172,4 +177,6 @@ python3 "$U/mkinitramfs.py" --init "$U/out/init.wasm" --busybox "$U/out/busybox"
   --file usr/sbin/collabo-sshagent="$U/out/collabo-sshagent.wasm" \
   --file usr/sbin/shutdown="$U/rootfs/shutdown" \
   --file usr/bin/version="$U/rootfs/version" \
+  --file lib/ld-musl-aarch64.so.1="$U/out/arm64-musl/ld-musl-aarch64.so.1" \
+  --link lib/libc.musl-aarch64.so.1=ld-musl-aarch64.so.1 \
   --etc "$U/rootfs/etc" -o "$U/out/initramfs.cpio"

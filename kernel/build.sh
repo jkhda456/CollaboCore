@@ -91,6 +91,12 @@ case "$cmd" in
       fi
     done
     [[ ${#already[@]} -eq 0 ]] || echo "== patches already applied: ${already[*]}"
+    # The arm64 compatibility layer, a guest program that is part of the image (CONFIG_ARM64_COMPAT).
+    # It needs the guest's C library, which needs only this tree's headers.
+    [[ -f "$ROOT/../userspace/sysroot/lib/crt1.o" ]] || bash "$ROOT/../userspace/build.sh"
+    bash "$ROOT/arm64-compat/build.sh"
+    cmp -s "$ROOT/arm64-compat/build/arm64-compat.wasm" arch/wasm/kernel/arm64_compat.wasm ||
+      cp "$ROOT/arm64-compat/build/arm64-compat.wasm" arch/wasm/kernel/arm64_compat.wasm
     if [[ ! -f .config ]]; then
       "${MAKE[@]}" defconfig
     elif [[ -n "$config_changed" ]]; then

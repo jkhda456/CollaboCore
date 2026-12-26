@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "collabo-core-engine"
-version = "0.2.27"
+version = "0.3.0"
 dependencies = [
  "aes",
  "anyhow",

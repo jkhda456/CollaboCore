@@ -16,6 +16,7 @@ mod http;
 mod icmp;
 mod image_fs;
 mod intercept;
+mod jit;
 mod log;
 mod machine;
 mod mcp;

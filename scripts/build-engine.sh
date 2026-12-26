@@ -107,8 +107,11 @@ done
 mkdir -p "$OUT/licenses"
 cp "$DISTRO/packages/kernel/LICENSE" "$OUT/licenses/kernel-js.MIT.txt"
 cp "$ROOT/kernel/linux/COPYING" "$OUT/licenses/linux.GPL-2.0.txt"
+# The arm64 compatibility layer in the kernel image: its CPU is unkernel's (GPL-2.0-or-later)
+cp "$ROOT/kernel/arm64-compat/build/unkernel/LICENSE" "$OUT/licenses/arm64-compat-unkernel.GPL-2.0.txt"
 cp "$ROOT/python/src/Python-3.13.14/LICENSE" "$OUT/licenses/python.PSF.txt" 2>/dev/null || true
 cp "$ROOT/userspace/src/busybox/LICENSE" "$OUT/licenses/busybox.GPL-2.0.txt" 2>/dev/null || true
+cp "$ROOT/userspace/out/arm64-musl/COPYRIGHT" "$OUT/licenses/musl-arm64.MIT.txt"
 cp "$ROOT/userspace/src/musl/COPYRIGHT" "$OUT/licenses/musl.MIT.txt" 2>/dev/null || true
 # What python.cpio links in (python/build-deps.sh, build-native.sh). The Python packages in
 # site-packages carry their own license files in their .dist-info directories.
@@ -151,6 +154,7 @@ if [[ -f "$ROOT/tools/out/tools.cpio" ]]; then
   cat "$B/perl-5.44.0/Artistic" - "$B/perl-5.44.0/Copying" <<< $'\n---- or ----\n' \
     > "$OUT/licenses/perl.Artistic-or-GPL.txt"
   cp "$B/git-2.55.0/COPYING" "$OUT/licenses/git.GPL-2.0.txt"
+  cp "$B/bash/src/COPYING" "$OUT/licenses/bash.GPL-3.0.txt"
   cp "$B/screen-5.0.2/COPYING" "$OUT/licenses/screen.GPL-3.0.txt"
   # Subversion's LICENSE also has those of the utf8proc and LZ4 it carries; Apache's NOTICE
   # files go with their licenses

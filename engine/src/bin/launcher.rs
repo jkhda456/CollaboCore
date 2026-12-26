@@ -357,15 +357,23 @@ fn entry_args(manifest: &str, python: bool, tools: bool, app: Option<&Path>) -> 
 
 /// The engine's arguments: the manifest's, launcher.conf's, then the launcher's own. Arguments
 /// with a `--` bring their own command, and `--mcp` takes them from its client; otherwise
-/// launcher.conf's `command` runs, through exec.
+/// launcher.conf's `command` runs. Either command runs through exec, named or not: without it the
+/// engine would start the shell.
 fn engine_args(entry: Vec<String>, conf: &Conf, extra: &[String]) -> Vec<String> {
     let mut args = entry;
     args.extend(conf.args.iter().cloned());
     args.extend(extra.iter().cloned());
-    if !conf.command.is_empty() && !extra.iter().any(|a| a == "--" || a == "--mcp") {
-        if !args.iter().any(|a| a == "exec") {
-            args.insert(0, "exec".into());
-        }
+    // What follows the `--` is the command's own, whatever it looks like.
+    let options = extra.iter().position(|a| a == "--").unwrap_or(extra.len());
+    let own_command = options < extra.len();
+    if extra[..options].iter().any(|a| a == "--mcp") || (!own_command && conf.command.is_empty()) {
+        return args;
+    }
+    let before_command = args.len() - (extra.len() - options);
+    if !args[..before_command].iter().any(|a| a == "exec") {
+        args.insert(0, "exec".into());
+    }
+    if !own_command {
         args.push("--".into());
         args.extend(conf.command.iter().cloned());
     }
@@ -812,7 +820,12 @@ mod tests {
         assert_eq!(engine_args(entry(), &conf, &[]), ["exec", "--kernel", "k", "--cpus", "1", "--", "ls"]);
         let own = ["exec".to_string(), "--".into(), "pwd".into()];
         assert_eq!(engine_args(entry(), &conf, &own), ["--kernel", "k", "--cpus", "1", "exec", "--", "pwd"]);
+        // `launcher -- CMD`, as the help has it: exec is added, whatever words the command holds
+        let own = ["--".to_string(), "exec".into(), "--mcp".into()];
+        let expected = ["exec", "--kernel", "k", "--cpus", "1", "--", "exec", "--mcp"];
+        assert_eq!(engine_args(entry(), &conf, &own), expected);
         let shell = Conf { command: vec![], ..conf };
+        assert_eq!(engine_args(entry(), &shell, &own), expected);
         assert_eq!(engine_args(entry(), &shell, &[]), ["--kernel", "k", "--cpus", "1"]);
     }
 

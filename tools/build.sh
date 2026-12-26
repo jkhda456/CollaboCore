@@ -11,6 +11,7 @@
 #   file      5.48  file(1) and its magic database; gzip, bzip2, xz and lzma looked into (-z) in-process
 #   column    2.42  util-linux's column (tables, -t, -J JSON), with libsmartcols
 #   ripgrep   15.2  rg
+#   bash      5.3   GNU bash, beside sh (busybox hush), which stays the shell (bash/README.md)
 #   perl      5.44  perl, its library and scripts (perldoc, prove, cpan, ...), built with perl-cross
 #   svn       1.15  Subversion: svn, svnadmin, svnlook, svnserve, svnsync, svnrdump, svnmucc,
 #                   svndumpfilter, svnfsfs, svnversion (one program, the others links to it),
@@ -441,6 +442,12 @@ if stage ripgrep "$STAGE/usr/bin/rg"; then
   STAGE="$STAGE" FORCE="$([[ "$FORCE" == *",ripgrep,"* ]] && echo 1 || true)" bash "$N/build-ripgrep.sh"
 fi
 
+STEP=bash  # beside busybox's sh, for what asks for bash by name (tools/bash/README.md)
+if stage bash "$STAGE/usr/bin/bash"; then
+  FORCE="$([[ "$FORCE" == *",bash,"* ]] && echo 1 || true)" bash "$N/bash/build.sh"
+  install -D -m755 "$N/build/bash/bash.wasm" "$STAGE/usr/bin/bash"
+fi
+
 # The image: an overlay after initramfs.cpio (and python.cpio, if present). etc/ssl/cert.pem is the
 # same Mozilla bundle python.cpio carries, so either image alone has a trust store; likewise
 # usr/share/terminfo, which screen needs for the terminal in front of it.
@@ -465,6 +472,8 @@ echo "== cpio"   # always: packing takes a second
     --file usr/bin/column="$STAGE/usr/bin/column" \
     --file usr/bin/rg="$STAGE/usr/bin/rg" \
     --file usr/bin/perl="$STAGE/usr/bin/perl" \
+    --file usr/bin/bash="$STAGE/usr/bin/bash" --link bin/bash=../usr/bin/bash \
+    --file usr/bin/claude-code-install="$N/claude/claude-code-install" \
     $(for f in "$STAGE"/perl-bin/*; do echo "--file usr/bin/${f##*/}=$f"; done) \
     --tree usr/lib/perl5="$STAGE/usr/lib/perl5" \
     --file usr/share/misc/magic.mgc="$STAGE/usr/share/misc/magic.mgc" \

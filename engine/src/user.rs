@@ -48,6 +48,8 @@ pub struct User {
     siginfo_results: Vec<Option<i32>>,
     /// This thread's instances of the process's libraries (dlopen).
     pub dylink: crate::dylink::Thread,
+    /// Code compiled for the program at run time (jit.rs)
+    pub jit: crate::jit::Thread,
     /// The program's own code is running (not the kernel's): an epoch tick here is an interrupt
     /// from user mode ([`on_epoch`]). Set where the host enters the program, cleared where the
     /// program calls into the kernel, each restored on the way back.
@@ -353,12 +355,13 @@ pub fn instantiate(mut store: impl AsContextMut<Data = HostState>, kernel: &Inst
         "linux",
         "syscall",
         move |mut caller: Caller<'_, HostState>, nr: i32, a0: i32, a1: i32, a2: i32, a3: i32, a4: i32, a5: i32| -> Result<i32> {
-            // dlopen's calls, which the engine answers itself (dylink.rs). Like a syscall, not
+            // dlopen's calls, which the engine answers itself (dylink.rs), and jit.rs's. Like a syscall, not
             // preempted: they hold the process's library log (a host lock) while they instantiate
             // libraries, which runs their code; a tick there would hand the CPU to another thread
             // that then waits for the lock in the host, where the kernel cannot run the holder.
             let was = std::mem::replace(&mut caller.data_mut().user.in_user, false);
-            let dylink = crate::dylink::syscall(&mut caller, nr, [a0, a1, a2, a3, a4]);
+            let dylink = crate::dylink::syscall(&mut caller, nr, [a0, a1, a2, a3, a4])
+                .or_else(|| crate::jit::syscall(&mut caller, nr, [a0, a1, a2, a3, a4]));
             caller.data_mut().user.in_user = was;
             if let Some(result) = dylink {
                 return result;
@@ -404,6 +407,7 @@ pub fn instantiate(mut store: impl AsContextMut<Data = HostState>, kernel: &Inst
     state.user.generation += 1;
     // a new instance has none of the process's libraries yet: it catches up when it first syncs
     state.user.dylink = crate::dylink::Thread::default();
+    state.user.jit = crate::jit::Thread::default();
     Ok(())
 }
 
@@ -429,6 +433,7 @@ const NO_TICK: u64 = 1 << 40;
 /// nothing happens.
 pub fn on_epoch(mut store: StoreContextMut<'_, HostState>) -> Result<UpdateDeadline> {
     if store.data().user.in_user {
+        crate::jit::take_finished(&mut store);
         if store.data().user.interrupt.is_none() {
             let kernel = store.data().kernel_instance;
             let found = kernel.and_then(|kernel| kernel.get_typed_func::<(), ()>(&mut store, "user_interrupt").ok());

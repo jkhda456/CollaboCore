@@ -1,0 +1,44 @@
+#!/bin/sh
+# Claude Code for the sandbox: the official arm64 release, unchanged, which the kernel's arm64
+# compatibility layer runs (kernel/arm64-compat). https://claude.ai/install.sh does not know this
+# machine; this takes the same file from the same place and checks it against the release's manifest.
+#
+#   claude-code-install [stable|latest|VERSION] [DIR]
+#
+# DIR (default ~/.local): DIR/share/claude/versions/VERSION, about 340 MB, and DIR/bin/claude, which
+# starts it. The sandbox's home is in memory and gone with it: a DIR under /work stays.
+# The network policy must allow downloads.claude.ai; Claude Code itself needs api.anthropic.com.
+set -eu
+base="${CLAUDE_CODE_RELEASES:-https://downloads.claude.ai/claude-code-releases}"
+platform=linux-arm64-musl
+die() { echo "claude-code-install: $*" >&2; exit 1; }
+version="${1:-latest}"; dir="${2:-$HOME/.local}"
+case "$version" in
+  -h|--help) sed -n '2,/^set -eu/{/^set/!s/^# \{0,1\}//p}' "$0"; exit 0;;
+  stable|latest) version="$(curl -fsSL "$base/$version")" || die "cannot reach $base (does the network policy allow it?)";;
+esac
+case "$version" in *[!0-9A-Za-z.-]*|''|[!0-9]*) die "not a version: $version";; esac
+case "$dir" in /*) ;; *) dir="$PWD/$dir";; esac
+manifest="$(curl -fsSL "$base/$version/manifest.json")" || die "no release $version at $base"
+sum="$(printf '%s' "$manifest" | tr -d ' \n\r\t' | sed -n "s/.*\"$platform\":{\([^}]*\)}.*/\1/p" | sed -n 's/.*"checksum":"\([0-9a-f]\{64\}\)".*/\1/p')"
+[ -n "$sum" ] || die "release $version has no build for $platform"
+versions="$dir/share/claude/versions"; file="$versions/$version"
+mkdir -p "$versions" "$dir/bin"
+if [ -f "$file" ] && echo "$sum  $file" | sha256sum -c >/dev/null 2>&1; then
+  echo "Claude Code $version is there already"
+else
+  new="$versions/.new.$$"; trap 'rm -f "$new"' EXIT
+  echo "fetching Claude Code $version (about 340 MB)"
+  curl -fSL --progress-bar -o "$new" "$base/$version/$platform/claude" || die "the download failed"
+  echo "$sum  $new" | sha256sum -c >/dev/null 2>&1 || die "the file does not match the release's checksum; nothing was installed"
+  chmod 755 "$new"; mv "$new" "$file"; trap - EXIT
+fi
+# its own updater would fetch another release behind your back, for a machine it does not know
+cat > "$dir/bin/claude.new" <<W
+#!/bin/sh
+export DISABLE_AUTOUPDATER=1 SHELL=/bin/bash
+exec "$file" "\$@"
+W
+chmod 755 "$dir/bin/claude.new"; mv "$dir/bin/claude.new" "$dir/bin/claude"
+"$dir/bin/claude" --version || die "installed, but it does not start"
+case ":$PATH:" in *":$dir/bin:"*) echo "start it with: claude";; *) echo "start it with: $dir/bin/claude";; esac
