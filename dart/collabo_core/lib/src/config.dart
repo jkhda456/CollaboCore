@@ -300,12 +300,17 @@ class Mount {
 /// [CollaboCore.start] and [CollaboCore.updatePolicy] fail with bad-request, and the policy
 /// stays as it was.
 ///
+/// `preset:NAME` in either list stands for a named list of rules: the built-in `pypi`,
+/// `crates-io`, `go`, `npm`, `registries` (those four) and `github`, or one of [presetFiles].
+///
+///   NetworkPolicy(allow: ['preset:pypi', 'preset:github'])       // only these
 ///   NetworkPolicy(deny: ['10.0.0.0/8', '172.16.*'])              // by any name
 ///   NetworkPolicy(allow: ['*', '192.168.1.0/24'], privateNetworks: PrivateNetworks.deny)
 class NetworkPolicy {
   const NetworkPolicy({
     this.allow = const ['*'],
     this.deny = const [],
+    this.presetFiles = const [],
     this.allowHostLoopback = false,
     this.secrets = const [],
     this.extraAllowedHeaders = const [],
@@ -323,6 +328,11 @@ class NetworkPolicy {
   /// Who it may never reach, checked first. An address rule here is refused by whatever
   /// name resolves into it too: the address decides, not the name.
   final List<String> deny;
+
+  /// Files on this computer with more presets for `preset:NAME` in [allow] and [deny], written as
+  /// the runtime's app/network-presets.conf is: `[name]`, then one rule per line. One named as a
+  /// built-in preset replaces it. An update without any keeps the files known so far.
+  final List<String> presetFiles;
 
   /// May the sandbox reach services on this computer (localhost, 127.0.0.0/8, ::1, and any name
   /// that resolves to one of those)? Off by default.
@@ -372,6 +382,7 @@ class NetworkPolicy {
   Map<String, Object?> toJson() => {
         'allow': allow,
         'deny': deny,
+        if (presetFiles.isNotEmpty) 'presetFiles': presetFiles,
         'allowHostLoopback': allowHostLoopback,
         'secrets': [for (final s in secrets) s.toJson()],
         'extraAllowedHeaders': extraAllowedHeaders,

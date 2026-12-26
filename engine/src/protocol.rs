@@ -17,7 +17,8 @@
 //! gui {settings of the display in tools.cpio}, addons {name:
 //! settings} (addons.rs), mounts, network {allow,
 //! deny, allowHostLoopback, secrets, extraAllowedHeaders, ask, skipTlsVerify, privateNetworks
-//! ("allow"/"deny"/"only"), vpn (a configuration file's path, or {file | config: its text, dns:
+//! ("allow"/"deny"/"only"), presetFiles ([paths]: more of what "preset:NAME" in allow and deny
+//! may name, presets.rs), vpn (a configuration file's path, or {file | config: its text, dns:
 //! [IP...]}: the guest's network through that tunnel from the start, vpn.rs)}, hostExec, hostFunctions, permissionTimeoutMs, sshAgent ("off",
 //! "ask", "allow"), sshAgentSocket, serial {mode: "off"/"ask"/"allow", devices: [path globs or
 //! usb:VID:PID[:SERIAL]]} (serial.rs), quiet, consoleSize. policy.update takes network, hostExec,
@@ -37,6 +38,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 
 use crate::{addons, agent, console, egress, fs, hostfn, http, image_fs, intercept, machine, net, serial, sshagent, virtio, vpn, vsock, zip};
+use crate::presets::Presets;
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
@@ -1095,14 +1097,19 @@ fn apply_network_policy(policy: &mut http::Policy, value: Option<&Value>) -> std
             .and_then(Value::as_array)
             .map(|items| items.iter().filter_map(Value::as_str).map(|text| text.trim().to_lowercase()).collect())
     };
-    // A rule written wrong (a CIDR block that is not one, a * inside a name) would match
-    // nothing: refused, before anything changes.
-    let (allow, deny) = (list("allow"), list("deny"));
-    for (name, rules) in [("allow", &allow), ("deny", &deny)] {
-        for rule in rules.iter().flatten() {
-            http::check_rule(rule).map_err(|why| format!("network.{name}: {why}"))?;
+    let presets = match fields.get("presetFiles") {
+        None | Some(Value::Null) => policy.presets.clone(),
+        Some(value) => {
+            let files: Option<Vec<&str>> = value.as_array().and_then(|files| files.iter().map(Value::as_str).collect());
+            let files = files.ok_or_else(|| format!("network.presetFiles must be a list of file paths, not {value}"))?;
+            Presets::load(&files).map_err(|why| format!("network.presetFiles: {why}"))?
         }
-    }
+    };
+    // A rule written wrong (a CIDR block that is not one, a * inside a name) or a preset there
+    // is not would match nothing: refused, before anything changes.
+    let rules = |name: &str| list(name).map(|rules| presets.expand(&rules).map_err(|why| format!("network.{name}: {why}"))).transpose();
+    let (allow, deny) = (rules("allow")?, rules("deny")?);
+    policy.presets = presets;
     if let Some(private_networks) = private_networks {
         policy.private_networks = private_networks;
     }
@@ -1227,6 +1234,25 @@ mod tests {
         assert!(wrong.unwrap_err().contains("\"allow\", \"deny\" or \"only\""));
         assert_eq!((policy.private_networks, policy.allow.as_slice()), (PrivateNetworks::Only, &["*".to_string()][..]));
         assert!(network_policy(Some(&json!({"privateNetworks": true}))).is_err());
+    }
+
+    #[test]
+    fn the_app_names_presets_and_their_files() {
+        let mut policy = network_policy(Some(&json!({"allow": ["Preset:PyPI", "example.com"]}))).unwrap();
+        assert_eq!(policy.allow, ["pypi.org", "files.pythonhosted.org", "example.com"]);
+        assert!(network_policy(Some(&json!({"allow": ["preset:none"]}))).err().unwrap().starts_with("network.allow: there is no network preset"));
+        assert!(network_policy(Some(&json!({"presetFiles": "x.conf"}))).err().unwrap().contains("a list of file paths"));
+
+        let file = std::env::temp_dir().join(format!("collabo-presets-{}.conf", std::process::id()));
+        std::fs::write(&file, "[ours]\nmirror.test\n").unwrap();
+        apply_network_policy(&mut policy, Some(&json!({"presetFiles": [file.to_str().unwrap()]}))).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(policy.allow.len(), 3);
+        // A later update still knows the file's presets; one that gets it wrong changes nothing.
+        apply_network_policy(&mut policy, Some(&json!({"allow": ["preset:ours"], "deny": ["preset:github"]}))).unwrap();
+        assert_eq!((policy.allow.as_slice(), policy.deny.len()), (&["mirror.test".to_string()][..], 3));
+        assert!(apply_network_policy(&mut policy, Some(&json!({"presetFiles": ["/no/such.conf"], "allow": ["*"]}))).is_err());
+        assert_eq!(policy.allow, ["mirror.test"]);
     }
 
     #[test]

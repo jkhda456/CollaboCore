@@ -215,6 +215,7 @@ function Build-Platform([string] $P) {
     Copy-Item $Built (Join-Path $Dir "bin\collabo-core-engine.exe")
     Copy-Item (Join-Path $Release "launcher.exe") (Join-Path $Dir "launcher.exe")
     Copy-Item (Join-Path $Root "engine\launcher.conf") (Join-Path $Dir "launcher.conf")
+    Copy-Item (Join-Path $Root "engine\network-presets.conf") (Join-Path $Dir "app\network-presets.conf")
     Copy-Item (Join-Path $Engine "kernel\vmlinux.wasm") (Join-Path $Dir "app\images")
     Copy-Item (Join-Path $Engine "images\*.cpio") (Join-Path $Dir "app\images")
     if (Test-Path (Join-Path $Engine "images\addons")) {

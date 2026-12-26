@@ -6,15 +6,24 @@
 //   host -> guest   'A' argument (repeat; argv[0] is looked up in PATH)
 //                   'E' "NAME=value" environment entry (added to / overriding the agent's own)
 //                   'C' working directory
+//                   'T' columns, rows (u16 each): run it on a terminal of that size: its stdin,
+//                       stdout and stderr are the terminal, whose output comes as '1'
 //                   'S' start (empty)                    — everything above must come first
-//                   'I' stdin bytes; an empty 'I' closes the child's stdin
-//                   'K' signal number (u32) to send to the child
+//                   'I' stdin bytes (what is typed, on a terminal); an empty 'I' closes the
+//                       child's stdin (nothing, on a terminal: that is a typed Ctrl-D)
+//                   'K' signal number (u32) to send to the child; SIGKILL, on a terminal, goes to
+//                       everything started from it
 //   guest -> host   '1' stdout bytes, '2' stderr bytes
 //                   'X' exit: i32, >= 0 exit code, < 0 killed by signal -n    (then the agent closes)
 //                   'F' the command could not be started: error message      (then the agent closes)
 //
+// The connection's end kills the command; on a terminal, everything started from it too (a shell
+// puts its background jobs in process groups of their own), but for what made a session of its own.
+//
 // There is no fork() here: children are started with posix_spawn, one thread per connection.
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -25,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -35,6 +45,9 @@
 #define VMADDR_CID_ANY 0xffffffffu
 #define PORT 1024
 #define MAX_FRAME (4u << 20)
+// Bytes of stdin held for a child that does not read them. With this much waiting, frames stay
+// unread (so the host waits), 'K' included; the end of the connection is still seen.
+#define MAX_PENDING (1u << 20)
 
 extern char **environ;
 
@@ -147,12 +160,49 @@ static char **merge_env(struct list *extra)
 	return env.items;
 }
 
+// A new terminal: its master side, and the path of the side the child opens.
+static int open_terminal(const struct winsize *size, char *path, size_t n)
+{
+	int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+	if (master < 0)
+		return -1;
+	if (grantpt(master) || unlockpt(master) || ptsname_r(master, path, n)) {
+		int e = errno;
+		close(master);
+		errno = e;
+		return -1;
+	}
+	ioctl(master, TIOCSWINSZ, size);
+	return master;
+}
+
+// Kills what is in the session of `leader` (and `leader`, while it has not been waited for).
+static void kill_session(pid_t leader)
+{
+	for (int pass = 0; pass < 2; pass++) { // (twice: for what one of them started meanwhile)
+		DIR *d = opendir("/proc");
+		struct dirent *e;
+		while (d && (e = readdir(d))) {
+			if (!isdigit((unsigned char)e->d_name[0]))
+				continue;
+			pid_t pid = (pid_t)atoi(e->d_name);
+			if (getsid(pid) == leader)
+				kill(pid, SIGKILL);
+		}
+		if (d)
+			closedir(d);
+	}
+}
+
 static void *serve(void *arg)
 {
 	int sock = (int)(intptr_t)arg;
 	struct list argv = { 0 }, extra_env = { 0 };
 	char *cwd = NULL, type, *data;
 	uint32_t len;
+	struct winsize size;
+	int terminal = 0;
+	char tty_path[64];
 
 	for (;;) {
 		if (recv_frame(sock, &type, &data, &len))
@@ -163,7 +213,12 @@ static void *serve(void *arg)
 			push(&extra_env, data);
 		else if (type == 'C')
 			free(cwd), cwd = data;
-		else if (type == 'S') {
+		else if (type == 'T' && len >= 4) {
+			unsigned char *b = (unsigned char *)data;
+			size = (struct winsize){ .ws_col = b[0] | b[1] << 8, .ws_row = b[2] | b[3] << 8 };
+			terminal = 1;
+			free(data);
+		} else if (type == 'S') {
 			free(data);
 			break;
 		} else {
@@ -175,16 +230,32 @@ static void *serve(void *arg)
 		goto out;
 	}
 
-	int in[2], outp[2], errp[2];
-	if (pipe2(in, O_CLOEXEC) || pipe2(outp, O_CLOEXEC) || pipe2(errp, O_CLOEXEC)) {
+	int in[2] = { -1, -1 }, outp[2] = { -1, -1 }, errp[2] = { -1, -1 };
+	if (terminal) {
+		// (read and written through two descriptors, as the pipes are)
+		outp[0] = open_terminal(&size, tty_path, sizeof tty_path);
+		if (outp[0] < 0 || (in[1] = fcntl(outp[0], F_DUPFD_CLOEXEC, 0)) < 0) {
+			fail(sock, "no terminal", errno);
+			if (outp[0] >= 0)
+				close(outp[0]);
+			goto out;
+		}
+	} else if (pipe2(in, O_CLOEXEC) || pipe2(outp, O_CLOEXEC) || pipe2(errp, O_CLOEXEC)) {
 		fail(sock, "pipe", errno);
 		goto out;
 	}
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
-	posix_spawn_file_actions_adddup2(&fa, in[0], 0);
-	posix_spawn_file_actions_adddup2(&fa, outp[1], 1);
-	posix_spawn_file_actions_adddup2(&fa, errp[1], 2);
+	if (terminal) {
+		// Opened in the child, after its setsid: it becomes the session's terminal.
+		posix_spawn_file_actions_addopen(&fa, 0, tty_path, O_RDWR, 0);
+		posix_spawn_file_actions_adddup2(&fa, 0, 1);
+		posix_spawn_file_actions_adddup2(&fa, 0, 2);
+	} else {
+		posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+		posix_spawn_file_actions_adddup2(&fa, outp[1], 1);
+		posix_spawn_file_actions_adddup2(&fa, errp[1], 2);
+	}
 	if (cwd)
 		posix_spawn_file_actions_addchdir_np(&fa, cwd);
 	posix_spawnattr_t attr;
@@ -204,9 +275,12 @@ static void *serve(void *arg)
 	posix_spawn_file_actions_destroy(&fa);
 	posix_spawnattr_destroy(&attr);
 	free(env);
-	close(in[0]), close(outp[1]), close(errp[1]);
+	if (!terminal)
+		close(in[0]), close(outp[1]), close(errp[1]);
 	if (err) {
-		close(in[1]), close(outp[0]), close(errp[0]);
+		close(in[1]), close(outp[0]);
+		if (!terminal)
+			close(errp[0]);
 		char what[300];
 		snprintf(what, sizeof what, "cannot run %s", argv.items[0]);
 		fail(sock, what, err);
@@ -219,16 +293,25 @@ static void *serve(void *arg)
 	// waited for beyond a short grace period after the child itself exits.
 	int status = 0, exited = 0, sock_open = 1;
 	int fds_out[2] = { outp[0], errp[0] };
-	char pending_buf[65536];
+	char *pending_buf = NULL;
 	size_t pending = 0;
 	int stdin_fd = in[1], close_stdin_after_pending = 0;
-	int grace = 0;
+	int grace = 0, host_gone = 0;
 	char buf[65536];
 	for (;;) {
+		if (host_gone && sock_open) { // stop the command
+			sock_open = 0;
+			if (terminal)
+				kill_session(pid);
+			if (!exited) {
+				kill(-pid, SIGKILL);
+				kill(pid, SIGKILL);
+			}
+		}
 		struct pollfd p[4];
 		int np = 0, i_sock = -1, i_out[2] = { -1, -1 }, i_in = -1;
-		if (sock_open && pending == 0)
-			i_sock = np, p[np++] = (struct pollfd){ .fd = sock, .events = POLLIN };
+		if (sock_open)
+			i_sock = np, p[np++] = (struct pollfd){ .fd = sock, .events = pending < MAX_PENDING ? POLLIN : 0 };
 		for (int k = 0; k < 2; k++)
 			if (fds_out[k] >= 0)
 				i_out[k] = np, p[np++] = (struct pollfd){ .fd = fds_out[k], .events = POLLIN };
@@ -253,9 +336,9 @@ static void *serve(void *arg)
 				continue;
 			ssize_t n = read(fds_out[k], buf, sizeof buf);
 			if (n > 0) {
-				if (send_frame(sock, k ? '2' : '1', buf, (uint32_t)n))
-					sock_open = 0;
-			} else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+				if (sock_open && send_frame(sock, k ? '2' : '1', buf, (uint32_t)n))
+					host_gone = 1;
+			} else if (n == 0 || (errno != EINTR && errno != EAGAIN)) { // (a terminal nobody has open: EIO)
 				close(fds_out[k]);
 				fds_out[k] = -1;
 			}
@@ -274,34 +357,46 @@ static void *serve(void *arg)
 		}
 
 		if (i_sock >= 0 && (p[i_sock].revents & (POLLIN | POLLHUP | POLLERR))) {
-			if (recv_frame(sock, &type, &data, &len)) {
-				sock_open = 0; // host gone: stop the command
-				kill(-pid, SIGKILL);
-				kill(pid, SIGKILL);
+			if (pending >= MAX_PENDING || recv_frame(sock, &type, &data, &len)) {
+				host_gone = 1;
 				continue;
 			}
 			if (type == 'I') {
-				if (len == 0) {
+				if (len == 0 && terminal) {
+					;
+				} else if (len == 0) {
 					if (pending)
 						close_stdin_after_pending = 1;
 					else if (stdin_fd >= 0)
 						close(stdin_fd), stdin_fd = -1;
 				} else if (stdin_fd >= 0) {
-					if (len > sizeof pending_buf)
-						len = sizeof pending_buf; // the host sends stdin in chunks below this size
-					memcpy(pending_buf, data, len);
-					pending = len;
+					char *more = realloc(pending_buf, pending + len);
+					if (!more) {
+						free(data);
+						host_gone = 1; // its stdin cannot be given whole
+						continue;
+					}
+					pending_buf = more;
+					memcpy(pending_buf + pending, data, len);
+					pending += len;
 				}
 			} else if (type == 'K' && len >= 4) {
 				uint32_t sig = (unsigned char)data[0] | (unsigned char)data[1] << 8 | (unsigned char)data[2] << 16 | (uint32_t)(unsigned char)data[3] << 24;
-				kill(-pid, (int)sig);
-				kill(pid, (int)sig);
+				if (terminal && sig == SIGKILL) {
+					kill_session(pid);
+					grace = 20; // what left the session may hold the terminal open: not waited for
+				}
+				if (!exited) {
+					kill(-pid, (int)sig);
+					kill(pid, (int)sig);
+				}
 			}
 			free(data);
 		}
 	}
 	if (!exited)
 		waitpid(pid, &status, 0);
+	free(pending_buf);
 	if (stdin_fd >= 0)
 		close(stdin_fd);
 	for (int k = 0; k < 2; k++)

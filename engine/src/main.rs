@@ -28,6 +28,7 @@ mod module_info;
 mod net;
 mod platform;
 mod precompile;
+mod presets;
 mod program_cache;
 mod user;
 mod virtio;
@@ -95,9 +96,13 @@ Network (the guest's sockets and its request API go through the same policy):
   --allow RULE              a host the guest may reach (repeatable; default: any): example.com,
                             *.example.com (its subdomains), *, or an address: an IP, a CIDR
                             block (192.168.1.0/24, fd00::/8) or IPv4 with * for its last
-                            octets (192.168.1.*, 10.*; IPv6 takes a CIDR block)
+                            octets (192.168.1.*, 10.*; IPv6 takes a CIDR block), or
+                            preset:NAME, a named list of these: pypi, crates-io, go, npm,
+                            registries (those four), github, and --network-presets' own
   --deny RULE               one it may not (repeatable, checked first); an address rule is
                             refused by whatever name resolves into it too
+  --network-presets FILE    more presets, or others by the same names (repeatable): [name],
+                            then one rule per line (app/network-presets.conf is an example)
   --no-network              no outbound connections at all
   --allow-loopback          let the guest reach this computer's own services
   --private-networks allow|deny|only
@@ -220,7 +225,7 @@ Examples (in a runtime folder):
 /// The options that take a value, so `--help` can be told from an option's value.
 const TAKES_VALUE: &[&str] = &[
     "--python-image", "--tools-image", "--addon-dir", "--addon", "--addon-config", "--mcpb", "--mcpb-config", "--gui-config", "--kernel",
-    "--initramfs", "--cpus", "--mount", "--allow", "--deny", "--private-networks", "--secret", "--allow-header", "--cwd", "--arg",
+    "--initramfs", "--cpus", "--mount", "--allow", "--deny", "--network-presets", "--private-networks", "--secret", "--allow-header", "--cwd", "--arg",
     "--log-network", "--log-exec", "--log-file", "--log-exec-kinds", "--log-max-size", "--log-rotate", "--serial",
     "--vpn", "--vpn-dns", "--vpn-user", "--vpn-password", "--vpn-psk",
 ];
@@ -695,6 +700,8 @@ fn main() -> Result<()> {
     let mut mounts: Vec<fs::Share> = Vec::new();
     let mut policy = http::Policy::default();
     let mut allow: Vec<String> = Vec::new();
+    let mut deny: Vec<String> = Vec::new();
+    let mut preset_files: Vec<String> = Vec::new();
     let mut network = true;
     let mut log_requests = false;
     let mut log_network: Option<String> = None;
@@ -763,12 +770,13 @@ fn main() -> Result<()> {
                 let spec = argv.next().context("--mount needs HOST:GUEST[:ro]")?;
                 mounts.push(parse_mount(&spec, mounts.len())?);
             }
-            // As the app's lists are: trimmed, lower case, and refused when written wrong.
+            // As the app's lists are: trimmed, lower case, and refused when written wrong (below,
+            // once every --network-presets is known).
             "--allow" | "--deny" => {
-                let rule = argv.next().with_context(|| format!("{argument} needs a host, an IP, a CIDR block or an IPv4 wildcard"))?.trim().to_lowercase();
-                http::check_rule(&rule).map_err(|why| anyhow::anyhow!("{argument} {why}"))?;
-                if argument == "--allow" { allow.push(rule) } else { policy.deny.push(rule) }
+                let rule = argv.next().with_context(|| format!("{argument} needs a host, an IP, a CIDR block, an IPv4 wildcard or preset:NAME"))?.trim().to_lowercase();
+                if argument == "--allow" { allow.push(rule) } else { deny.push(rule) }
             }
+            "--network-presets" => preset_files.push(argv.next().context("--network-presets needs a file")?),
             "--no-network" => network = false,
             "--allow-loopback" => policy.allow_loopback = true,
             "--private-networks" => {
@@ -837,6 +845,9 @@ fn main() -> Result<()> {
         })
         .serve();
     }
+    let presets = presets::Presets::load(&preset_files).map_err(|why| anyhow::anyhow!("--network-presets {why}"))?;
+    let allow = presets.expand(&allow).map_err(|why| anyhow::anyhow!("--allow {why}"))?;
+    policy.deny = presets.expand(&deny).map_err(|why| anyhow::anyhow!("--deny {why}"))?;
     let kernel = std::fs::read(&kernel_path).with_context(|| format!("reading {kernel_path}"))?;
     // The first initramfs (the one with /init) is unpacked into the guest's memory; the archives
     // over it are served from here when they can be (image_fs.rs).

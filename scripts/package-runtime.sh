@@ -117,6 +117,7 @@ for platform in $PLATFORMS; do
   cp "$launcher" "$dir/$(basename "$launcher")"
   chmod +x "$dir/$(basename "$launcher")"
   cp "$ROOT/engine/launcher.conf" "$dir/launcher.conf"
+  cp "$ROOT/engine/network-presets.conf" "$dir/app/network-presets.conf"
   cp "$ENGINE/kernel/vmlinux.wasm" "$dir/app/images/"
   cp "$ENGINE"/images/*.cpio "$dir/app/images/"
   [[ -d "$ENGINE/images/addons" ]] && cp -r "$ENGINE/images/addons" "$dir/app/images/addons"

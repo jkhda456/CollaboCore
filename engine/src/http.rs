@@ -37,6 +37,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use crate::egress::Egress;
+use crate::presets::Presets;
 use crate::vsock::{Vsock, VsockStream};
 
 pub const DEFAULT_PORT: u32 = 1080;
@@ -141,6 +142,9 @@ pub struct Policy {
     pub skip_tls_verify: bool,
     /// The private networks' addresses: allowed, refused, or the only ones (`refuses_address`).
     pub private_networks: PrivateNetworks,
+    /// What `preset:NAME` stands for in the app's lists: allow and deny hold its rules, never
+    /// the name. Kept so that a `policy.update` can use the files the start named.
+    pub presets: Presets,
 }
 
 /// Asks the app whether the guest may reach a host the lists do not name: (via "api" or "net",
@@ -160,6 +164,7 @@ impl Default for Policy {
             ask: false,
             skip_tls_verify: false,
             private_networks: PrivateNetworks::Allow,
+            presets: Presets::default(),
         }
     }
 }

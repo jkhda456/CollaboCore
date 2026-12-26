@@ -3,9 +3,11 @@
 //! One connection per command, frames of type (1 byte) + length (u32 little endian) + payload:
 //!
 //!   host -> guest   'A' argument, 'E' "NAME=value", 'C' working directory, 'S' start,
+//!                   'T' columns, rows (u16 each): run it on a terminal (all output is '1')
 //!                   'I' stdin bytes (an empty 'I' closes it), 'K' signal number (u32)
 //!   guest -> host   '1' stdout, '2' stderr, 'X' exit status (i32, negative = killed by -n),
 //!                   'F' the command could not be started
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -171,6 +173,76 @@ impl Feed {
                 _ => said.extend_from_slice(&payload[..payload.len().min(4096usize.saturating_sub(said.len()))]),
             }
         }
+    }
+}
+
+/// A command on a terminal of its own in the guest, for as long as it runs: what is typed goes in
+/// while its output comes out. Closing it kills everything started from that terminal.
+pub struct Terminal {
+    stream: VsockStream,
+    /// Held while a frame is written, so that two calls typing at once do not mix theirs.
+    typing: Mutex<()>,
+}
+
+pub enum FromTerminal {
+    Output(Vec<u8>),
+    Ended(Exit),
+}
+
+impl Terminal {
+    /// Starts `command` (its `stdin` is not used).
+    pub fn start(stream: VsockStream, command: &Command, columns: u16, rows: u16) -> Result<Terminal> {
+        for argument in &command.argv {
+            stream.write_all(&frame(b'A', argument.as_bytes()))?;
+        }
+        for (name, value) in &command.env {
+            stream.write_all(&frame(b'E', format!("{name}={value}").as_bytes()))?;
+        }
+        if let Some(cwd) = &command.cwd {
+            stream.write_all(&frame(b'C', cwd.as_bytes()))?;
+        }
+        let size = [columns.to_le_bytes(), rows.to_le_bytes()].concat();
+        stream.write_all(&frame(b'T', &size))?;
+        stream.write_all(&frame(b'S', &[]))?;
+        Ok(Terminal { stream, typing: Mutex::new(()) })
+    }
+
+    /// Types `bytes`. Waits while the program leaves a megabyte of what was typed unread.
+    pub fn write(&self, bytes: &[u8]) -> Result<()> {
+        let _alone = self.typing.lock().unwrap();
+        bytes.chunks(32 * 1024).try_for_each(|chunk| self.stream.write_all(&frame(b'I', chunk)))
+    }
+
+    /// Waits for what comes next; for one reader.
+    pub fn next(&self) -> Result<FromTerminal> {
+        let header = self.stream.read_exact(5)?;
+        if header.len() < 5 {
+            bail!("the guest agent closed the connection");
+        }
+        let length = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+        let payload = self.stream.read_exact(length)?;
+        if payload.len() < length {
+            bail!("the guest agent closed the connection mid-frame");
+        }
+        match header[0] {
+            b'1' | b'2' => Ok(FromTerminal::Output(payload)),
+            b'X' => {
+                let status = i32::from_le_bytes(payload.get(..4).unwrap_or(&[0; 4]).try_into().unwrap());
+                Ok(FromTerminal::Ended(if status < 0 { Exit::Signal(-status) } else { Exit::Code(status) }))
+            }
+            b'F' => bail!("{}", String::from_utf8_lossy(&payload)),
+            kind => bail!("unknown frame '{}' from the guest agent", kind as char),
+        }
+    }
+
+    /// Kills everything started from the terminal; that it ended comes from `next`.
+    pub fn kill(&self) -> Result<()> {
+        let _alone = self.typing.lock().unwrap();
+        self.stream.write_all(&frame(b'K', &9u32.to_le_bytes()))
+    }
+
+    pub fn close(&self) {
+        self.stream.close();
     }
 }
 

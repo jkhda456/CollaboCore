@@ -67,7 +67,7 @@ use std::process::Command;
 /// Engine options that take a value, by the name launcher.conf uses.
 const VALUE_KEYS: &[&str] = &[
     "kernel", "initramfs", "python-image", "tools-image", "addon-dir", "cpus", "mount", "cwd",
-    "arg", "allow", "deny", "private-networks", "secret", "allow-header", "addon", "addon-config", "mcpb", "mcpb-config", "gui-config", "log-network", "log-exec", "log-file",
+    "arg", "allow", "deny", "network-presets", "private-networks", "secret", "allow-header", "addon", "addon-config", "mcpb", "mcpb-config", "gui-config", "log-network", "log-exec", "log-file",
     "log-exec-kinds", "log-max-size", "log-rotate", "serial", "vpn", "vpn-dns", "vpn-user",
     "vpn-password", "vpn-psk",
 ];
@@ -76,7 +76,7 @@ const FLAG_KEYS: &[&str] =
     &["no-network", "allow-loopback", "skip-tls-verify", "log-requests", "no-raw", "no-preempt", "no-shared-memory", "allow-outside-links"];
 /// The keys whose value is a host path, relative to the runtime folder.
 const PATH_KEYS: &[&str] =
-    &["kernel", "initramfs", "python-image", "tools-image", "addon-dir", "log-network", "log-exec", "log-file", "vpn", "mcpb"];
+    &["kernel", "initramfs", "python-image", "tools-image", "addon-dir", "log-network", "log-exec", "log-file", "vpn", "mcpb", "network-presets"];
 /// The add-on folder when the manifest names none, relative to the runtime folder.
 const DEFAULT_ADDON_DIR: &str = "app/images/addons";
 /// The config file beside the launcher, read when no --config names one.
@@ -660,6 +660,8 @@ mod tests {
              mount = ~/proj:/proj:ro   # read-only\n\
              cpus = 4\n\
              no-network = yes\n\
+             allow = preset:pypi\n\
+             network-presets = my-presets.conf\n\
              private-networks = deny\n\
              skip-tls-verify = yes\n\
              log-requests = no\n\
@@ -681,7 +683,7 @@ mod tests {
             conf.args,
             [
                 "--mount", "/rt/work:/work", "--mount", "/home/me/proj:/proj:ro", "--cpus", "4",
-                "--no-network", "--private-networks", "deny", "--skip-tls-verify", "--log-network", "/rt/logs/network.log", "--log-exec", "-",
+                "--no-network", "--allow", "preset:pypi", "--network-presets", "/rt/my-presets.conf", "--private-networks", "deny", "--skip-tls-verify", "--log-network", "/rt/logs/network.log", "--log-exec", "-",
                 "--log-file", "/rt/logs/all.log", "--log-max-size", "10M", "--allow-header", "x-auth-token", "--vpn",
                 "/rt/vpn/wg0.conf", "--vpn-dns", "10.66.0.1", "--addon-config", "agent:apiKey=sk-1",
             ]

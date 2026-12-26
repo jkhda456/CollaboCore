@@ -1089,7 +1089,7 @@ impl<'a> Wizard<'a> {
             Field::More => format!("Lists the add-ons of the add-on repository ({}): those not here can be turned on and are downloaded when you save.", self.place.repo),
             Field::Compile => "Compiles the programs of the add-ons it downloads, once the conf is written. Otherwise each compiles in the guest the first time it runs (wpe's browser: about a minute).".into(),
             Field::Internet => "Which hosts the guest may reach: any, only those listed (allow lines), or none.".into(),
-            Field::Allowed => "Hosts separated by commas: example.com, *.example.com, 10.0.0.0/8, 192.168.1.*. The agent's model server is added for it.".into(),
+            Field::Allowed => "Hosts separated by commas: example.com, *.example.com, 10.0.0.0/8, preset:pypi (or crates-io, go, npm, github). The agent's model server is added.".into(),
             Field::Loopback => "Lets the guest reach this computer's own services (localhost, 127.x): a model server running here needs it.".into(),
             Field::Private => "The private networks (10/8, 192.168/16, ...): allow, deny (the internet only) or only (the local networks only).".into(),
             Field::Cpus => "How many virtual CPUs the guest gets.".into(),

@@ -3,6 +3,8 @@
 //! launcher, and its model works in the guest: `run_command`, `read_file`, `write_file`,
 //! `edit_file`. The machine is the one the command line describes (mounts, network policy,
 //! add-ons), as with `exec`; the client cannot change it.
+//! With a `session`, `run_command` runs in a shell that stays (mcp/session.rs), and `write_session`,
+//! `read_session`, `list_sessions` and `close_session` work with what runs there.
 //!
 //! One JSON-RPC message per line; stdout carries nothing else (notices go to stderr; the
 //! guest's console only when the machine fails). Both eras of the protocol are served:
@@ -16,7 +18,7 @@
 //!
 //! Nothing is left out silently: output past `OUTPUT_LIMIT` goes whole into a file in the guest,
 //! which the result names, and a file read in part says where to go on.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -27,6 +29,11 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
 
 use crate::{agent, log, platform, protocol, vsock};
+
+mod plain;
+mod session;
+
+use session::{Session, Stop, Until};
 
 /// The revisions whose requests carry their version themselves, newest first.
 const MODERN: &[&str] = &["2026-07-28"];
@@ -61,6 +68,14 @@ const FILE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reading a folder says only "I/O error" on a shared one.
 const NO_FOLDER: &str = "if [ -d \"$1\" ]; then echo \"$1 is a folder, not a file\" >&2; exit 1; fi;";
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+/// Sessions at a time.
+const SESSIONS: usize = 16;
+/// Seconds `write_session` and `read_session` wait at most when the call does not say.
+const SESSION_WAIT: u64 = 10;
+/// Bytes `write_session` types at once, and in one line: a terminal's line holds no more
+/// (N_TTY_BUF_SIZE), and the kernel drops the rest.
+const TYPED_LIMIT: usize = 64 * 1024;
+const TYPED_LINE: usize = 4095;
 
 /// What the server says of the machine.
 pub struct About {
@@ -89,7 +104,8 @@ impl About {
             (false, false) => "",
         };
         text += "Programs are WebAssembly: native Linux binaries do not run in it. Files and background programs last \
-                 between calls while this server runs; the working directory and variables of a command do not. ";
+                 between calls while this server runs; the working directory and variables of a command last only in a \
+                 session (run_command's `session`), which is also where to run what asks for input or goes on. ";
         if self.mounts.is_empty() {
             text += "No folder of the host is shared: everything in the sandbox is gone when the server stops.";
         } else {
@@ -113,6 +129,10 @@ impl About {
 
     fn tools(&self) -> Value {
         let path = "Path in the sandbox";
+        let session = "The session's name";
+        let wait_for = "Wait until this text appears in the output, not only until the output pauses";
+        let wait = json!({"type": "integer", "minimum": 1, "maximum": TIMEOUT_MAX,
+                          "description": format!("Wait at most this long (default {SESSION_WAIT}); what runs is not stopped")});
         json!([
             {
                 "name": "run_command",
@@ -121,17 +141,20 @@ impl About {
                     "Runs a shell command (sh -c) in the Linux sandbox and returns its output, stdout and stderr together, and its \
                      exit code. It has no stdin or terminal. Output over {} KiB is shown by its beginning and end, and saved \
                      whole in a file in the sandbox that the result names. To leave a program running, send its output elsewhere: \
-                     `server >/tmp/server.log 2>&1 &`.",
+                     `server >/tmp/server.log 2>&1 &`. With `session`, it runs in the shell of that name, started at its first \
+                     use, on a terminal: folder, variables and functions stay for the next command there; after timeout_seconds \
+                     it is not killed but goes on, for read_session and write_session.",
                     OUTPUT_LIMIT / 1024
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "command": {"type": "string", "description": "The command line, a whole script if need be"},
-                        "cwd": {"type": "string", "description": "Directory to run it in"},
-                        "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment variables to add"},
+                        "session": {"type": "string", "description": "Name of the session to run it in (letters, digits, . _ -); without it, a shell of its own"},
+                        "cwd": {"type": "string", "description": "Directory to run it in (a session stays there)"},
+                        "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment variables to add (they stay in a session)"},
                         "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": TIMEOUT_MAX,
-                                            "description": format!("The command is killed after this long (default {TIMEOUT})")},
+                                            "description": format!("The command is killed after this long (default {TIMEOUT}); in a session, left running")},
                     },
                     "required": ["command"],
                     "additionalProperties": false,
@@ -186,6 +209,70 @@ impl About {
                         "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)"},
                     },
                     "required": ["path", "old_text", "new_text"],
+                    "additionalProperties": false,
+                },
+                "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false},
+            },
+            {
+                "name": "write_session",
+                "title": "Type in a session",
+                "description": "Types into the terminal of a session: an answer to what a program asks, a line for a REPL or a debugger, \
+                                or a key such as ctrl-c. Returns what is printed after it, once the output pauses, the shell is back at \
+                                its prompt, or wait_for appears. Give text or key. Start the program first with run_command and a \
+                                short timeout_seconds, or by typing its command line here.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string", "description": session},
+                        "text": {"type": "string", "description": "Text to type; Enter is pressed after it"},
+                        "enter": {"type": "boolean", "description": "false: do not press Enter after text"},
+                        "key": {"type": "string", "description": "A key: ctrl-c, ctrl-d (and any ctrl- letter), enter, tab, esc, backspace, delete, \
+                                                                  up, down, left, right, home, end, page-up, page-down"},
+                        "wait_for": {"type": "string", "description": wait_for},
+                        "timeout_seconds": wait,
+                    },
+                    "required": ["session"],
+                    "additionalProperties": false,
+                },
+                "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": self.network.is_some()},
+            },
+            {
+                "name": "read_session",
+                "title": "Read a session's output",
+                "description": format!(
+                    "Returns what a session printed since it was last read, waiting for the output to pause, for the command to end, or \
+                     for wait_for; and says what the session is doing. Up to {} KiB at a time: call it again for more.",
+                    OUTPUT_LIMIT / 1024
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string", "description": session},
+                        "wait_for": {"type": "string", "description": wait_for},
+                        "timeout_seconds": wait,
+                    },
+                    "required": ["session"],
+                    "additionalProperties": false,
+                },
+                // (what is read is not given again)
+                "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
+            },
+            {
+                "name": "list_sessions",
+                "title": "List the sessions",
+                "description": "Lists the sessions, what each is doing, and how much of its output has not been read.",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+                "annotations": {"readOnlyHint": true, "openWorldHint": false},
+            },
+            {
+                "name": "close_session",
+                "title": "Close a session",
+                "description": "Ends a session: its shell and everything started in it is killed, background programs too. Returns the output \
+                                not read yet.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"session": {"type": "string", "description": session}},
+                    "required": ["session"],
                     "additionalProperties": false,
                 },
                 "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false},
@@ -255,6 +342,9 @@ pub struct Server {
     /// Held while a file is changed, so that two edits at once do not lose one.
     writing: Mutex<()>,
     saved: AtomicU64,
+    sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+    /// Held while a session starts, so that two calls do not start one name twice.
+    starting: Mutex<()>,
 }
 
 impl Server {
@@ -272,6 +362,8 @@ impl Server {
             out: Mutex::new(out),
             writing: Mutex::new(()),
             saved: AtomicU64::new(0),
+            sessions: Mutex::new(BTreeMap::new()),
+            starting: Mutex::new(()),
         })
     }
 
@@ -536,7 +628,12 @@ impl Server {
             log(&format!("[run] {name}"));
         }
         let outcome = match tool {
-            Tool::Run { command, cwd, env, timeout } => self.run_command(call, command, cwd, env, timeout, seen),
+            Tool::Run { session: Some(session), command, cwd, env, timeout } => self.run_in_session(call, &session, command, cwd, env, timeout, seen),
+            Tool::Run { session: None, command, cwd, env, timeout } => self.run_command(call, command, cwd, env, timeout, seen),
+            Tool::Type { session, typed, enter, wait_for, timeout } => self.write_session(call, &session, typed, enter, wait_for, timeout, seen),
+            Tool::Listen { session, wait_for, timeout } => self.read_session(call, &session, wait_for, timeout, seen),
+            Tool::Sessions => Ok(self.list_sessions()),
+            Tool::Close { session } => self.close_session(call, &session),
             Tool::Read { path, offset, limit } => self.read_file(call, &path, offset, limit),
             Tool::Write { path, content } => self.write_file(call, &path, content),
             Tool::Edit { path, old, new, all } => self.edit_file(call, &path, &old, &new, all),
@@ -561,10 +658,7 @@ impl Server {
         if cwd.is_some() {
             command.cwd = cwd;
         }
-        let mut output = Output::new(|| {
-            let path = format!("/tmp/mcp-output/{}.txt", self.saved.fetch_add(1, Ordering::Relaxed) + 1);
-            (agent::connect(&self.vsock, BOOT_TIMEOUT).and_then(|stream| agent::Feed::start(stream, &save_command(&path))), path)
-        });
+        let mut output = Output::new(|| self.save());
         let output_cell = std::cell::RefCell::new(&mut output);
         let mut take = |bytes: &[u8]| {
             seen.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -593,6 +687,226 @@ impl Server {
         let note = note.map(|note| format!("[{note}]\n")).unwrap_or_default();
         content.push(text_block(format!("{note}[{how}]")));
         Ok((Outcome { content, failed: timed_out }, how))
+    }
+
+    /// A new file in the guest for output too long for a result.
+    fn save(&self) -> (Result<agent::Feed>, String) {
+        let path = format!("/tmp/mcp-output/{}.txt", self.saved.fetch_add(1, Ordering::Relaxed) + 1);
+        (agent::connect(&self.vsock, BOOT_TIMEOUT).and_then(|stream| agent::Feed::start(stream, &save_command(&path))), path)
+    }
+
+    fn session(&self, name: &str) -> Result<Arc<Session>> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.get(name).cloned().with_context(|| match sessions.len() {
+            0 => format!("there is no session {name}, nor any other: run_command with session starts one"),
+            _ => format!("there is no session {name}; there are: {}", sessions.keys().cloned().collect::<Vec<_>>().join(", ")),
+        })
+    }
+
+    /// The session of that name, started when there is none; whether it was.
+    fn session_or_new(&self, name: &str, cwd: Option<String>) -> Result<(Arc<Session>, bool)> {
+        let _alone = self.starting.lock().unwrap();
+        {
+            let sessions = self.sessions.lock().unwrap();
+            if let Some(session) = sessions.get(name) {
+                return Ok((session.clone(), false));
+            }
+            if sessions.len() >= SESSIONS {
+                bail!("there are {SESSIONS} sessions already, the most there can be: close_session ends one ({})", sessions.keys().cloned().collect::<Vec<_>>().join(", "));
+            }
+        }
+        let nonce = session::new_nonce();
+        let folder = format!("/tmp/.mcp-session-{nonce}");
+        let command = Session::command(&folder, &nonce, cwd.or_else(|| self.about.cwd.clone()));
+        let terminal = agent::Terminal::start(agent::connect(&self.vsock, BOOT_TIMEOUT)?, &command, session::COLUMNS, session::ROWS)?;
+        let session = Session::start(name, folder, nonce, terminal)?;
+        self.sessions.lock().unwrap().insert(name.to_string(), session.clone());
+        Ok((session, true))
+    }
+
+    /// Ends a session and forgets it.
+    fn drop_session(&self, call: &Call, session: &Arc<Session>) {
+        session.close();
+        let mut sessions = self.sessions.lock().unwrap();
+        // (not another one started under its name since)
+        if sessions.get(&session.name).is_some_and(|there| Arc::ptr_eq(there, session)) {
+            sessions.remove(&session.name);
+        }
+        drop(sessions);
+        let _ = self.step(call, &["rm", "-rf", "--", &session.folder], Vec::new(), 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_in_session(&self, call: &Call, name: &str, command: String, cwd: Option<String>, env: Vec<(String, String)>, timeout: u64, seen: &AtomicU64) -> Result<(Outcome, String)> {
+        // (a new shell that begins in `cwd`: one that is not there is an error, as without a session)
+        let (session, new) = self.session_or_new(name, cwd.clone())?;
+        let Some(alone) = session.read() else { bail!("{}", in_use(name)) };
+        if session.ended().is_some() {
+            return self.tell_ended(call, &session, &alone, "; the command was not run: call again for a new session of that name");
+        }
+        if !session.is_waiting() {
+            bail!(
+                "session {name} is busy, and the command was not run: {}. read_session reads its output, write_session types to it \
+                 (key ctrl-c stops a program), and another session name is another shell",
+                session.status()
+            );
+        }
+        let script = session.script(&command, cwd.as_deref().filter(|_| !new), &env);
+        self.step(call, &["/bin/sh", "-c", "cat > \"$1\"", "sh", &format!("{}/run", session.folder)], script.into_bytes(), 0)?;
+        let before = session.type_command(&command, &call.cancelled)?;
+        let mut output = Output::new(|| self.save());
+        let stop = session.follow(&alone, Until::Command, usize::MAX, Instant::now() + Duration::from_secs(timeout), &call.cancelled, |text| {
+            seen.fetch_add(text.len() as u64, Ordering::Relaxed);
+            output.push(text.as_bytes());
+        });
+        if stop == Stop::Cancelled {
+            session.type_in(&[3])?;
+            bail!("cancelled");
+        }
+        let (text, note) = output.finish();
+        let how = match stop {
+            Stop::Done(Some(code)) => format!("exit code {code}"),
+            Stop::Done(None) => "interrupted".into(),
+            Stop::Ended => format!("session {name} {}; it is gone, and what is started under its name next is a new one", session.status()),
+            _ => format!("still running after {timeout} s: read_session reads on, write_session types to it (key ctrl-c stops it)"),
+        };
+        if stop == Stop::Ended {
+            self.drop_session(call, &session);
+        }
+        let mut content = Vec::new();
+        if let Some(before) = before {
+            // (as long as any output: up to a megabyte may have waited)
+            let mut output = Output::new(|| self.save());
+            output.push(before.as_bytes());
+            let (before, note) = output.finish();
+            let note = note.map(|note| format!("[{note}]\n")).unwrap_or_default();
+            content.push(text_block(format!("[printed in the session before this command:]\n{before}\n{note}[the command's output:]")));
+        }
+        if !text.is_empty() {
+            content.push(text_block(text));
+        }
+        let mut notes: Vec<String> = new.then(|| format!("new session {name}")).into_iter().collect();
+        notes.extend(note);
+        notes.push(how.clone());
+        content.push(text_block(notes.iter().map(|note| format!("[{note}]")).collect::<Vec<_>>().join("\n")));
+        Ok((Outcome { content, failed: false }, how))
+    }
+
+    /// The rest of the output of a session that ended by itself, which is then forgotten.
+    fn tell_ended(&self, call: &Call, session: &Arc<Session>, alone: &session::Reading, and: &str) -> Result<(Outcome, String)> {
+        let mut text = String::new();
+        let stop = session.follow(alone, Until::Now, OUTPUT_LIMIT, Instant::now(), &call.cancelled, |more| text += more);
+        let mut how = format!("session {} {}{and}", session.name, session.status());
+        if stop == Stop::Full {
+            how += "; there is more of its output: read_session goes on";
+        } else {
+            self.drop_session(call, session);
+        }
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(text_block(text));
+        }
+        content.push(text_block(format!("[{how}]")));
+        Ok((Outcome { content, failed: true }, how))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_session(&self, call: &Call, name: &str, typed: Vec<u8>, enter: bool, wait_for: Option<String>, timeout: u64, seen: &AtomicU64) -> Result<(Outcome, String)> {
+        let session = self.session(name)?;
+        let alone = session.read();
+        if let (Some(alone), Some(_)) = (&alone, session.ended()) {
+            return self.tell_ended(call, &session, alone, "; nothing was typed");
+        }
+        let lines = typed.iter().filter(|&&byte| byte == b'\r').count() * enter as usize;
+        session.type_in(&typed)?;
+        let Some(alone) = alone else {
+            let how = "typed; another call is waiting for this session's output, and what comes goes to its result".to_string();
+            return Ok((Outcome { content: vec![text_block(format!("[{how}]"))], failed: false }, how));
+        };
+        let until = match &wait_for {
+            Some(text) => Until::Text { text, after_lines: lines, prompt: true },
+            None => Until::Quiet,
+        };
+        self.listen(call, &session, &alone, until, wait_for.as_deref(), timeout, seen)
+    }
+
+    fn read_session(&self, call: &Call, name: &str, wait_for: Option<String>, timeout: u64, seen: &AtomicU64) -> Result<(Outcome, String)> {
+        let session = self.session(name)?;
+        let Some(alone) = session.read() else { bail!("{}", in_use(name)) };
+        let until = match &wait_for {
+            Some(text) => Until::Text { text, after_lines: 0, prompt: false },
+            None => Until::Quiet,
+        };
+        self.listen(call, &session, &alone, until, wait_for.as_deref(), timeout, seen)
+    }
+
+    /// What a session prints until `until`, and what it is doing then.
+    #[allow(clippy::too_many_arguments)]
+    fn listen(&self, call: &Call, session: &Arc<Session>, alone: &session::Reading, until: Until, wait_for: Option<&str>, timeout: u64, seen: &AtomicU64) -> Result<(Outcome, String)> {
+        let mut text = String::new();
+        let stop = session.follow(alone, until, OUTPUT_LIMIT, Instant::now() + Duration::from_secs(timeout), &call.cancelled, |more| {
+            seen.fetch_add(more.len() as u64, Ordering::Relaxed);
+            text += more;
+        });
+        let mut notes = Vec::new();
+        match (stop, wait_for) {
+            (Stop::Cancelled, _) => bail!("cancelled"),
+            (Stop::Found, _) => {}
+            (Stop::Full, _) => notes.push("there is more output: read_session goes on".to_string()),
+            (Stop::Timeout, Some(wait_for)) => notes.push(format!("{wait_for:?} did not appear within {timeout} s")),
+            (_, Some(wait_for)) => notes.push(format!("{wait_for:?} did not appear")),
+            (Stop::Timeout, None) if text.is_empty() => notes.push(format!("nothing printed within {timeout} s")),
+            (Stop::Timeout, None) => notes.push(format!("still printing after {timeout} s")),
+            _ if text.is_empty() => notes.push("nothing new was printed".into()),
+            _ => {}
+        }
+        match stop {
+            Stop::Done(Some(code)) => notes.push(format!("the command ended: exit code {code}")),
+            Stop::Done(None) => notes.push("the command was interrupted".into()),
+            _ => {}
+        }
+        if let Stop::Done(_) = stop {
+            session.is_waiting(); // (its prompt comes right after)
+        }
+        notes.push(format!("session {}: {}", session.name, session.status()));
+        if stop == Stop::Ended {
+            self.drop_session(call, session);
+            notes.push("it is gone, and what is started under its name next is a new one".into());
+        }
+        let how = notes.join("; ");
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(text_block(text));
+        }
+        content.push(text_block(format!("[{how}]")));
+        Ok((Outcome { content, failed: false }, how))
+    }
+
+    fn list_sessions(&self) -> (Outcome, String) {
+        let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        let lines: Vec<String> = sessions.iter().map(|session| format!("{}: {}; {} bytes not read", session.name, session.status(), session.unread())).collect();
+        let text = if lines.is_empty() { "no sessions: run_command with session starts one".into() } else { lines.join("\n") };
+        (Outcome { content: vec![text_block(text)], failed: false }, format!("{} sessions", lines.len()))
+    }
+
+    fn close_session(&self, call: &Call, name: &str) -> Result<(Outcome, String)> {
+        let session = self.session(name)?;
+        let mut content = Vec::new();
+        let mut notes = Vec::new();
+        // (a call that reads it now gets the rest, and hears of the end)
+        if let Some(alone) = session.read() {
+            let mut output = Output::new(|| self.save());
+            session.follow(&alone, Until::Now, usize::MAX, Instant::now(), &call.cancelled, |more| output.push(more.as_bytes()));
+            let (text, note) = output.finish();
+            if !text.is_empty() {
+                content.push(text_block(text));
+            }
+            notes.extend(note);
+        }
+        self.drop_session(call, &session);
+        notes.push(format!("closed session {name}"));
+        content.push(text_block(format!("[{}]", notes.join("; "))));
+        Ok((Outcome { content, failed: false }, format!("closed session {name}")))
     }
 
     fn read_file(&self, call: &Call, path: &str, offset: u64, limit: u64) -> Result<(Outcome, String)> {
@@ -672,6 +986,10 @@ impl Server {
     }
 }
 
+fn in_use(name: &str) -> String {
+    format!("another call is waiting for session {name}'s output: write_session can type to it meanwhile, or cancel that call")
+}
+
 fn server_info() -> Value {
     json!({"name": "collabo-core", "title": "collaboCore sandbox", "version": platform::VERSION})
 }
@@ -743,10 +1061,14 @@ fn image_type(head: &[u8]) -> Option<&'static str> {
 /// A checked tools/call.
 #[derive(Debug, PartialEq)]
 enum Tool {
-    Run { command: String, cwd: Option<String>, env: Vec<(String, String)>, timeout: u64 },
+    Run { session: Option<String>, command: String, cwd: Option<String>, env: Vec<(String, String)>, timeout: u64 },
     Read { path: String, offset: u64, limit: u64 },
     Write { path: String, content: String },
     Edit { path: String, old: String, new: String, all: bool },
+    Type { session: String, typed: Vec<u8>, enter: bool, wait_for: Option<String>, timeout: u64 },
+    Listen { session: String, wait_for: Option<String>, timeout: u64 },
+    Sessions,
+    Close { session: String },
 }
 
 impl Tool {
@@ -763,21 +1085,26 @@ impl Tool {
             Some(_) => return refused(INVALID_PARAMS, "arguments must be an object"),
         };
         match name {
-            "run_command" | "read_file" | "write_file" | "edit_file" => Ok(Tool::arguments(name, arguments)),
+            "run_command" | "read_file" | "write_file" | "edit_file" | "write_session" | "read_session" | "list_sessions" | "close_session" => Ok(Tool::arguments(name, arguments)),
             _ => refused(INVALID_PARAMS, format!("Unknown tool: {name}")),
         }
     }
 
     fn arguments(name: &str, arguments: &Map<String, Value>) -> std::result::Result<Tool, String> {
         let known: &[&str] = match name {
-            "run_command" => &["command", "cwd", "env", "timeout_seconds"],
+            "run_command" => &["command", "session", "cwd", "env", "timeout_seconds"],
             "read_file" => &["path", "offset", "limit"],
             "write_file" => &["path", "content"],
-            _ => &["path", "old_text", "new_text", "replace_all"],
+            "edit_file" => &["path", "old_text", "new_text", "replace_all"],
+            "write_session" => &["session", "text", "enter", "key", "wait_for", "timeout_seconds"],
+            "read_session" => &["session", "wait_for", "timeout_seconds"],
+            "list_sessions" => &[],
+            _ => &["session"],
         };
         // (an argument ignored would be a call that did something else than was asked)
         if let Some(unknown) = arguments.keys().find(|key| !known.contains(&key.as_str())) {
-            return Err(format!("{name} has no argument {unknown}: it takes {}", known.join(", ")));
+            let takes = if known.is_empty() { "none".into() } else { known.join(", ") };
+            return Err(format!("{name} has no argument {unknown}: it takes {takes}"));
         }
         let given = |key: &str| arguments.get(key).filter(|value| !value.is_null());
         let optional = |key: &str| match given(key) {
@@ -807,8 +1134,19 @@ impl Tool {
                     _ => format!("{key} must be a whole number from 1 to {most}"),
                 }),
         };
+        let session = |given: String| match given.len() {
+            1..=64 if given.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) => Ok(given),
+            _ => Err("session must be a name of 1 to 64 letters, digits, '.', '_' or '-'".to_string()),
+        };
+        let truth = |key: &str, default: bool| match given(key) {
+            None => Ok(default),
+            Some(Value::Bool(value)) => Ok(*value),
+            Some(_) => Err(format!("{key} must be true or false")),
+        };
+        let wait_for = || optional("wait_for").map(|text| text.filter(|text| !text.is_empty()));
         Ok(match name {
             "run_command" => Tool::Run {
+                session: optional("session")?.map(session).transpose()?,
                 command: word("command", text("command")?)?,
                 cwd: optional("cwd")?.map(|cwd| word("cwd", cwd)).transpose()?.filter(|cwd| !cwd.is_empty()),
                 env: match given("env") {
@@ -827,29 +1165,59 @@ impl Tool {
             },
             "read_file" => Tool::Read { path: path()?, offset: number("offset", 1, u64::MAX)?, limit: number("limit", READ_LINES, u64::MAX)? },
             "write_file" => Tool::Write { path: path()?, content: text("content")? },
+            "write_session" => {
+                let (typed, enter) = match (optional("text")?, optional("key")?) {
+                    (Some(text), None) => {
+                        let enter = truth("enter", true)?;
+                        // (Enter is a carriage return, in the text too; one at its end is that Enter)
+                        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+                        let text = if enter { text.strip_suffix('\r').unwrap_or(&text).to_string() + "\r" } else { text };
+                        if text.len() > TYPED_LIMIT {
+                            return Err(format!("text is {} bytes, more than the {TYPED_LIMIT} that can be typed at once: write_file it, and have the program read the file", text.len()));
+                        }
+                        if text.split('\r').any(|line| line.len() > TYPED_LINE) {
+                            return Err(format!("text has a line over {TYPED_LINE} bytes, more than a terminal takes: write_file it, and have the program read the file"));
+                        }
+                        (text.into_bytes(), true)
+                    }
+                    (None, Some(name)) => {
+                        if given("enter").is_some() {
+                            return Err("enter goes with text, not with key".into());
+                        }
+                        (session::key(&name).ok_or_else(|| format!("there is no key {name:?}: see write_session's description of key"))?, false)
+                    }
+                    _ => return Err("write_session needs text or key, one of them".into()),
+                };
+                Tool::Type { session: session(text("session")?)?, typed, enter, wait_for: wait_for()?, timeout: number("timeout_seconds", SESSION_WAIT, TIMEOUT_MAX)? }
+            }
+            "read_session" => Tool::Listen { session: session(text("session")?)?, wait_for: wait_for()?, timeout: number("timeout_seconds", SESSION_WAIT, TIMEOUT_MAX)? },
+            "list_sessions" => Tool::Sessions,
+            "close_session" => Tool::Close { session: session(text("session")?)? },
             _ => Tool::Edit {
                 path: path()?,
                 old: text("old_text")?,
                 new: text("new_text")?,
-                all: match given("replace_all") {
-                    None => false,
-                    Some(Value::Bool(all)) => *all,
-                    Some(_) => return Err("replace_all must be true or false".into()),
-                },
+                all: truth("replace_all", false)?,
             },
         })
     }
 
-    /// The call as the exec log has it (never a variable's value or a file's content).
+    /// The call as the exec log has it (never a variable's value, a file's content or what is typed).
     fn log_line(&self) -> String {
         match self {
-            Tool::Run { command, cwd, .. } => {
+            Tool::Run { session, command, cwd, .. } => {
+                let session = session.as_deref().map(|session| format!(" session={session}")).unwrap_or_default();
                 let cwd = cwd.as_deref().map(|cwd| format!(" cwd={}", log::quote(cwd))).unwrap_or_default();
-                format!("run_command{cwd}: {}", log::quote_all(&["sh", "-c", command]))
+                format!("run_command{session}{cwd}: {}", log::quote_all(&["sh", "-c", command]))
             }
             Tool::Read { path, .. } => format!("read_file: {}", log::quote(path)),
             Tool::Write { path, .. } => format!("write_file: {}", log::quote(path)),
             Tool::Edit { path, .. } => format!("edit_file: {}", log::quote(path)),
+            // (it may be a password)
+            Tool::Type { session, typed, .. } => format!("write_session: {session}, {} bytes", typed.len()),
+            Tool::Listen { session, .. } => format!("read_session: {session}"),
+            Tool::Sessions => "list_sessions".into(),
+            Tool::Close { session } => format!("close_session: {session}"),
         }
     }
 }
@@ -1047,7 +1415,7 @@ mod tests {
             assert_eq!(answers[0]["result"]["protocolVersion"], given);
             assert!(answers[0]["result"]["instructions"].as_str().unwrap().contains("/work is the host's /home/me/p"));
             assert_eq!(answers[1]["id"], "a");
-            assert_eq!(answers[1]["result"]["tools"].as_array().unwrap().len(), 4);
+            assert_eq!(answers[1]["result"]["tools"].as_array().unwrap().len(), 8);
             assert!(answers[1]["result"].get("ttlMs").is_none());
             assert_eq!(answers[2]["error"]["code"], METHOD_NOT_FOUND);
         }
@@ -1085,9 +1453,17 @@ mod tests {
         assert_eq!(parse("rm", json!({})).unwrap_err().code, INVALID_PARAMS);
         assert_eq!(
             parse("run_command", json!({"command": "ls", "env": {"A": "b"}, "timeout_seconds": 5.0})).unwrap(),
-            Ok(Tool::Run { command: "ls".into(), cwd: None, env: vec![("A".into(), "b".into())], timeout: 5 })
+            Ok(Tool::Run { session: None, command: "ls".into(), cwd: None, env: vec![("A".into(), "b".into())], timeout: 5 })
         );
         assert_eq!(parse("read_file", json!({"path": "a", "limit": null})).unwrap(), Ok(Tool::Read { path: "a".into(), offset: 1, limit: READ_LINES }));
+        let typed = |arguments: Value| match parse("write_session", arguments).unwrap().unwrap() {
+            Tool::Type { typed, enter, .. } => (String::from_utf8(typed).unwrap(), enter),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(typed(json!({"session": "a", "text": "x\ny"})), ("x\ry\r".into(), true));
+        assert_eq!(typed(json!({"session": "a", "text": "x\n"})), ("x\r".into(), true));
+        assert_eq!(typed(json!({"session": "a", "text": "x", "enter": false})), ("x".into(), true));
+        assert_eq!(typed(json!({"session": "a", "key": "ctrl-c"})), ("\u{3}".into(), false));
         for (name, arguments, says) in [
             ("run_command", json!({}), "needs command"),
             ("run_command", json!({"command": "a\u{0}b"}), "NUL"),
@@ -1098,6 +1474,13 @@ mod tests {
             ("read_file", json!({"path": "a", "offset": -1}), "1 or more"),
             ("write_file", json!({"path": "a"}), "needs content"),
             ("edit_file", json!({"path": "a", "old_text": "b", "new_text": "c", "replace_all": "yes"}), "true or false"),
+            ("run_command", json!({"command": "ls", "session": "a b"}), "must be a name"),
+            ("write_session", json!({"session": "a"}), "text or key"),
+            ("write_session", json!({"session": "a", "text": "b", "key": "enter"}), "one of them"),
+            ("write_session", json!({"session": "a", "key": "f99"}), "no key"),
+            ("write_session", json!({"session": "a", "text": "x".repeat(TYPED_LINE + 1)}), "a line over"),
+            ("read_session", json!({}), "needs session"),
+            ("list_sessions", json!({"session": "a"}), "takes none"),
         ] {
             let said = parse(name, arguments).unwrap().unwrap_err();
             assert!(said.contains(says), "{said}");
