@@ -1,0 +1,179 @@
+diff --git a/coreutils/tac.c b/coreutils/tac.c
+index 6d3ea9c..d9577b6 100644
+--- a/coreutils/tac.c
++++ b/coreutils/tac.c
+@@ -23,95 +23,109 @@
+ //kbuild:lib-$(CONFIG_TAC) += tac.o
+ 
+ //usage:#define tac_trivial_usage
+-//usage:	"[FILE]..."
++//usage:	"[-br] [-s SEP] [FILE]..."
+ //usage:#define tac_full_usage "\n\n"
+-//usage:	"Concatenate FILEs and print them in reverse"
++//usage:	"Print FILEs with their lines in reverse\n"
++//usage:     "\n	-s SEP	Lines end with SEP, not a newline ('': NUL)"
++//usage:     "\n	-r	SEP is a basic regular expression"
++//usage:     "\n	-b	SEP is before the lines, not after them"
+ 
+ #include "libbb.h"
++#include "xregex.h"
+ 
+ /* This is a NOEXEC applet. Be very careful! */
+ 
+-struct lstring {
+-	int size;
+-	char buf[1];
+-};
+-
+ int tac_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int tac_main(int argc UNUSED_PARAM, char **argv)
+ {
+-	char **name;
+-	FILE *f;
+-	struct lstring *line = NULL;
+-	llist_t *list = NULL;
++	enum {
++		OPT_b = 1 << 0,
++		OPT_r = 1 << 1,
++		OPT_s = 1 << 2,
++	};
++	const char *separator = "\n";
++	size_t separator_len;
++	unsigned opt;
++	regex_t regex;
+ 	int retval = EXIT_SUCCESS;
+ 
+-#if ENABLE_DESKTOP
+-/* tac from coreutils 6.9 supports:
+-       -b, --before
+-              attach the separator before instead of after
+-       -r, --regex
+-              interpret the separator as a regular expression
+-       -s, --separator=STRING
+-              use STRING as the separator instead of newline
+-We support none, but at least we will complain or handle "--":
+-*/
+-	getopt32(argv, "");
++	opt = getopt32long(argv, "brs:",
++			"before\0"    No_argument       "b"
++			"regex\0"     No_argument       "r"
++			"separator\0" Required_argument "s"
++			, &separator);
+ 	argv += optind;
+-#else
+-	argv++;
+-#endif
++	separator_len = strlen(separator);
++	if (!separator_len)
++		separator_len = 1; /* a NUL */
++	if (opt & OPT_r)
++		xregcomp(&regex, separator, REG_NEWLINE);
+ 	if (!*argv)
+ 		*--argv = (char *)"-";
+-	/* We will read from last file to first */
+-	name = argv;
+-	while (*name)
+-		name++;
+ 
+ 	do {
+-		int ch, i;
++		char *data, *p, *end;
++		char **starts = NULL; /* of the records */
++		unsigned n = 0;
++		size_t size = INT_MAX - 4095;
++		int fd = open_or_warn_stdin(*argv);
+ 
+-		name--;
+-		f = fopen_or_warn_stdin(*name);
+-		if (f == NULL) {
+-			/* error message is printed by fopen_or_warn_stdin */
++		if (fd < 0) {
++			retval = EXIT_FAILURE;
++			continue;
++		}
++		data = xmalloc_read(fd, &size);
++		if (fd != STDIN_FILENO)
++			close(fd);
++		if (!data) {
++			bb_simple_perror_msg(*argv);
+ 			retval = EXIT_FAILURE;
+ 			continue;
+ 		}
++		end = data + size;
++		starts = xrealloc_vector(starts, 8, n);
++		starts[n++] = data;
++		p = data;
++		while (p < end) {
++			char *found;
++			size_t len = separator_len;
+ 
+-		errno = i = 0;
+-		do {
+-			ch = fgetc(f);
+-			if (ch != EOF) {
+-				if (!(i & 0x7f))
+-					/* Grow on every 128th char */
+-					line = xrealloc(line, i + 0x7f + sizeof(int) + 1);
+-				line->buf[i++] = ch;
++			if (opt & OPT_r) {
++				regmatch_t match;
++				/* (a NUL ends what regexec sees: go on after it) */
++				if (regexec(&regex, p, 1, &match, p == data || p[-1] == '\n' ? 0 : REG_NOTBOL) != 0) {
++					p += strlen(p) + 1;
++					continue;
++				}
++				found = p + match.rm_so;
++				len = match.rm_eo - match.rm_so;
++				if (len == 0) {
++					p = found + 1;
++					continue;
++				}
++			} else {
++				found = memmem(p, end - p, separator, len);
++				if (!found)
++					break;
+ 			}
+-			if (ch == '\n' || (ch == EOF && i != 0)) {
+-				line = xrealloc(line, i + sizeof(int));
+-				line->size = i;
+-				llist_add_to(&list, line);
+-				line = NULL;
+-				i = 0;
++			p = found + len;
++			if (opt & OPT_b) {
++				if (found != data) {
++					starts = xrealloc_vector(starts, 8, n);
++					starts[n++] = found;
++				}
++			} else if (p < end) {
++				starts = xrealloc_vector(starts, 8, n);
++				starts[n++] = p;
+ 			}
+-		} while (ch != EOF);
+-		/* fgetc sets errno to ENOENT on EOF, we don't want
+-		 * to warn on this non-error! */
+-		if (errno && errno != ENOENT) {
+-			bb_simple_perror_msg(*name);
+-			retval = EXIT_FAILURE;
+ 		}
+-	} while (name != argv);
+-
+-	while (list) {
+-		line = (struct lstring *)list->data;
+-		xwrite(STDOUT_FILENO, line->buf, line->size);
+-		if (ENABLE_FEATURE_CLEAN_UP) {
+-			free(llist_pop(&list));
+-		} else {
+-			list = list->link;
++		while (n) {
++			fwrite(starts[n - 1], 1, end - starts[n - 1], stdout);
++			end = starts[--n];
+ 		}
+-	}
++		free(starts);
++		free(data);
++	} while (*++argv);
+ 
+-	return retval;
++	fflush_stdout_and_exit(retval);
+ }

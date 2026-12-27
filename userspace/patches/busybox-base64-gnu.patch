@@ -1,0 +1,381 @@
+diff --git a/coreutils/uudecode.c b/coreutils/uudecode.c
+index 59768f8..a73fa55 100644
+--- a/coreutils/uudecode.c
++++ b/coreutils/uudecode.c
+@@ -178,180 +178,239 @@ int uudecode_main(int argc UNUSED_PARAM, char **argv)
+ #endif
+ 
+ //config:config BASE32
+-//config:	bool "base32 (5.5 kb)"
++//config:	bool "base32 (4.9 kb)"
+ //config:	default y
+ //config:	help
+ //config:	Base32 encode and decode
+-
++//config:
+ //config:config BASE64
+-//config:	bool "base64 (5.3 kb)"
++//config:	bool "base64 (4.9 kb)"
+ //config:	default y
+ //config:	help
+ //config:	Base64 encode and decode
++//config:
++//config:config BASENC
++//config:	bool "basenc"
++//config:	default y
++//config:	help
++//config:	Encode and decode base64, base64url, base32, base32hex, base16, base2
++
++//applet:IF_BASE32(APPLET_ODDNAME(base32, baseNUM, BB_DIR_USR_BIN, BB_SUID_DROP, base32))
++//applet:IF_BASE64(APPLET_ODDNAME(base64, baseNUM, BB_DIR_USR_BIN, BB_SUID_DROP, base64))
++//applet:IF_BASENC(APPLET_ODDNAME(basenc, baseNUM, BB_DIR_USR_BIN, BB_SUID_DROP, basenc))
++
++//kbuild:lib-$(CONFIG_BASE32) += uudecode.o
++//kbuild:lib-$(CONFIG_BASE64) += uudecode.o
++//kbuild:lib-$(CONFIG_BASENC) += uudecode.o
+ 
+ //usage:#define base32_trivial_usage
+-//usage:	"[-d] [-w COL] [FILE]"
++//usage:       "[-d [-i]] [-w COL] [FILE]"
+ //usage:#define base32_full_usage "\n\n"
+ //usage:       "Base32 encode or decode FILE to standard output\n"
+ //usage:     "\n	-d	Decode data"
+ //usage:     "\n	-w COL	Wrap lines at COL (default 76, 0 disables)"
+-////usage:     "\n	-i	When decoding, ignore non-alphabet characters"
+-
++//usage:     "\n	-i	When decoding, ignore characters that are not of the alphabet"
++//usage:
+ //usage:#define base64_trivial_usage
+-//usage:	"[-d] [-w COL] [FILE]"
++//usage:       "[-d [-i]] [-w COL] [FILE]"
+ //usage:#define base64_full_usage "\n\n"
+ //usage:       "Base64 encode or decode FILE to standard output\n"
+ //usage:     "\n	-d	Decode data"
+ //usage:     "\n	-w COL	Wrap lines at COL (default 76, 0 disables)"
+-///////:     "\n	-i	When decoding, ignore non-alphabet characters"
+-// -i is accepted but has no effect: currently, decode_base32/64() functions
+-// (called via read_base64()) skip invalid chars unconditionally.
+-
+-//                 APPLET_ODDNAME:name    main     location    suid_type     help
+-//applet:IF_BASE32(APPLET_ODDNAME(base32, baseNUM, BB_DIR_BIN, BB_SUID_DROP, base32))
+-//applet:IF_BASE64(APPLET_ODDNAME(base64, baseNUM, BB_DIR_BIN, BB_SUID_DROP, base64))
++//usage:     "\n	-i	When decoding, ignore characters that are not of the alphabet"
++//usage:
++//usage:#define basenc_trivial_usage
++//usage:       "--base64|--base64url|--base32|--base32hex|--base16|--base2msbf|--base2lsbf\n"
++//usage:       "	[-d [-i]] [-w COL] [FILE]"
++//usage:#define basenc_full_usage "\n\n"
++//usage:       "Encode or decode FILE to standard output\n"
++//usage:     "\n	-d	Decode data"
++//usage:     "\n	-w COL	Wrap lines at COL (default 76, 0 disables)"
++//usage:     "\n	-i	When decoding, ignore characters that are not of the alphabet"
++
++#if ENABLE_BASE32 || ENABLE_BASE64 || ENABLE_BASENC
++
++struct base_encoding {
++	const char *alphabet;
++	uint8_t bits;        /* of a character */
++	uint8_t group_bytes; /* these bytes are... */
++	uint8_t group_chars; /* ...these characters, filled up with = */
++	uint8_t lsb_first;
++};
++
++static const char base_names[] ALIGN1 =
++	"base64\0" "base64url\0" "base32\0" "base32hex\0" "base16\0" "base2msbf\0" "base2lsbf\0";
++
++static const struct base_encoding encodings[] = {
++	{ "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", 6, 3, 4 },
++	{ "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", 6, 3, 4 },
++	{ "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 5, 5, 8 },
++	{ "0123456789ABCDEFGHIJKLMNOPQRSTUV", 5, 5, 8 },
++	{ "0123456789ABCDEF", 4, 1, 2 },
++	{ "01", 1, 1, 8 },
++	{ "01", 1, 1, 8, 1 },
++};
++
++static void base_encode(FILE *src, const struct base_encoding *e, unsigned wrap)
++{
++	unsigned column = 0, mask = (1 << e->bits) - 1;
+ 
+-//kbuild:lib-$(CONFIG_BASE64) += uudecode.o
+-//kbuild:lib-$(CONFIG_BASE32) += uudecode.o
++	for (;;) {
++		uint64_t v = 0;
++		unsigned count = 0, i, chars;
++		int c;
+ 
+-#if ENABLE_BASE32 || ENABLE_BASE64
++		while (count < e->group_bytes && (c = getc(src)) != EOF) {
++			v = (v << 8) | (unsigned char)c;
++			count++;
++		}
++		if (count == 0)
++			break;
++		v <<= 8 * (e->group_bytes - count);
++		chars = (count * 8 + e->bits - 1) / e->bits;
++		for (i = 0; i < e->group_chars; i++) {
++			unsigned at = e->lsb_first ? i : e->group_chars - 1 - i;
++			putchar(i < chars ? e->alphabet[(v >> (at * e->bits)) & mask] : '=');
++			if (wrap && ++column == wrap) {
++				putchar('\n');
++				column = 0;
++			}
++		}
++	}
++	if (column)
++		putchar('\n');
++}
+ 
+-# if ENABLE_BASE32
+-static void bb_b32encode(char *p, const void *src, int length)
++/* As GNU: newlines are nothing, anything else that is not of the alphabet an error (-i: nothing,
++ * too) after what was good; the = at the end may be missing */
++static void base_decode(FILE *src, const struct base_encoding *e, int ignore)
+ {
+-#define tbl bb_uuenc_tbl_base32
+-	const unsigned char *s = src;
+-
+-	/* Transform 5x8 bits to 8x5 bits */
+-	while (length > 0) {
+-		unsigned cur, next;
+-
+-		length--;
+-		cur = *s++;
+-		*p++ = tbl[cur >> 3];			// xxxxx--- -------- -------- -------- --------
+-		cur &= 7;
+-
+-		next = 0;
+-		if (--length >= 0)
+-			next = *s++;
+-		*p++ = tbl[(cur << 2) + (next >> 6)];	// -----xxx xx------ -------- -------- --------
+-		cur = next & 0x3f;
+-
+-		*p++ = tbl[cur >> 1];			// -------- --xxxxx- -------- -------- --------
+-		cur &= 1;
+-
+-		next = 0;
+-		if (--length >= 0)
+-			next = *s++;
+-		*p++ = tbl[(cur << 4) + (next >> 4)];	// -------- -------x xxxx---- -------- --------
+-		cur = next & 0xf;
+-
+-		next = 0;
+-		if (--length >= 0)
+-			next = *s++;
+-		*p++ = tbl[(cur << 1) + (next >> 7)];	// -------- -------- ----xxxx x------- --------
+-		cur = next & 0x7f;
+-
+-		*p++ = tbl[cur >> 2];			// -------- -------- -------- -xxxxx-- --------
+-		cur &= 3;
+-
+-		next = 0;
+-		if (--length >= 0)
+-			next = *s++;
+-		*p++ = tbl[(cur << 3) + (next >> 5)];	// -------- -------- -------- ------xx xxx-----
+-		cur = next & 0x1f;
+-
+-		*p++ = tbl[cur];			// -------- -------- -------- -------- ---xxxxx
++	signed char values[256];
++	unsigned count = 0, pads = 0, i;
++	uint64_t v = 0;
++
++	memset(values, -1, sizeof(values));
++	for (i = 0; e->alphabet[i]; i++) {
++		values[(unsigned char)e->alphabet[i]] = i;
++		if (e->bits == 4)
++			values[tolower(e->alphabet[i])] = i;
+ 	}
+-#undef tbl
+-	/* Zero-terminate */
+-	*p = '\0';
+-	/* Pad as necessary */
+-	length = ((-length) * 3) >> 1; /* -4 => 6 pad chars, -3 => 4, -2 => 3, -1 => 1 */
+-	while (length--) {
+-		*--p = '=';
++	for (;;) {
++		unsigned chars, bytes;
++		int c = getc(src);
++
++		if (c == '\n')
++			continue;
++		if (c != EOF && c != '=' && values[c] < 0) {
++			if (ignore)
++				continue;
++			goto bad;
++		}
++		if (c == '=' && e->group_bytes == 1) {
++			if (ignore)
++				continue;
++			goto bad;
++		}
++		if (c == EOF) {
++			if (count == 0)
++				return;
++			/* no = at all, or all of them */
++			if (pads)
++				goto bad;
++		} else if (c == '=') {
++			chars = count;
++			/* 1, 3 or 6 characters are no whole number of bytes */
++			if (chars * e->bits < 8 || chars * e->bits % 8 >= e->bits)
++				goto bad;
++			if (count + ++pads < e->group_chars)
++				continue;
++		} else {
++			if (pads)
++				goto bad;
++			v = e->lsb_first ? v | ((uint64_t)values[c] << count) : (v << e->bits) | values[c];
++			if (++count < e->group_chars)
++				continue;
++		}
++		chars = count;
++		bytes = chars * e->bits / 8;
++		i = chars * e->bits % 8;
++		if (i >= e->bits || (i && (v & ((1 << i) - 1)))) {
++			/* left over bits that no encoder makes */
++			if (i < e->bits)
++				count = 0;
++			v >>= i;
++			while (bytes)
++				putchar(v >> (8 * --bytes));
++			goto bad_written;
++		}
++		v >>= i;
++		while (bytes)
++			putchar(v >> (8 * --bytes));
++		if (c == EOF)
++			return;
++		count = pads = 0;
++		v = 0;
++	}
++ bad:
++	{
++		unsigned left = count * e->bits % 8, bytes = count * e->bits / 8;
++		if (!e->lsb_first) {
++			v >>= left;
++			while (bytes)
++				putchar(v >> (8 * --bytes));
++		}
+ 	}
++ bad_written:
++	fflush_all();
++	bb_simple_error_msg_and_die("invalid input");
+ }
+-# else
+-void bb_b32encode(char *p, const void *src, int length); /* undefined */
+-# endif
+ 
+ int baseNUM_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int baseNUM_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	FILE *src_stream;
+-	unsigned opts;
++	unsigned opts, which;
++	const char *wrap_str = NULL;
+ 	unsigned col = 76;
+ 
+-	opts = getopt32(argv, "^" "diw:+" "\0" "?1"/* 1 arg max*/, &col);
++#if ENABLE_LONG_OPTS
++	static const char longopts[] ALIGN1 =
++		"decode\0"         No_argument       "d"
++		"ignore-garbage\0" No_argument       "i"
++		"wrap\0"           Required_argument "w"
++		/* basenc's: in the order of encodings[] */
++		"base64\0"         No_argument       "\xff"
++		"base64url\0"      No_argument       "\xfe"
++		"base32\0"         No_argument       "\xfd"
++		"base32hex\0"      No_argument       "\xfc"
++		"base16\0"         No_argument       "\xfb"
++		"base2msbf\0"      No_argument       "\xfa"
++		"base2lsbf\0"      No_argument       "\xf9";
++#endif
++	opts = getopt32long(argv, "^" "diDw:" "\0" "?1"/* 1 arg max*/, longopts, &wrap_str);
+ 	argv += optind;
++	if (wrap_str)
++		col = xatou(wrap_str);
++
++	which = index_in_strings(base_names, applet_name);
++	if (applet_name[4] == 'n') { /* basenc */
++		if (!(opts >> 4)) {
++			bb_simple_error_msg("missing encoding type");
++			bb_show_usage();
++		}
++		which = 31 - __builtin_clz(opts >> 4);
++	} else if (opts >> 4) {
++		bb_show_usage();
++	}
+ 
+ 	if (!argv[0])
+ 		*--argv = (char*)"-";
+ 	src_stream = xfopen_stdin(argv[0]);
+-	if (opts & 1) {
+-		/* -d: decode */
+-		int flags = (unsigned char)EOF;
+-		if (ENABLE_BASE32 && (!ENABLE_BASE64 || applet_name[4] == '3'))
+-			flags = ((unsigned char)EOF) | BASE64_32;
+-		read_base64(src_stream, stdout, flags);
+-	} else {
+-		enum {
+-			SRC_BUF_SIZE = 3 * 5 * 32, /* this *MUST* be a multiple of 3 and 5 */
+-			DST_BUF_SIZE = 8 * ((SRC_BUF_SIZE + 4) / 5), /* max growth on encode (base32 case) */
+-		};
+-		/* Use one buffer for both input and output:
+-		 * encoding reads input "left-to-right",
+-		 * it's safe to place source at the end of the buffer and
+-		 * overwrite it while encoding, just be careful to have a gap.
+-		 */
+-		char dst_buf[((DST_BUF_SIZE + /*gap:*/ 16) /*round up to 16:*/ | 0xf) + 1];
+-#define src_buf (dst_buf + sizeof(dst_buf) - SRC_BUF_SIZE)
+-		int src_fd, rem;
+-
+-		src_fd = fileno(src_stream);
+-		rem = 0;
+-		while (1) {
+-			size_t size = full_read(src_fd, src_buf, SRC_BUF_SIZE);
+-			if ((ssize_t)size < 0)
+-				bb_simple_perror_msg_and_die(bb_msg_read_error);
+-			if (size == 0) {
+-				if (rem != 0) bb_putchar('\n');
+-				break;
+-			}
+-
+-			/* Encode the buffer we just read in */
+-			if (ENABLE_BASE32 && (!ENABLE_BASE64 || applet_name[4] == '3')) {
+-				bb_b32encode(dst_buf, src_buf, size);
+-				size = 8 * ((size + 4) / 5);
+-			} else {
+-				bb_uuencode(dst_buf, src_buf, size, bb_uuenc_tbl_base64);
+-				size = 4 * ((size + 2) / 3);
+-			}
+-
+-			if (col == 0) {
+-				fputs_stdout(dst_buf);
+-			} else {
+-				char *result = dst_buf;
+-				if (rem == 0)
+-					rem = col;
+-				while (1) {
+-					int out = size < rem ? size : rem;
+-					rem -= out;
+-					printf(rem != 0 ? "%.*s" : "%.*s\n", out, result);
+-					if (rem != 0)
+-						break;
+-					size -= out;
+-					if (size == 0)
+-						break;
+-					result += out;
+-					rem = col;
+-				}
+-			}
+-		}
+-#undef src_buf
+-	}
+-
++	if (opts & (1 | 4))
++		base_decode(src_stream, &encodings[which], opts & 2);
++	else
++		base_encode(src_stream, &encodings[which], col);
++	die_if_ferror(src_stream, argv[0]);
+ 	fflush_stdout_and_exit_SUCCESS();
+ }
+ #endif

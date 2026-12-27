@@ -10,8 +10,10 @@
 //! does: the engine's `compile` command (engine/src/precompile.rs) with the conf's preemption
 //! setting, so that their first run in the guest does not wait for the compiler (a minute and more
 //! for the wpe add-on's browser). The download replaced the file, and the compiled programs of the
-//! version before went with it.
+//! version before went with it. `compile --all` compiles every add-on in the folder, and `uncompile` takes
+//! the compiled programs out again: the file is then the archive as it was downloaded.
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -44,8 +46,8 @@ pub struct Compiler {
     pub preempt: bool,
 }
 
-/// `launcher --addons [list | get [--compile] NAME... | compile [NAME...] | enable NAME... |
-/// disable NAME...]`.
+/// `launcher --addons [list | get [--compile] NAME... | compile [--all | NAME...] |
+/// uncompile --all | NAME... | enable NAME... | disable NAME...]`.
 pub fn command(args: &[String], place: &Place) -> Result<i32, String> {
     match args.first().map(String::as_str) {
         None | Some("list") if args.len() <= 1 => list(place),
@@ -55,11 +57,12 @@ pub fn command(args: &[String], place: &Place) -> Result<i32, String> {
             if then_compile { compile_downloaded(&names, place) } else { Ok(0) }
         }
         Some("compile") => compile_named(&args[1..], place),
+        Some("uncompile") => uncompile_named(&args[1..], place),
         Some("enable") if args.len() > 1 => crate::switch::switch(&args[1..], true, place),
         Some("disable") if args.len() > 1 => crate::switch::switch(&args[1..], false, place),
         Some(sub @ ("enable" | "disable")) => Err(format!("--addons {sub} needs the name of an add-on (launcher --addons list)")),
         _ => Err(format!(
-            "--addons takes list, get [--compile] NAME..., compile [NAME...], enable NAME... or disable NAME..., not {}",
+            "--addons takes list, get [--compile] NAME..., compile [--all | NAME...], uncompile --all | NAME..., enable NAME... or disable NAME..., not {}",
             args.join(" ")
         )),
     }
@@ -177,24 +180,104 @@ fn list(place: &Place) -> Result<i32, String> {
     Ok(0)
 }
 
-/// `compile [NAME...]`: those add-ons' programs compiled into their images, or those of the ones
-/// the conf turns on.
-fn compile_named(names: &[String], place: &Place) -> Result<i32, String> {
-    if let Some(option) = names.iter().find(|name| name.starts_with('-')) {
-        return Err(format!("--addons compile takes names, not {option}"));
-    }
-    let names: Vec<String> = if names.is_empty() { place.on.clone() } else { names.to_vec() };
+/// `compile [--all | NAME...]`: those add-ons' programs compiled into their images (`--all`: of
+/// every one in the folder), or with neither, those of the ones the conf turns on.
+fn compile_named(args: &[String], place: &Place) -> Result<i32, String> {
+    let mut names = named("compile", args, place)?;
     if names.is_empty() {
-        return Err(format!("no add-on is on in {}: name the ones to compile (launcher --addons compile NAME)", place.conf.display()));
+        names = present(&place.on, place)?;
     }
-    let here = installed(&place.dir);
+    if names.is_empty() {
+        return Err(format!(
+            "no add-on is on in {}: name the ones to compile (launcher --addons compile NAME, or --all)",
+            place.conf.display()
+        ));
+    }
+    compile(&names, place)
+}
+
+/// `uncompile --all | NAME...`: the compiled programs taken out of those add-ons' images. One that
+/// fails does not keep the others from it.
+fn uncompile_named(args: &[String], place: &Place) -> Result<i32, String> {
+    let names = named("uncompile", args, place)?;
+    if names.is_empty() {
+        return Err("--addons uncompile needs the name of an add-on, or --all (launcher --addons list)".into());
+    }
+    let mut status = 0;
     for name in &names {
+        match uncompile(&place.dir.join(format!("{name}.cpio"))) {
+            Ok(Some(freed)) => eprintln!("{name}: compiled programs taken out (-{}); they compile at their first run", megabytes(freed)),
+            Ok(None) => eprintln!("{name}: not compiled; nothing to take out"),
+            Err(error) => {
+                eprintln!("{name}: {error}");
+                status = 1;
+            }
+        }
+    }
+    Ok(status)
+}
+
+/// Makes the image its archive alone again; the bytes that freed, or none when it has no compiled
+/// programs. As `compile` does, by a new file renamed over it: a running sandbox has the old one
+/// mapped, and would crash if it were cut short in place.
+fn uncompile(image: &Path) -> Result<Option<u64>, String> {
+    let at = |e: std::io::Error| format!("{}: {e}", image.display());
+    let mut file = File::open(image).map_err(at)?;
+    let Some(stamp) = crate::compiled_image::Stamp::read(&file) else { return Ok(None) };
+    let before = file.metadata().map_err(at)?;
+    let part = image.with_file_name(format!(".{}.uncompiling", image.file_name().unwrap_or_default().to_string_lossy()));
+    let written = (|| {
+        let mut out = File::create(&part)?;
+        if std::io::copy(&mut (&mut file).take(stamp.archive_len), &mut out)? != stamp.archive_len {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        out.set_permissions(before.permissions())?;
+        out.sync_all()
+    })();
+    drop(file);
+    let result = written.map_err(|e| format!("writing {}: {e}", part.display())).and_then(|()| {
+        // Downloaded or compiled again meanwhile: that one stays.
+        let now = std::fs::metadata(image).map_err(at)?;
+        if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
+            return Err(format!("{} changed meanwhile; try again", image.display()));
+        }
+        std::fs::rename(&part, image)
+            .map_err(|e| format!("could not replace {} ({e}; is a sandbox running with it? Stop it and try again)", image.display()))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result.map(|()| Some(before.len() - stamp.archive_len))
+}
+
+/// The add-ons `compile` and `uncompile` are given: names, or `--all` for every one in the folder.
+fn named(sub: &str, args: &[String], place: &Place) -> Result<Vec<String>, String> {
+    if let Some(option) = args.iter().find(|arg| arg.starts_with('-') && *arg != "--all") {
+        return Err(format!("--addons {sub} takes names or --all, not {option}"));
+    }
+    if !args.iter().any(|arg| arg == "--all") {
+        return present(args, place);
+    }
+    if let Some(name) = args.iter().find(|arg| *arg != "--all") {
+        return Err(format!("--addons {sub} takes names or --all, not both (--all and {name})"));
+    }
+    let all = installed(&place.dir);
+    if all.is_empty() {
+        return Err(format!("no add-on in {} (launcher --addons get NAME downloads one)", place.dir.display()));
+    }
+    Ok(all)
+}
+
+/// The names, when each is an add-on in the folder.
+fn present(names: &[String], place: &Place) -> Result<Vec<String>, String> {
+    let here = installed(&place.dir);
+    for name in names {
         if !here.contains(name) {
             let known = if here.is_empty() { "none".to_string() } else { here.join(", ") };
             return Err(format!("no add-on {name} in {} (there are: {known}; launcher --addons get {name} downloads it)", place.dir.display()));
         }
     }
-    compile(&names, place)
+    Ok(names.to_vec())
 }
 
 /// Compiles the programs of add-ons just downloaded, and says so when not all of them did (they
@@ -365,6 +448,74 @@ mod tests {
     }
 
     #[test]
+    fn compile_and_uncompile_take_names_or_all() {
+        let dir = std::env::temp_dir().join(format!("launcher-named-{}", std::process::id()));
+        let place = place_in(&dir);
+        let args = |line: &str| line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        assert!(named("compile", &args("--all"), &place).unwrap_err().contains("no add-on in"));
+        std::fs::create_dir_all(&place.dir).unwrap();
+        for file in ["wpe.cpio", "node.cpio", "node.json", ".wpe.cpio.compiling"] {
+            std::fs::write(place.dir.join(file), b"").unwrap();
+        }
+        assert_eq!(named("compile", &args("--all"), &place), Ok(args("node wpe")));
+        assert_eq!(named("compile", &args("wpe"), &place), Ok(args("wpe")));
+        assert_eq!(named("compile", &[], &place), Ok(vec![]));
+        assert!(named("compile", &args("--all wpe"), &place).unwrap_err().contains("not both"));
+        assert!(named("compile", &args("--every"), &place).unwrap_err().ends_with("not --every"));
+        assert!(named("compile", &args("nmap"), &place).unwrap_err().contains("no add-on nmap"));
+        assert!(uncompile_named(&[], &place).unwrap_err().contains("or --all"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn uncompile_leaves_the_archive_as_it_was() {
+        use crate::compiled_image::{aligned, Program, Stamp};
+        let dir = std::env::temp_dir().join(format!("launcher-uncompile-{}", std::process::id()));
+        let place = place_in(&dir);
+        std::fs::create_dir_all(&place.dir).unwrap();
+        let image = place.dir.join("demo.cpio");
+        let archive = b"070701 the archive".to_vec();
+        let offset = aligned(archive.len() as u64);
+        let stamp = Stamp {
+            archive_len: archive.len() as u64,
+            engine: "0.0.1".into(), // another engine's goes too
+            settings: "x".into(),
+            preempt: true,
+            programs: vec![Program { path: "bin/a".into(), sha256: "ab".repeat(32), offset, length: 4 }],
+        };
+        let mut whole = archive.clone();
+        whole.resize(offset as usize, 0);
+        whole.extend_from_slice(b"code");
+        whole.extend(stamp.encode(offset + 4));
+        std::fs::write(&image, &whole).unwrap();
+        std::fs::write(place.dir.join("plain.cpio"), &archive).unwrap();
+
+        // A sandbox that has the file open keeps what it had.
+        let mut open = File::open(&image).unwrap();
+        assert_eq!(uncompile_named(&["--all".into()], &place), Ok(0));
+        assert_eq!(std::fs::read(&image).unwrap(), archive);
+        assert_eq!(std::fs::read(place.dir.join("plain.cpio")).unwrap(), archive);
+        let mut kept = Vec::new();
+        open.read_to_end(&mut kept).unwrap();
+        assert_eq!(kept, whole);
+        assert_eq!(uncompile(&image), Ok(None));
+        assert_eq!(std::fs::read_dir(&place.dir).unwrap().count(), 2, "nothing left beside them");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A place in `dir`, with no conf and no engine.
+    fn place_in(dir: &Path) -> Place {
+        Place {
+            repo: String::new(),
+            dir: dir.join("addons"),
+            licenses: dir.join("licenses"),
+            conf: dir.join("launcher.conf"),
+            compiler: None,
+            on: Vec::new(),
+        }
+    }
+
+    #[test]
     fn listing_marks_installed_and_own_add_ons() {
         let asset = |name: &str| Asset { name: name.into(), size: 1_500_000, url: String::new() };
         let compiled = |name: &str| (name == "node" || name == "own").then_some("compiled");
@@ -409,14 +560,7 @@ mod tests {
             eprintln!("no zip command; skipped");
             return;
         }
-        let place = Place {
-            repo: String::new(),
-            dir: dir.join("addons"),
-            licenses: dir.join("licenses"),
-            conf: dir.join("launcher.conf"),
-            compiler: None,
-            on: Vec::new(),
-        };
+        let place = place_in(&dir);
         std::fs::create_dir_all(&place.dir).unwrap();
         std::fs::create_dir_all(&place.licenses).unwrap();
         std::fs::write(place.licenses.join("addon-demo-stale.txt"), b"old").unwrap();

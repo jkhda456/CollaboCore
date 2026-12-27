@@ -1,0 +1,180 @@
+diff --git a/coreutils/wc.c b/coreutils/wc.c
+index de75aba..c052f09 100644
+--- a/coreutils/wc.c
++++ b/coreutils/wc.c
+@@ -109,7 +109,9 @@ int wc_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int wc_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	const char *arg;
+-	const char *start_fmt = " %9"COUNT_FMT + 1;
++	const char *start_fmt = " %*"COUNT_FMT + 1;
++	int width;
++	unsigned u;
+ 	const char *fname_fmt = " %s\n";
+ 	COUNT_T *pcounts;
+ 	COUNT_T counts[NUM_WCS];
+@@ -117,23 +119,73 @@ int wc_main(int argc UNUSED_PARAM, char **argv)
+ 	int num_files;
+ 	smallint status = EXIT_SUCCESS;
+ 	unsigned print_type;
++	char *total_str, *files0_from;
++	int total;
++	enum { TOTAL_auto, TOTAL_always, TOTAL_only, TOTAL_never };
+ 
+ 	init_unicode();
+ 
+-	print_type = getopt32(argv, "lwmcL");
++	total_str = files0_from = NULL;
++	print_type = getopt32long(argv, "lwmcL",
++			"lines\0"           No_argument       "l"
++			"words\0"           No_argument       "w"
++			"chars\0"           No_argument       "m"
++			"bytes\0"           No_argument       "c"
++			"max-line-length\0" No_argument       "L"
++			"total\0"           Required_argument "\xff"
++			"files0-from\0"     Required_argument "\xfe"
++			, &total_str, &files0_from);
++	print_type &= (1 << NUM_WCS) - 1;
++	total = total_str ? index_in_strings("auto\0" "always\0" "only\0" "never\0", total_str) : TOTAL_auto;
++	if (total < 0)
++		bb_error_msg_and_die("invalid argument '%s' for '--total'", total_str);
+ 
+ 	if (print_type == 0) {
+ 		print_type = (1 << WC_LINES) | (1 << WC_WORDS) | (1 << WC_BYTES);
+ 	}
+ 
+ 	argv += optind;
++	if (files0_from) {
++		FILE *list = xfopen_stdin(files0_from);
++		char *name = NULL;
++		size_t size = 0;
++		unsigned n = 0;
++
++		if (argv[0])
++			bb_error_msg_and_die("extra operand '%s': file operands cannot be combined with --files0-from", argv[0]);
++		argv = NULL;
++		while (getdelim(&name, &size, '\0', list) > 0) {
++			argv = xrealloc_vector(argv, 4, n);
++			argv[n++] = xstrdup(name);
++		}
++		if (!n)
++			return EXIT_SUCCESS;
++		argv = xrealloc_vector(argv, 4, n);
++		argv[n] = NULL;
++	}
+ 	if (!argv[0]) {
+ 		*--argv = (char *) bb_msg_standard_input;
+ 		fname_fmt = "\n";
+ 	}
+-	if (!argv[1]) { /* zero or one filename? */
+-		if (!((print_type-1) & print_type)) /* exactly one option? */
+-			start_fmt = "%"COUNT_FMT;
++	/* As wide as GNU's columns: as the size of all the files, 7 if one has none */
++	width = 1;
++	if (argv[1] || ((print_type-1) & print_type)) {
++		unsigned long long size = 0;
++		char **name;
++		for (name = argv; *name; name++) {
++			struct stat st;
++			int is_stdin = (*name == bb_msg_standard_input || LONE_DASH(*name));
++			if ((is_stdin ? fstat(STDIN_FILENO, &st) : stat(*name, &st)) != 0)
++				continue;
++			if (S_ISREG(st.st_mode))
++				size += st.st_size;
++			else
++				width = 7;
++		}
++		for (u = 1; size >= 10; size /= 10)
++			u++;
++		if (width < (int)u)
++			width = u;
+ 	}
+ 
+ 	memset(totals, 0, sizeof(totals));
+@@ -144,9 +196,9 @@ int wc_main(int argc UNUSED_PARAM, char **argv)
+ 	while ((arg = *argv++) != NULL) {
+ 		FILE *fp;
+ 		const char *s;
+-		unsigned u;
+ 		unsigned linepos;
+ 		smallint in_word;
++		unsigned more, uc; /* bytes of a character still to come, and it so far */
+ 
+ 		++num_files;
+ 		fp = fopen_or_warn_stdin(arg);
+@@ -158,11 +210,10 @@ int wc_main(int argc UNUSED_PARAM, char **argv)
+ 		memset(counts, 0, sizeof(counts));
+ 		linepos = 0;
+ 		in_word = 0;
++		more = uc = 0;
+ 
+ 		while (1) {
+ 			int c;
+-			/* Our -w doesn't match GNU wc exactly... oh well */
+-
+ 			c = getc(fp);
+ 			if (c == EOF) {
+ 				if (ferror(fp)) {
+@@ -208,6 +259,22 @@ int wc_main(int argc UNUSED_PARAM, char **argv)
+ 					}
+ 				}
+ 			} else {
++				/* anything else is of a word, as in GNU wc */
++				in_word = 1;
++				if (unicode_status == UNICODE_ON && (print_type & (1 << WC_LENGTH))) {
++					/* the columns of a UTF-8 character, at its last byte */
++					if (c >= 0xc2 && c < 0xf5) {
++						more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : 1;
++						uc = c & (0x3f >> more);
++					} else if ((c & 0xc0) == 0x80 && more) {
++						uc = (uc << 6) | (c & 0x3f);
++						if (--more == 0) {
++							int columns = wcwidth(uc);
++							if (columns > 0)
++								linepos += columns;
++						}
++					}
++				}
+ 				continue;
+ 			}
+ 
+@@ -223,9 +290,14 @@ int wc_main(int argc UNUSED_PARAM, char **argv)
+ 		if (totals[WC_LENGTH] < counts[WC_LENGTH]) {
+ 			totals[WC_LENGTH] = counts[WC_LENGTH];
+ 		}
+-		totals[WC_LENGTH] -= counts[WC_LENGTH];
++		totals[WC_LENGTH] -= counts[WC_LENGTH]; /* added again below */
+ 
+  OUTPUT:
++		if (total == TOTAL_only && pcounts != totals) {
++			for (u = 0; u < NUM_WCS; u++)
++				totals[u] += pcounts[u];
++			continue;
++		}
+ 		/* coreutils wc tries hard to print pretty columns
+ 		 * (saves results for all files, finds max col len etc...)
+ 		 * we won't try that hard, it will bloat us too much */
+@@ -233,8 +305,8 @@ int wc_main(int argc UNUSED_PARAM, char **argv)
+ 		u = 0;
+ 		do {
+ 			if (print_type & (1 << u)) {
+-				printf(s, pcounts[u]);
+-				s = " %9"COUNT_FMT; /* Ok... restore the leading space. */
++				printf(s, width, pcounts[u]);
++				s = " %*"COUNT_FMT; /* Ok... restore the leading space. */
+ 			}
+ 			totals[u] += pcounts[u];
+ 		} while (++u < NUM_WCS);
+@@ -245,7 +317,11 @@ int wc_main(int argc UNUSED_PARAM, char **argv)
+ 	 * space, we set the pcounts ptr to the totals array.  This has the side
+ 	 * effect of trashing the totals array after outputting it, but that's
+ 	 * irrelavent since we no longer need it. */
+-	if (num_files > 1) {
++	if (num_files > (total == TOTAL_auto || total == TOTAL_never ? 1 : 0) && total != TOTAL_never) {
++		if (total == TOTAL_only) {
++			fname_fmt = "\n";
++			width = 1;
++		}
+ 		num_files = 0;  /* Make sure we don't get here again. */
+ 		arg = "total";
+ 		pcounts = totals;

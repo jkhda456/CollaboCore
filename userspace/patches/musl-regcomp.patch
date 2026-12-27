@@ -1,0 +1,28 @@
+diff --git a/src/regex/regcomp.c b/src/regex/regcomp.c
+index fb24556..8700843 100644
+--- a/src/regex/regcomp.c
++++ b/src/regex/regcomp.c
+@@ -861,8 +861,9 @@ static reg_errcode_t parse_atom(tre_parse_ctx_t *ctx, const char *s)
+ 			}
+ 			/* fallthrough */
+ 		default:
+-			if (!ere && (unsigned)*s-'1' < 9) {
+-				/* back reference */
++			if ((unsigned)*s-'1' < 9) {
++				/* back reference (in an ERE too, as in glibc and the BSDs:
++				   it was the digit, a silent mismatch) */
+ 				int val = *s - '0';
+ 				node = tre_ast_new_literal(ctx->mem, BACKREF, val, ctx->position++);
+ 				ctx->max_backref = MAX(val, ctx->max_backref);
+@@ -890,7 +891,10 @@ static reg_errcode_t parse_atom(tre_parse_ctx_t *ctx, const char *s)
+ 		break;
+ 	case '^':
+ 		/* '^' has a special meaning everywhere in EREs, and at beginning of BRE. */
+-		if (!ere && s != ctx->start)
++		/* (and, as in glibc, after "\(" and "\|") */
++		if (!ere && s != ctx->start
++		 && !(s-ctx->start >= 2 && s[-2]=='\\' && (s[-1]=='(' || s[-1]=='|')
++		      && !(s-ctx->start >= 3 && s[-3]=='\\')))
+ 			goto parse_literal;
+ 		node = tre_ast_new_literal(ctx->mem, ASSERTION, ASSERT_AT_BOL, -1);
+ 		s++;

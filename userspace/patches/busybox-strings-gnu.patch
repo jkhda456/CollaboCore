@@ -1,0 +1,221 @@
+diff --git a/miscutils/strings.c b/miscutils/strings.c
+index bd1850c..af8c7f3 100644
+--- a/miscutils/strings.c
++++ b/miscutils/strings.c
+@@ -18,7 +18,7 @@
+ //kbuild:lib-$(CONFIG_STRINGS) += strings.o
+ 
+ //usage:#define strings_trivial_usage
+-//usage:       "[-fo] [-t o|d|x] [-n LEN] [FILE]..."
++//usage:       "[-afow] [-t o|d|x] [-e s|S|b|l|B|L] [-n LEN] [FILE]..."
+ //usage:#define strings_full_usage "\n\n"
+ //usage:       "Display printable strings in a binary file\n"
+ //We usually don't bother user with "nop" options. They work, but are not shown:
+@@ -27,42 +27,111 @@
+ //usage:     "\n	-f		Precede strings with filenames"
+ //usage:     "\n	-o		Precede strings with octal offsets"
+ //usage:     "\n	-t o|d|x	Precede strings with offsets in base 8/10/16"
+-//usage:     "\n	-n LEN		At least LEN characters form a string (default 4)"
++//usage:     "\n	-n LEN, -LEN	At least LEN characters form a string (default 4)"
++//usage:     "\n	-e ENC		Characters are s: 7-bit (default), S: 8-bit,"
++//usage:     "\n			l, b: UTF-16 little, big endian; L, B: UTF-32"
++//usage:     "\n	-w		Newlines and other whitespace are part of strings"
++//usage:     "\n	-s SEP		Print SEP after each string, not a newline"
+ 
+ #include "libbb.h"
+ 
+-#define WHOLE_FILE    1
+-#define PRINT_NAME    2
+-#define PRINT_OFFSET  4
+-#define SIZE          8
+-#define PRINT_RADIX  16
++enum {
++	OPT_a = 1 << 0,
++	OPT_f = 1 << 1,
++	OPT_o = 1 << 2,
++	OPT_n = 1 << 3,
++	OPT_t = 1 << 4,
++	OPT_e = 1 << 5,
++	OPT_w = 1 << 6,
++	OPT_s = 1 << 7,
++	OPT_d = 1 << 8,
++};
++
++/* The bytes read ahead of the character looked at (a wide one that is no text is tried
++ * again from its second byte on) */
++struct input {
++	FILE *file;
++	unsigned held;
++	unsigned char bytes[4];
++};
++
++/* The next character, WIDTH bytes, or -1 with fewer left. It stays in INPUT->bytes. */
++static int peek_char(struct input *input, unsigned width, int big_endian)
++{
++	unsigned i, c = 0;
++
++	if (width == 1) { /* (nothing is held then) */
++		int b = getc(input->file);
++		return b == EOF ? -1 : b;
++	}
++	while (input->held < width) {
++		int b = getc(input->file);
++		if (b == EOF)
++			return -1;
++		input->bytes[input->held++] = b;
++	}
++	for (i = 0; i < width; i++)
++		c = (c << 8) | input->bytes[big_endian ? i : width - 1 - i];
++	return c > 0xff ? 0x100 : c;
++}
++
++static void drop_bytes(struct input *input, unsigned count)
++{
++	if (!input->held)
++		return;
++	input->held -= count;
++	memmove(input->bytes, input->bytes + count, input->held);
++}
+ 
+ int strings_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int strings_main(int argc UNUSED_PARAM, char **argv)
+ {
+-	int n, c;
++	unsigned n;
+ 	exitcode_t status = EXIT_SUCCESS;
+-	unsigned count;
+-	off_t offset;
+-	FILE *file;
++	unsigned opt, width = 1;
+ 	char *string;
++	char **arg;
+ 	const char *fmt = "%s: ";
+ 	const char *n_arg = "4";
+ 	/* default for -o */
+ 	const char *radix = "o";
++	const char *encoding = "s";
++	const char *separator = "\n";
+ 	char *radix_fmt;
+ 
+-	getopt32(argv, "afon:t:", &n_arg, &radix);
+-	/* -a is our default behaviour */
+-	/*argc -= optind;*/
++	/* -8 is -n 8 */
++	for (arg = argv + 1; *arg; arg++) {
++		const char *p = *arg;
++		if (p[0] != '-')
++			continue;
++		if (p[1] == '-' && !p[2])
++			break;
++		if (isdigit(p[1]) && !(arg[-1][0] == '-' && arg[-1][1] == 'n' && !arg[-1][2]))
++			*arg = xasprintf("-n%s", p + 1);
++	}
++
++	opt = getopt32long(argv, "afon:t:e:ws:d",
++			"all\0"                      No_argument       "a"
++			"data\0"                     No_argument       "d"
++			"print-file-name\0"          No_argument       "f"
++			"bytes\0"                    Required_argument "n"
++			"radix\0"                    Required_argument "t"
++			"encoding\0"                 Required_argument "e"
++			"include-all-whitespace\0"   No_argument       "w"
++			"output-separator\0"         Required_argument "s"
++			, &n_arg, &radix, &encoding, &separator);
++	/* -a is our default behaviour (-d, only data sections, too: we know no file formats) */
+ 	argv += optind;
+ 
+-	n = xatou_range(n_arg, 1, INT_MAX);
+-	string = xzalloc(n + 1);
+-	n--;
++	n = xatou_range(n_arg, 1, INT_MAX / 2);
++	string = xmalloc(n);
+ 
+ 	if ((radix[0] != 'd' && radix[0] != 'o' && radix[0] != 'x') || radix[1] != 0)
+ 		bb_show_usage();
++	if (!strchr("sSblBL", encoding[0]) || !encoding[0] || encoding[1])
++		bb_show_usage();
++	if ((encoding[0] | 0x20) == 'l' || (encoding[0] | 0x20) == 'b')
++		width = (encoding[0] & 0x20) ? 2 : 4;
+ 
+ 	radix_fmt = xasprintf("%%7"OFF_FMT"%s ", radix);
+ 
+@@ -72,40 +141,53 @@ int strings_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ 
+ 	do {
+-		file = fopen_or_warn_stdin(*argv);
+-		if (!file) {
++		struct input input;
++		off_t offset = 0, start = 0;
++		unsigned count = 0; /* characters of a string so far, up to N */
++
++		input.held = 0;
++		input.file = fopen_or_warn_stdin(*argv);
++		if (!input.file) {
+ 			status = EXIT_FAILURE;
+ 			continue;
+ 		}
+-		offset = 0;
+-		count = 0;
+-		do {
+-			c = fgetc(file);
+-			if (isprint_asciionly(c) || c == '\t') {
+-				if (count > n) {
+-					bb_putchar(c);
+-				} else {
+-					string[count] = c;
++		for (;;) {
++			int c = peek_char(&input, width, (encoding[0] | 0x20) == 'b');
++
++			if (isprint_asciionly(c) || c == '\t'
++			 || ((opt & OPT_w) && c >= 0 && c < 0x80 && isspace(c))
++			 || (encoding[0] == 'S' && c >= 0x80 && c <= 0xff)
++			) {
++				if (count == 0)
++					start = offset;
++				if (count < n) {
++					string[count++] = c;
+ 					if (count == n) {
+-						if (option_mask32 & PRINT_NAME) {
++						if (opt & OPT_f)
+ 							printf(fmt, *argv);
+-						}
+-						if (option_mask32 & (PRINT_OFFSET | PRINT_RADIX)) {
+-							printf(radix_fmt, offset - n);
+-						}
+-						fputs_stdout(string);
++						if (opt & (OPT_o | OPT_t))
++							printf(radix_fmt, start);
++						fwrite(string, 1, n, stdout);
+ 					}
+-					count++;
+-				}
+-			} else {
+-				if (count > n) {
+-					bb_putchar('\n');
++				} else {
++					bb_putchar(c);
+ 				}
+-				count = 0;
++				offset += width;
++				drop_bytes(&input, width);
++				continue;
+ 			}
+-			offset++;
+-		} while (c != EOF);
+-		fclose_if_not_stdin(file);
++			if (count == n)
++				fputs_stdout(separator);
++			if (c < 0)
++				break;
++			/* wide characters need not be aligned: where a string ended, on by a whole
++			 * one, else by a byte */
++			c = (count == n) ? width : 1;
++			count = 0;
++			offset += c;
++			drop_bytes(&input, c);
++		}
++		fclose_if_not_stdin(input.file);
+ 	} while (*++argv);
+ 
+ 	if (ENABLE_FEATURE_CLEAN_UP) {

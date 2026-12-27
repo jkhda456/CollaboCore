@@ -1,0 +1,144 @@
+diff --git a/coreutils/truncate.c b/coreutils/truncate.c
+index 8826e6b..4b5598b 100644
+--- a/coreutils/truncate.c
++++ b/coreutils/truncate.c
+@@ -17,22 +17,19 @@
+ //kbuild:lib-$(CONFIG_TRUNCATE) += truncate.o
+ 
+ //usage:#define truncate_trivial_usage
+-//usage:       "[-c] -s SIZE FILE..."
++//usage:       "[-co] {-s SIZE | -r REF} FILE..."
+ //usage:#define truncate_full_usage "\n\n"
+ //usage:	"Truncate FILEs to SIZE\n"
+ //usage:	"\n	-c	Do not create files"
+-//usage:	"\n	-s SIZE"
++//usage:	"\n	-s SIZE	N, +N, -N (by), <N, >N (at most, at least), /N, %N (down, up to a multiple)"
++//usage:	"\n	-r REF	Take the size of file REF"
++//usage:	"\n	-o	SIZE is in I/O blocks"
+ //usage:
+ //usage:#define truncate_example_usage
+ //usage:	"$ truncate -s 1G foo"
+ 
+ #include "libbb.h"
+-
+-#if ENABLE_LFS
+-# define XATOU_SFX xatoull_sfx
+-#else
+-# define XATOU_SFX xatoul_sfx
+-#endif
++#include "gnu_size.h"
+ 
+ /* This is a NOFORK applet. Be very careful! */
+ 
+@@ -42,44 +39,94 @@ int truncate_main(int argc UNUSED_PARAM, char **argv)
+ 	unsigned opts;
+ 	int flags = O_WRONLY | O_NONBLOCK;
+ 	int ret = EXIT_SUCCESS;
+-	char *size_str;
+-	off_t size;
++	char *size_str, *ref;
++	unsigned long long num = 0;
++	off_t ref_size = -1;
++	char mode = '\0';
+ 
+ 	enum {
+ 		OPT_NOCREATE  = (1 << 0),
+ 		OPT_SIZE = (1 << 1),
++		OPT_REF = (1 << 2),
++		OPT_BLOCKS = (1 << 3),
+ 	};
+ 
+-	opts = getopt32(argv, "^" "cs:" "\0" "s:-1", &size_str);
++	opts = getopt32long(argv, "^" "cs:r:o" "\0" "-1",
++			"no-create\0" No_argument       "c"
++			"size\0"      Required_argument "s"
++			"reference\0" Required_argument "r"
++			"io-blocks\0" No_argument       "o"
++			, &size_str, &ref);
++	if (!(opts & (OPT_SIZE | OPT_REF)))
++		bb_show_usage();
+ 
+ 	if (!(opts & OPT_NOCREATE))
+ 		flags |= O_CREAT;
+ 
+-	// TODO: coreutils 8.17 also support "m" (lowercase) suffix
+-	// with truncate, but not with dd!
+-	// We share kMG_suffixes[], so we can't make both tools
+-	// compatible at once...
+-	size = XATOU_SFX(size_str, kMG_suffixes);
++	if (opts & OPT_SIZE) {
++		size_str = skip_whitespace(size_str);
++		if (*size_str && strchr("+-<>/%", *size_str))
++			mode = *size_str++;
++		num = xgnu_size(skip_whitespace(size_str), 0, "number");
++		if (num > (unsigned long long)OFF_T_MAX)
++			bb_error_msg_and_die("invalid number: '%s'", size_str);
++		if ((mode == '/' || mode == '%') && num == 0)
++			bb_simple_error_msg_and_die("division by zero");
++		if ((opts & OPT_REF) && !mode)
++			bb_simple_error_msg_and_die("you must specify a relative '--size' with '--reference'");
++	}
++	if (opts & OPT_REF) {
++		struct stat st;
++		xstat(ref, &st);
++		ref_size = st.st_size;
++	}
+ 
+ 	argv += optind;
+-	while (*argv) {
++	for (; *argv; ++argv) {
++		struct stat st;
++		off_t size;
++		unsigned long long n = num, old;
+ 		int fd = open(*argv, flags, 0666);
++
+ 		if (fd < 0) {
+ 			if (errno != ENOENT || !(opts & OPT_NOCREATE)) {
+-				bb_perror_msg("%s: open", *argv);
++				bb_perror_msg("can't open '%s'", *argv);
+ 				ret = EXIT_FAILURE;
+ 			}
+ 			/* else: ENOENT && OPT_NOCREATE:
+ 			 * do not report error, exitcode is also 0.
+ 			 */
+-		} else {
+-			if (ftruncate(fd, size) == -1) {
+-				bb_perror_msg("%s: truncate", *argv);
+-				ret = EXIT_FAILURE;
+-			}
+-			xclose(fd);
++			continue;
++		}
++		if (fstat(fd, &st) != 0) {
++			bb_perror_msg("can't stat '%s'", *argv);
++			goto failed;
++		}
++		if (opts & OPT_BLOCKS)
++			n *= st.st_blksize;
++		old = ref_size >= 0 ? ref_size : st.st_size;
++		switch (mode) {
++		case '+': n = old + n; break;
++		case '-': n = old > n ? old - n : 0; break;
++		case '<': n = MIN(old, n); break;
++		case '>': n = MAX(old, n); break;
++		case '/': n = old / n * n; break;
++		case '%': n = (old + n - 1) / n * n; break;
++		default:
++			if (!(opts & OPT_SIZE))
++				n = old;
++		}
++		size = n;
++		if (size < 0 || (unsigned long long)size != n) {
++			bb_error_msg("size of '%s' would be too large", *argv);
++			goto failed;
++		}
++		if (ftruncate(fd, size) == -1) {
++			bb_perror_msg("failed to truncate '%s' at %"OFF_FMT"u bytes", *argv, size);
++ failed:
++			ret = EXIT_FAILURE;
+ 		}
+-		++argv;
++		close(fd);
+ 	}
+ 
+ 	return ret;

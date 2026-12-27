@@ -1,0 +1,426 @@
+diff --git a/coreutils/tail.c b/coreutils/tail.c
+index 4680295..6672aa9 100644
+--- a/coreutils/tail.c
++++ b/coreutils/tail.c
+@@ -48,20 +48,22 @@
+ //usage:#define tail_trivial_usage
+ //usage:       "[OPTIONS] [FILE]..."
+ //usage:#define tail_full_usage "\n\n"
+-//usage:       "Print last 10 lines of FILEs (or stdin) to.\n"
++//usage:       "Print last 10 lines of FILEs (or stdin).\n"
+ //usage:       "With more than one FILE, precede each with a filename header.\n"
+-//usage:     "\n	-c [+]N[bkm]	Print last N bytes"
+-//usage:     "\n	-n N[bkm]	Print last N lines"
+-//usage:     "\n	-n +N[bkm]	Start on Nth line and print the rest"
+-//usage:     "\n			(b:*512 k:*1024 m:*1024^2)"
++//usage:     "\n	-c [+]N	Print last N bytes"
++//usage:     "\n	-n N	Print last N lines"
++//usage:     "\n	-n +N	Start on Nth line and print the rest"
++//usage:     "\n			(N may be 1K, 1kB, 1M, 1b...)"
+ //usage:	IF_FEATURE_FANCY_TAIL(
+ //usage:     "\n	-q		Never print headers"
+ //usage:     "\n	-v		Always print headers"
++//usage:     "\n	-z		Lines end with NUL"
+ //usage:	)
+ //usage:     "\n	-f		Print data as file grows"
+ //usage:	IF_FEATURE_FANCY_TAIL(
+ //usage:     "\n	-F		Same as -f, but keep retrying"
+ //usage:     "\n	-s SECONDS	Wait SECONDS between reads with -f"
++//usage:     "\n	--pid PID	With -f: end when process PID does"
+ //usage:	)
+ //usage:
+ //usage:#define tail_example_usage
+@@ -70,6 +72,8 @@
+ 
+ #include "libbb.h"
+ #include "common_bufsiz.h"
++#include "gnu_size.h"
++#include <getopt.h>
+ 
+ struct globals {
+ 	bool from_top;
+@@ -99,67 +103,146 @@ static ssize_t tail_read(int fd, char *buf, size_t count)
+ 
+ #define header_fmt_str "\n==> %s <==\n"
+ 
+-static unsigned eat_num(const char *p)
++/* Buffers for what cannot be sought in are of ints: no more than this */
++#define MAX_COUNT (INT_MAX / 4)
++
++static unsigned long long eat_num(const char *p, int bytes)
+ {
++	G.from_top = 0;
+ 	if (*p == '-')
+ 		p++;
+ 	else if (*p == '+') {
+ 		p++;
+ 		G.from_top = 1;
+ 	}
+-	return xatou_sfx(p, bkm_suffixes);
++	return xgnu_size(p, 0, bytes ? "number of bytes" : "number of lines");
++}
++
++/* Where the last COUNT lines of a file start, which ends at END; it is read from END backwards */
++static off_t start_of_last_lines(int fd, off_t end, unsigned long long count, char delimiter)
++{
++	char *buf = xmalloc(16 * 1024);
++	off_t at = end;
++
++	while (at > 0) {
++		ssize_t n = MIN(at, 16 * 1024);
++		at -= n;
++		xlseek(fd, at, SEEK_SET);
++		n = tail_read(fd, buf, n);
++		if (n <= 0)
++			break;
++		while (--n >= 0) {
++			/* (the one that ends the last line does not count) */
++			if (buf[n] == delimiter && at + n != end - 1 && --count == 0) {
++				at += n + 1;
++				goto ret;
++			}
++		}
++	}
++	if (at < 0)
++		at = 0;
++ ret:
++	free(buf);
++	return at;
+ }
+ 
+ int tail_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int tail_main(int argc, char **argv)
+ {
+-	unsigned count = 10;
+-	unsigned sleep_period = 1;
+-	const char *str_c, *str_n;
++	unsigned long long count = 10;
++	duration_t sleep_period = 1;
++	int c, opt = 0;
++	char delimiter = '\n';
++	pid_t watched_pid = 0;
+ 
+ 	char *tailbuf;
+ 	size_t tailbufsize;
+ 	unsigned header_threshold = 1;
+ 	unsigned nfiles;
+-	int i, opt;
++	int i;
+ 
+ 	int *fds;
+ 	const char *fmt;
+ 	int prev_fd;
++#if ENABLE_LONG_OPTS
++	enum { LONG_follow = 256, LONG_pid, LONG_retry, LONG_ignored };
++	static const struct option longopts[] ALIGN_PTR = {
++		{ "bytes"          , 1, NULL, 'c' },
++		{ "lines"          , 1, NULL, 'n' },
++		{ "follow"         , 2, NULL, LONG_follow },
++		{ "pid"            , 1, NULL, LONG_pid },
++		{ "retry"          , 0, NULL, LONG_retry },
++		{ "sleep-interval" , 1, NULL, 's' },
++		{ "max-unchanged-stats", 1, NULL, LONG_ignored },
++		{ "quiet"          , 0, NULL, 'q' },
++		{ "silent"         , 0, NULL, 'q' },
++		{ "verbose"        , 0, NULL, 'v' },
++		{ "zero-terminated", 0, NULL, 'z' },
++		{ NULL, 0, NULL, 0 }
++	};
++#endif
+ 
+ 	INIT_G();
++	memset(&G, 0, sizeof(G));
++
++#define OPT_FOLLOW  1
++#define OPT_BYTES   2
++#define OPT_RETRY   4
++#define FOLLOW (opt & OPT_FOLLOW)
++#define COUNT_BYTES (opt & OPT_BYTES)
++#define FOLLOW_RETRY (opt & OPT_RETRY)
+ 
+-#if ENABLE_INCLUDE_SUSv2 || ENABLE_FEATURE_FANCY_TAIL
+-	/* Allow legacy syntax of an initial numeric option without -n. */
++	/* Allow legacy syntax of an initial numeric option without -n: -5, +5, -5f, -5c */
+ 	if (argv[1] && (argv[1][0] == '+' || argv[1][0] == '-')
+ 	 && isdigit(argv[1][1])
+ 	) {
+-		count = eat_num(argv[1]);
++		char *end = argv[1] + 1 + strspn(argv[1] + 1, "0123456789");
++		if (*end == 'b')
++			end++;
++		for (i = 0; end[i]; i++) {
++			switch (end[i]) {
++			case 'c': opt |= OPT_BYTES; break;
++			case 'l': break;
++			case 'f': opt |= OPT_FOLLOW; break;
++			default: bb_show_usage();
++			}
++		}
++		count = eat_num(xstrndup(argv[1], end - argv[1]), 0);
++		argv[1] = argv[0];
+ 		argv++;
+ 		argc--;
+ 	}
+-#endif
+ 
+-	/* -s NUM, -F imlies -f */
+-	opt = getopt32(argv, IF_FEATURE_FANCY_TAIL("^")
+-			"fc:n:"IF_FEATURE_FANCY_TAIL("qs:+vF")
+-			IF_FEATURE_FANCY_TAIL("\0" "Ff"),
+-			&str_c, &str_n IF_FEATURE_FANCY_TAIL(,&sleep_period)
+-	);
+-#define FOLLOW (opt & 0x1)
+-#define COUNT_BYTES (opt & 0x2)
+-	//if (opt & 0x1) // -f
+-	if (opt & 0x2) count = eat_num(str_c); // -c
+-	if (opt & 0x4) count = eat_num(str_n); // -n
+-#if ENABLE_FEATURE_FANCY_TAIL
+-	/* q: make it impossible for nfiles to be > header_threshold */
+-	if (opt & 0x8) header_threshold = UINT_MAX; // -q
+-	//if (opt & 0x10) // -s
+-	if (opt & 0x20) header_threshold = 0; // -v
+-# define FOLLOW_RETRY (opt & 0x40)
++#if ENABLE_LONG_OPTS
++	while ((c = getopt_long(argc, argv, "fc:n:qs:vFz", longopts, NULL)) > 0) {
+ #else
+-# define FOLLOW_RETRY 0
++	while ((c = getopt(argc, argv, "fc:n:qs:vFz")) > 0) {
++#endif
++		switch (c) {
++		case 'F': opt |= OPT_FOLLOW | OPT_RETRY; break;
++		case 'f': opt |= OPT_FOLLOW; break;
++		case 'c': opt |= OPT_BYTES; count = eat_num(optarg, 1); break;
++		case 'n': opt &= ~OPT_BYTES; count = eat_num(optarg, 0); break;
++		case 's': sleep_period = parse_duration_str(optarg); break;
++		/* q: make it impossible for nfiles to be > header_threshold */
++		case 'q': header_threshold = UINT_MAX; break;
++		case 'v': header_threshold = 0; break;
++		case 'z': delimiter = '\0'; break;
++#if ENABLE_LONG_OPTS
++		case LONG_follow:
++			opt |= OPT_FOLLOW;
++			if (optarg && strcmp(optarg, "name") == 0)
++				opt |= OPT_RETRY;
++			else if (optarg && strcmp(optarg, "descriptor") != 0)
++				bb_error_msg_and_die("invalid argument '%s' for '--follow'", optarg);
++			break;
++		case LONG_retry: opt |= OPT_RETRY; break;
++		case LONG_pid: watched_pid = xatoi_positive(optarg); break;
++		case LONG_ignored: break;
+ #endif
++		default: bb_show_usage();
++		}
++	}
+ 	argc -= optind;
+ 	argv += optind;
+ 
+@@ -171,14 +254,16 @@ int tail_main(int argc, char **argv)
+ 		if (fstat(STDIN_FILENO, &statbuf) == 0
+ 		 && S_ISFIFO(statbuf.st_mode)
+ 		) {
+-			opt &= ~1; /* clear FOLLOW */
++			opt &= ~OPT_FOLLOW;
+ 		}
+ 		argv[0] = (char *) bb_msg_standard_input;
+ 	}
++	if (argc > (int)MIN(header_threshold, INT_MAX))
++		header_threshold = 0; /* also if only one of them can be opened */
+ 	nfiles = i = 0;
+ 	do {
+ 		int fd = open_or_warn_stdin(argv[i]);
+-		if (fd < 0 && !FOLLOW_RETRY) {
++		if (fd < 0 && !(FOLLOW && FOLLOW_RETRY)) {
+ 			G.exitcode = EXIT_FAILURE;
+ 			continue;
+ 		}
+@@ -191,14 +276,6 @@ int tail_main(int argc, char **argv)
+ 
+ 	/* prepare the buffer */
+ 	tailbufsize = BUFSIZ;
+-	if (!G.from_top && COUNT_BYTES) {
+-		if (tailbufsize < count + BUFSIZ) {
+-			tailbufsize = count + BUFSIZ;
+-		}
+-	}
+-	/* tail -c1024m REGULAR_FILE doesn't really need 1G mem block.
+-	 * (In fact, it doesn't need ANY memory). So delay allocation.
+-	 */
+ 	tailbuf = NULL;
+ 
+ 	/* tail the files */
+@@ -209,7 +286,7 @@ int tail_main(int argc, char **argv)
+ 		char *buf;
+ 		int taillen;
+ 		int newlines_seen;
+-		unsigned seen;
++		unsigned long long seen;
+ 		int nread;
+ 		int fd = fds[i];
+ 
+@@ -221,38 +298,38 @@ int tail_main(int argc, char **argv)
+ 			fmt = header_fmt_str;
+ 		}
+ 
+-		if (!G.from_top) {
+-			off_t current = lseek(fd, 0, SEEK_END);
+-			if (current > 0) {
+-				unsigned off;
+-				if (COUNT_BYTES) {
+-				/* Optimizing count-bytes case if the file is seekable.
+-				 * Beware of backing up too far.
+-				 * Also we exclude files with size 0 (because of /proc/xxx) */
++		{
++			/* A file is sought in.
++			 * We exclude files with size 0 (because of /proc/xxx) */
++			struct stat st;
++			off_t current = lseek(fd, 0, SEEK_CUR);
++			if (current >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
++				off_t start = current;
++				if (G.from_top) {
++					if (!COUNT_BYTES)
++						goto by_reading;
++					if (count > 1)
++						start = (count - 1 > (unsigned long long)(st.st_size - current))
++							? st.st_size : current + (off_t)(count - 1);
++				} else if (st.st_size > current) {
+ 					if (count == 0)
+-						continue; /* showing zero bytes is easy :) */
+-					current -= count;
+-					if (current < 0)
+-						current = 0;
+-					xlseek(fd, current, SEEK_SET);
+-					bb_copyfd_size(fd, STDOUT_FILENO, count);
+-					continue;
++						start = st.st_size;
++					else if (COUNT_BYTES)
++						start = count > (unsigned long long)st.st_size ? 0 : st.st_size - (off_t)count;
++					else
++						start = start_of_last_lines(fd, st.st_size, count, delimiter);
++					if (start < current)
++						start = current;
+ 				}
+-#if 1 /* This is technically incorrect for *LONG* strings, but very useful */
+-				/* Optimizing count-lines case if the file is seekable.
+-				 * We assume the lines are <64k.
+-				 * (Users complain that tail takes too long
+-				 * on multi-gigabyte files) */
+-				off = (count | 0xf); /* for small counts, be more paranoid */
+-				if (off > (INT_MAX / (64*1024)))
+-					off = (INT_MAX / (64*1024));
+-				current -= off * (64*1024);
+-				if (current < 0)
+-					current = 0;
+-				xlseek(fd, current, SEEK_SET);
+-#endif
++				xlseek(fd, start, SEEK_SET);
++				if (bb_copyfd_eof(fd, STDOUT_FILENO) < 0)
++					G.exitcode = EXIT_FAILURE;
++				continue;
+ 			}
+ 		}
++ by_reading:
++		if (count > MAX_COUNT && !G.from_top)
++			count = MAX_COUNT;
+ 
+ 		if (!tailbuf)
+ 			tailbuf = xmalloc(tailbufsize);
+@@ -269,13 +346,16 @@ int tail_main(int argc, char **argv)
+ 				if (seen < count) {
+ 					/* We need to skip a few more bytes/lines */
+ 					if (COUNT_BYTES) {
+-						nwrite -= (count - seen);
++						if (count - seen >= (unsigned)nread)
++							nwrite = 0;
++						else
++							nwrite -= (count - seen);
+ 						seen += nread;
+ 					} else {
+ 						char *s = buf;
+ 						do {
+ 							--nwrite;
+-							if (*s++ == '\n' && ++seen == count) {
++							if (*s++ == delimiter && ++seen == count) {
+ 								break;
+ 							}
+ 						} while (nwrite);
+@@ -286,17 +366,22 @@ int tail_main(int argc, char **argv)
+ 			} else if (count) {
+ 				if (COUNT_BYTES) {
+ 					taillen += nread;
+-					if (taillen > (int)count) {
++					/* (not at each read: it is slow) */
++					if (taillen > 2 * (int)count + 64 * 1024) {
+ 						memmove(tailbuf, tailbuf + taillen - count, count);
+ 						taillen = count;
+ 					}
++					if (tailbufsize < (size_t)taillen + BUFSIZ) {
++						tailbufsize = 2 * taillen + BUFSIZ;
++						tailbuf = xrealloc(tailbuf, tailbufsize);
++					}
+ 				} else {
+ 					int k = nread;
+ 					int newlines_in_buf = 0;
+ 
+ 					do { /* count '\n' in last read */
+ 						k--;
+-						if (buf[k] == '\n') {
++						if (buf[k] == delimiter) {
+ 							newlines_in_buf++;
+ 						}
+ 					} while (k);
+@@ -305,13 +390,13 @@ int tail_main(int argc, char **argv)
+ 						newlines_seen += newlines_in_buf;
+ 						taillen += nread;
+ 					} else {
+-						int extra = (buf[nread-1] != '\n');
++						int extra = (buf[nread-1] != delimiter);
+ 						char *s;
+ 
+ 						k = newlines_seen + newlines_in_buf + extra - count;
+ 						s = tailbuf;
+ 						while (k) {
+-							if (*s == '\n') {
++							if (*s == delimiter) {
+ 								k--;
+ 							}
+ 							s++;
+@@ -321,7 +406,7 @@ int tail_main(int argc, char **argv)
+ 						newlines_seen = count - extra;
+ 					}
+ 					if (tailbufsize < (size_t)taillen + BUFSIZ) {
+-						tailbufsize = taillen + BUFSIZ;
++						tailbufsize = 2 * taillen + BUFSIZ;
+ 						tailbuf = xrealloc(tailbuf, tailbufsize);
+ 					}
+ 				}
+@@ -329,7 +414,8 @@ int tail_main(int argc, char **argv)
+ 			}
+ 		} /* while (tail_read() > 0) */
+ 		if (!G.from_top) {
+-			xwrite(STDOUT_FILENO, tailbuf, taillen);
++			int drop = (COUNT_BYTES && taillen > (int)count) ? taillen - (int)count : 0;
++			xwrite(STDOUT_FILENO, tailbuf + drop, taillen - drop);
+ 		}
+ 	} while (++i < nfiles);
+ 	prev_fd = fds[i-1];
+@@ -339,7 +425,10 @@ int tail_main(int argc, char **argv)
+ 	fmt = NULL;
+ 
+ 	if (FOLLOW) while (1) {
+-		sleep(sleep_period);
++		/* (what the process wrote last is still read) */
++		int last_round = watched_pid && kill(watched_pid, 0) != 0 && errno == ESRCH;
++		if (!last_round)
++			sleep_for_duration(sleep_period);
+ 
+ 		i = 0;
+ 		do {
+@@ -411,6 +500,8 @@ int tail_main(int argc, char **argv)
+ 				xwrite(STDOUT_FILENO, tailbuf, nread);
+ 			}
+ 		} while (++i < nfiles);
++		if (last_round)
++			break;
+ 	} /* while (1) */
+ 
+ 	if (ENABLE_FEATURE_CLEAN_UP) {

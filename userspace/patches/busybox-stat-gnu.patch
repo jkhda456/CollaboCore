@@ -1,0 +1,77 @@
+diff --git a/coreutils/stat.c b/coreutils/stat.c
+index 2c2909e..73f1e00 100644
+--- a/coreutils/stat.c
++++ b/coreutils/stat.c
+@@ -47,6 +47,9 @@
+ //usage:            " status\n"
+ //usage:	IF_FEATURE_STAT_FORMAT(
+ //usage:     "\n	-c FMT	Use the specified format"
++//usage:	IF_LONG_OPTS(
++//usage:     "\n	--printf=FMT	As -c, but with escapes (\\n) and no newline after it"
++//usage:	)
+ //usage:	)
+ //usage:	IF_FEATURE_STAT_FILESYSTEM(
+ //usage:     "\n	-f	Display filesystem status"
+@@ -406,6 +409,8 @@ static void FAST_FUNC print_stat(char *pformat, const char m,
+ 	}
+ }
+ 
++static smallint stat_printf; /* --printf */
++
+ static void print_it(const char *masterformat,
+ 		const char *filename,
+ 		void FAST_FUNC (*print_func)(char*, char, const char*, const void* IF_SELINUX(, security_context_t scontext)),
+@@ -427,9 +432,10 @@ static void print_it(const char *masterformat,
+ 		size_t len;
+ 		char *p = strchr(b, '%');
+ 		if (!p) {
+-			/* coreutils 6.3 always prints newline at the end */
+-			/*fputs(b, stdout);*/
+-			puts(b);
++			/* -c ends with a newline, --printf does not */
++			fputs_stdout(b);
++			if (!stat_printf)
++				bb_putchar('\n');
+ 			break;
+ 		}
+ 
+@@ -759,6 +765,7 @@ int stat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int stat_main(int argc UNUSED_PARAM, char **argv)
+ {
+ 	IF_FEATURE_STAT_FORMAT(char *format = NULL;)
++	IF_FEATURE_STAT_FORMAT(char *printf_format = NULL;)
+ 	int i;
+ 	int ok;
+ 	statfunc_ptr statfunc = do_stat;
+@@ -767,14 +774,29 @@ int stat_main(int argc UNUSED_PARAM, char **argv)
+ 
+ 	opts =
+ #endif
+-	getopt32(argv, "^"
++	getopt32long(argv, "^"
+ 		"tL"
+ 		IF_FEATURE_STAT_FILESYSTEM("f")
+ 		IF_SELINUX("Z")
+ 		IF_FEATURE_STAT_FORMAT("c:")
+ 		"\0" "-1" /* min one arg */
+-		IF_FEATURE_STAT_FORMAT(,&format)
++		, "terse\0"       No_argument       "t"
++		"dereference\0"   No_argument       "L"
++		IF_FEATURE_STAT_FILESYSTEM("file-system\0" No_argument "f")
++		IF_FEATURE_STAT_FORMAT("format\0" Required_argument "c")
++		IF_FEATURE_STAT_FORMAT("printf\0" Required_argument "\xff")
++		"cached\0"        Required_argument "\xfe" /* there is no cache to choose */
++		IF_FEATURE_STAT_FORMAT(,&format, &printf_format), NULL
+ 	);
++	stat_printf = 0;
++#if ENABLE_FEATURE_STAT_FORMAT
++	if (printf_format) {
++		/* the escapes in it, but not "%" in what they make */
++		format = xmalloc(strlen(printf_format) + 1);
++		strcpy_and_process_escape_sequences(format, printf_format);
++		stat_printf = 1;
++	}
++#endif
+ #if ENABLE_FEATURE_STAT_FILESYSTEM
+ 	if (opts & OPT_FILESYS) /* -f */
+ 		statfunc = do_statfs;

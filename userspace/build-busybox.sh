@@ -9,9 +9,11 @@ LF="-Wl,--import-memory -Wl,--max-memory=4294967296 -Wl,--shared-memory -Wl,--ex
 cd "$SRC"
 
 # Our changes (patches/busybox-*.patch), applied to the pinned source: the files they touch go
-# back to the checkout first, so an edited patch applies again cleanly.
+# back to the checkout first (those they add are removed), so an edited patch applies again cleanly.
 mapfile -t patched < <(sed -n 's#^+++ b/##p' "$U"/patches/busybox-*.patch | sort -u)
-git checkout -q HEAD -- "${patched[@]}"
+for f in "${patched[@]}"; do
+  if git cat-file -e "HEAD:$f" 2>/dev/null; then git checkout -q HEAD -- "$f"; else rm -f "$f"; fi # a new file
+done
 for p in "$U"/patches/busybox-*.patch; do git apply "$p"; done
 
 config() { # name value

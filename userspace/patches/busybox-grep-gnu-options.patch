@@ -1,17 +1,21 @@
 diff --git a/findutils/grep.c b/findutils/grep.c
-index f6d0a73..82a3501 100644
+index f6d0a73..0c8218d 100644
 --- a/findutils/grep.c
 +++ b/findutils/grep.c
-@@ -56,15 +56,17 @@
+@@ -56,18 +56,24 @@
  #include "libbb.h"
  #include "common_bufsiz.h"
  #include "xregex.h"
 +#include <fnmatch.h>
++#undef setlocale /* libbb.h makes it nothing: the applets are for bytes */
++#include <locale.h>
++#include <getopt.h>
++#include "perl_regex.h"
  
  //usage:#define grep_trivial_usage
 -//usage:       "[-HhnlLoqvsrRiwFE"
-+//usage:       "[-HhnlLoqvsrRiwFEaI"
- //usage:	IF_EXTRA_COMPAT("z")
+-//usage:	IF_EXTRA_COMPAT("z")
++//usage:       "[-HhnblLoqvsrRiwxFEPaIzZ"
  //usage:       "] [-m N] "
  //usage:	IF_FEATURE_GREP_CONTEXT("[-A|B|C N] ")
 +//usage:	IF_LONG_OPTS("[--include|--exclude|--exclude-dir=GLOB]... ")
@@ -22,7 +26,26 @@ index f6d0a73..82a3501 100644
  //usage:     "\n	-H	Add 'filename:' prefix"
  //usage:     "\n	-h	Do not add 'filename:' prefix"
  //usage:     "\n	-n	Add 'line_no:' prefix"
-@@ -93,6 +95,18 @@
++//usage:     "\n	-b	Add 'byte offset:' prefix (with -o: of the match)"
+ //usage:     "\n	-l	Show only names of files that match"
+ //usage:     "\n	-L	Show only names of files that don't match"
+ //usage:     "\n	-c	Show only count of matching lines"
+@@ -82,17 +88,29 @@
+ //usage:     "\n	-x	Match whole lines only"
+ //usage:     "\n	-F	PATTERN is a literal (not regexp)"
+ //usage:     "\n	-E	PATTERN is an extended regexp"
+-//usage:	IF_EXTRA_COMPAT(
+-//usage:     "\n	-z	NUL terminated input"
+-//usage:	)
++//usage:     "\n	-P	PATTERN is a Perl regexp (no recursion, conditions, (*VERBS))"
++//usage:     "\n	-z	Lines end with a NUL, not a newline"
++//usage:     "\n	-Z	Print a NUL after file names"
+ //usage:     "\n	-m N	Match up to N times per file"
+ //usage:	IF_FEATURE_GREP_CONTEXT(
+ //usage:     "\n	-A N	Print N lines of trailing context"
+ //usage:     "\n	-B N	Print N lines of leading context"
+-//usage:     "\n	-C N	Same as '-A N -B N'"
++//usage:     "\n	-C N, -N	Same as '-A N -B N'"
  //usage:	)
  //usage:     "\n	-e PTRN	Pattern to match"
  //usage:     "\n	-f FILE	Read pattern from file"
@@ -41,94 +64,197 @@ index f6d0a73..82a3501 100644
  //usage:
  //usage:#define grep_example_usage
  //usage:       "$ grep root /etc/passwd\n"
-@@ -111,9 +125,55 @@
- 	IF_FEATURE_GREP_CONTEXT("A:+B:+C:+") \
- 	"E" \
- 	IF_EXTRA_COMPAT("z") \
+@@ -105,115 +123,141 @@
+ //usage:#define fgrep_trivial_usage NOUSAGE_STR
+ //usage:#define fgrep_full_usage ""
+ 
+-/* -e,-f are lists; -m,-A,-B,-C have numeric param */
+-#define OPTSTR_GREP \
+-	"lnqvscFiHhe:*f:*LorRm:+wx" \
+-	IF_FEATURE_GREP_CONTEXT("A:+B:+C:+") \
+-	"E" \
+-	IF_EXTRA_COMPAT("z") \
 -	"aI"
 -/* ignored: -a "assume all files to be text" */
 -/* ignored: -I "assume binary files have no matches" */
-+	"aI" \
-+	IF_LONG_OPTS("\xfe:*\xfd:*\xfc:*")
-+/* -a: binary files searched as text, the default (it undoes an earlier -I, as in GNU grep) */
-+/* -I: binary files searched as if empty */
-+/* \xfe, \xfd, \xfc: --include, --exclude, --exclude-dir. Lists, which only a short option can
-+ * be in getopt32: no one types these bytes as options. */
++/* The options are read by getopt_long and not getopt32: they are more than 32. */
++static const char grep_opts[] ALIGN1 =
++	"lnqvscFiHhe:f:LorRm:wxEGPbzZaIUu"
++	IF_FEATURE_GREP_CONTEXT("A:B:C:0123456789");
 +
 +#if ENABLE_LONG_OPTS
++enum {
++	LONG_include = 256,
++	LONG_exclude,
++	LONG_exclude_dir,
++	LONG_ignored,     /* --color: no colours here */
++	LONG_binary_files,
++	LONG_line_buffered,
++	LONG_label,
++	LONG_no_ignore_case,
++};
 +/* GNU grep's long names for the options above, and the long options it has alone */
-+static const char grep_longopts[] ALIGN1 =
-+	"extended-regexp\0"       No_argument       "E"
-+	"fixed-strings\0"         No_argument       "F"
-+	"regexp\0"                Required_argument "e"
-+	"file\0"                  Required_argument "f"
-+	"ignore-case\0"           No_argument       "i"
-+	"word-regexp\0"           No_argument       "w"
-+	"line-regexp\0"           No_argument       "x"
-+	"invert-match\0"          No_argument       "v"
-+	"count\0"                 No_argument       "c"
-+	"files-with-matches\0"    No_argument       "l"
-+	"files-without-match\0"   No_argument       "L"
-+	"max-count\0"             Required_argument "m"
-+	"only-matching\0"         No_argument       "o"
-+	"quiet\0"                 No_argument       "q"
-+	"silent\0"                No_argument       "q"
-+	"no-messages\0"           No_argument       "s"
-+	"with-filename\0"         No_argument       "H"
-+	"no-filename\0"           No_argument       "h"
-+	"line-number\0"           No_argument       "n"
-+	"recursive\0"             No_argument       "r"
-+	"dereference-recursive\0" No_argument       "R"
-+	"text\0"                  No_argument       "a"
-+	IF_FEATURE_GREP_CONTEXT(
-+	"after-context\0"         Required_argument "A"
-+	"before-context\0"        Required_argument "B"
-+	"context\0"               Required_argument "C"
-+	)
-+	IF_EXTRA_COMPAT(
-+	"null-data\0"             No_argument       "z"
-+	)
-+	"include\0"               Required_argument "\xfe"
-+	"exclude\0"               Required_argument "\xfd"
-+	"exclude-dir\0"           Required_argument "\xfc"
-+	"color\0"                 Optional_argument "\xff" /* no colours here */
-+	"colour\0"                Optional_argument "\xff"
-+	"binary-files\0"          Required_argument "\xfb"
-+	"line-buffered\0"         No_argument       "\xfa"
-+	;
++static const struct option grep_longopts[] ALIGN_PTR = {
++	{ "extended-regexp"      , 0, NULL, 'E' },
++	{ "fixed-strings"        , 0, NULL, 'F' },
++	{ "basic-regexp"         , 0, NULL, 'G' },
++	{ "perl-regexp"          , 0, NULL, 'P' },
++	{ "regexp"               , 1, NULL, 'e' },
++	{ "file"                 , 1, NULL, 'f' },
++	{ "ignore-case"          , 0, NULL, 'i' },
++	{ "no-ignore-case"       , 0, NULL, LONG_no_ignore_case },
++	{ "word-regexp"          , 0, NULL, 'w' },
++	{ "line-regexp"          , 0, NULL, 'x' },
++	{ "null-data"            , 0, NULL, 'z' },
++	{ "null"                 , 0, NULL, 'Z' },
++	{ "invert-match"         , 0, NULL, 'v' },
++	{ "count"                , 0, NULL, 'c' },
++	{ "files-with-matches"   , 0, NULL, 'l' },
++	{ "files-without-match"  , 0, NULL, 'L' },
++	{ "max-count"            , 1, NULL, 'm' },
++	{ "only-matching"        , 0, NULL, 'o' },
++	{ "byte-offset"          , 0, NULL, 'b' },
++	{ "quiet"                , 0, NULL, 'q' },
++	{ "silent"               , 0, NULL, 'q' },
++	{ "no-messages"          , 0, NULL, 's' },
++	{ "with-filename"        , 0, NULL, 'H' },
++	{ "no-filename"          , 0, NULL, 'h' },
++	{ "line-number"          , 0, NULL, 'n' },
++	{ "recursive"            , 0, NULL, 'r' },
++	{ "dereference-recursive", 0, NULL, 'R' },
++	{ "text"                 , 0, NULL, 'a' },
++	{ "binary"               , 0, NULL, 'U' },
++# if ENABLE_FEATURE_GREP_CONTEXT
++	{ "after-context"        , 1, NULL, 'A' },
++	{ "before-context"       , 1, NULL, 'B' },
++	{ "context"              , 1, NULL, 'C' },
++# endif
++	{ "include"              , 1, NULL, LONG_include },
++	{ "exclude"              , 1, NULL, LONG_exclude },
++	{ "exclude-dir"          , 1, NULL, LONG_exclude_dir },
++	{ "color"                , 2, NULL, LONG_ignored },
++	{ "colour"               , 2, NULL, LONG_ignored },
++	{ "binary-files"         , 1, NULL, LONG_binary_files },
++	{ "line-buffered"        , 0, NULL, LONG_line_buffered },
++	{ "label"                , 1, NULL, LONG_label },
++	{ NULL, 0, NULL, 0 }
++};
 +#endif
++
  enum {
- 	OPTBIT_l, /* list matched file names only */
- 	OPTBIT_n, /* print line# */
-@@ -139,6 +199,14 @@ enum {
- 	IF_FEATURE_GREP_CONTEXT(    OPTBIT_C ,) /* -C NUM: -A and -B combined */
- 	OPTBIT_E, /* extended regexp */
- 	IF_EXTRA_COMPAT(            OPTBIT_z ,) /* input is NUL terminated */
-+	OPTBIT_a, /* binary files as text */
-+	OPTBIT_I, /* binary files as if empty */
-+	IF_LONG_OPTS(               OPTBIT_include ,)     /* the lists: no bits read */
-+	IF_LONG_OPTS(               OPTBIT_exclude ,)
-+	IF_LONG_OPTS(               OPTBIT_exclude_dir ,)
-+	IF_LONG_OPTS(               OPTBIT_color ,)       /* the long options alone, in order */
-+	IF_LONG_OPTS(               OPTBIT_binary_files ,)
-+	IF_LONG_OPTS(               OPTBIT_line_buffered ,)
- 	OPT_l = 1 << OPTBIT_l,
- 	OPT_n = 1 << OPTBIT_n,
- 	OPT_q = 1 << OPTBIT_q,
-@@ -163,6 +231,9 @@ enum {
- 	OPT_C = IF_FEATURE_GREP_CONTEXT(    (1 << OPTBIT_C)) + 0,
- 	OPT_E = 1 << OPTBIT_E,
- 	OPT_z = IF_EXTRA_COMPAT(            (1 << OPTBIT_z)) + 0,
-+	OPT_a = 1 << OPTBIT_a,
-+	OPT_I = 1 << OPTBIT_I,
-+	OPT_line_buffered = IF_LONG_OPTS(   (1 << OPTBIT_line_buffered)) + 0,
+-	OPTBIT_l, /* list matched file names only */
+-	OPTBIT_n, /* print line# */
+-	OPTBIT_q, /* quiet - exit(EXIT_SUCCESS) of first match */
+-	OPTBIT_v, /* invert the match, to select non-matching lines */
+-	OPTBIT_s, /* suppress errors about file open errors */
+-	OPTBIT_c, /* count matches per file (suppresses normal output) */
+-	OPTBIT_F, /* literal match */
+-	OPTBIT_i, /* case-insensitive */
+-	OPTBIT_H, /* force filename display */
+-	OPTBIT_h, /* inhibit filename display */
+-	OPTBIT_e, /* -e PATTERN */
+-	OPTBIT_f, /* -f FILE_WITH_PATTERNS */
+-	OPTBIT_L, /* list unmatched file names only */
+-	OPTBIT_o, /* show only matching parts of lines */
+-	OPTBIT_r, /* recurse dirs */
+-	OPTBIT_R, /* recurse dirs and symlinks to dirs */
+-	OPTBIT_m, /* -m MAX_MATCHES */
+-	OPTBIT_w, /* -w whole word match */
+-	OPTBIT_x, /* -x whole line match */
+-	IF_FEATURE_GREP_CONTEXT(    OPTBIT_A ,) /* -A NUM: after-match context */
+-	IF_FEATURE_GREP_CONTEXT(    OPTBIT_B ,) /* -B NUM: before-match context */
+-	IF_FEATURE_GREP_CONTEXT(    OPTBIT_C ,) /* -C NUM: -A and -B combined */
+-	OPTBIT_E, /* extended regexp */
+-	IF_EXTRA_COMPAT(            OPTBIT_z ,) /* input is NUL terminated */
+-	OPT_l = 1 << OPTBIT_l,
+-	OPT_n = 1 << OPTBIT_n,
+-	OPT_q = 1 << OPTBIT_q,
+-	OPT_v = 1 << OPTBIT_v,
+-	OPT_s = 1 << OPTBIT_s,
+-	OPT_c = 1 << OPTBIT_c,
+-	OPT_F = 1 << OPTBIT_F,
+-	OPT_i = 1 << OPTBIT_i,
+-	OPT_H = 1 << OPTBIT_H,
+-	OPT_h = 1 << OPTBIT_h,
+-	OPT_e = 1 << OPTBIT_e,
+-	OPT_f = 1 << OPTBIT_f,
+-	OPT_L = 1 << OPTBIT_L,
+-	OPT_o = 1 << OPTBIT_o,
+-	OPT_r = 1 << OPTBIT_r,
+-	OPT_R = 1 << OPTBIT_R,
+-	OPT_m = 1 << OPTBIT_m,
+-	OPT_w = 1 << OPTBIT_w,
+-	OPT_x = 1 << OPTBIT_x,
+-	OPT_A = IF_FEATURE_GREP_CONTEXT(    (1 << OPTBIT_A)) + 0,
+-	OPT_B = IF_FEATURE_GREP_CONTEXT(    (1 << OPTBIT_B)) + 0,
+-	OPT_C = IF_FEATURE_GREP_CONTEXT(    (1 << OPTBIT_C)) + 0,
+-	OPT_E = 1 << OPTBIT_E,
+-	OPT_z = IF_EXTRA_COMPAT(            (1 << OPTBIT_z)) + 0,
++	OPT_l = 1 << 0,  /* list matched file names only */
++	OPT_n = 1 << 1,  /* print line# */
++	OPT_q = 1 << 2,  /* quiet - exit(EXIT_SUCCESS) of first match */
++	OPT_v = 1 << 3,  /* invert the match, to select non-matching lines */
++	OPT_s = 1 << 4,  /* suppress errors about file open errors */
++	OPT_c = 1 << 5,  /* count matches per file (suppresses normal output) */
++	OPT_F = 1 << 6,  /* literal match */
++	OPT_i = 1 << 7,  /* case-insensitive */
++	OPT_H = 1 << 8,  /* force filename display */
++	OPT_h = 1 << 9,  /* inhibit filename display */
++	OPT_L = 1 << 10, /* list unmatched file names only */
++	OPT_o = 1 << 11, /* show only matching parts of lines */
++	OPT_r = 1 << 12, /* recurse dirs */
++	OPT_R = 1 << 13, /* recurse dirs and symlinks to dirs */
++	OPT_m = 1 << 14, /* -m MAX_MATCHES */
++	OPT_w = 1 << 15, /* -w whole word match */
++	OPT_x = 1 << 16, /* -x whole line match */
++	OPT_E = 1 << 17, /* extended regexp */
++	OPT_P = 1 << 18, /* Perl regexp */
++	OPT_b = 1 << 19, /* print the byte offset */
++	OPT_z = 1 << 20, /* lines end with a NUL */
++	OPT_Z = 1 << 21, /* and file names do */
++	OPT_I = 1 << 22, /* binary files as if empty */
++	OPT_f = 1 << 23, /* there was an -f */
  };
  
  #define PRINT_LINE_NUM              (option_mask32 & OPT_n)
-@@ -193,6 +264,12 @@ struct globals {
+ #define BE_QUIET                    (option_mask32 & OPT_q)
+ #define SUPPRESS_ERR_MSGS           (option_mask32 & OPT_s)
+ #define PRINT_MATCH_COUNTS          (option_mask32 & OPT_c)
+-#define FGREP_FLAG                  (option_mask32 & OPT_F)
+-#define NUL_DELIMITED               (option_mask32 & OPT_z)
++
++struct before_line {
++	char *line; /* NULL: none */
++	size_t len;
++	off_t offset;
++};
+ 
+ struct globals {
+ 	int max_matches;
+-#if !ENABLE_EXTRA_COMPAT
+-	int reflags;
+-#else
+-	RE_TRANSLATE_TYPE case_fold; /* RE_TRANSLATE_TYPE is [[un]signed] char* */
+-#endif
+ 	smalluint invert_search;
+ 	smalluint print_filename;
+ 	smalluint open_errors;
++	smallint want_utf8;      /* the locale is a UTF-8 one */
++	smallint locale_is_utf8; /* what setlocale was given last */
++	char delimiter;
+ #if ENABLE_FEATURE_GREP_CONTEXT
+ 	smalluint did_print_line;
+ 	int lines_before;
+ 	int lines_after;
+-	char **before_buf;
+-	IF_EXTRA_COMPAT(size_t *before_buf_size;)
++	struct before_line *before_buf;
+ 	int last_line_printed;
+ #endif
  	/* globals used internally */
  	llist_t *pattern_head;   /* growable list of patterns to match */
  	const char *cur_file;    /* the current file we are reading */
++	const char *stdin_name;
 +	/* --include, --exclude, --exclude-dir */
 +	struct name_rule *name_rules;
 +	int name_rule_count;
@@ -138,24 +264,379 @@ index f6d0a73..82a3501 100644
  } FIX_ALIASING;
  #define G (*(struct globals*)bb_common_bufsiz1)
  #define INIT_G() do { \
-@@ -226,6 +303,13 @@ struct globals {
+ 	setup_common_bufsiz(); \
+ 	BUILD_BUG_ON(sizeof(G) > COMMON_BUFSIZE); \
++	memset(&G, 0, sizeof(G)); \
+ } while (0)
+ #define max_matches       (G.max_matches         )
+-#if !ENABLE_EXTRA_COMPAT
+-# define reflags          (G.reflags             )
+-#else
+-# define case_fold        (G.case_fold           )
+-/* http://www.delorie.com/gnu/docs/regex/regex_46.html */
+-# define reflags           re_syntax_options
+-# undef REG_NOSUB
+-# undef REG_EXTENDED
+-# undef REG_ICASE
+-# define REG_NOSUB    bug:is:here /* should not be used */
+-/* Just RE_SYNTAX_EGREP is not enough, need to enable {n[,[m]]} too */
+-# define REG_EXTENDED (RE_SYNTAX_EGREP | RE_INTERVALS | RE_NO_BK_BRACES)
+-# define REG_ICASE    bug:is:here /* should not be used */
+-#endif
+ #define invert_search     (G.invert_search       )
+ #define print_filename    (G.print_filename      )
+ #define open_errors       (G.open_errors         )
+@@ -221,32 +265,37 @@ struct globals {
+ #define lines_before      (G.lines_before        )
+ #define lines_after       (G.lines_after         )
+ #define before_buf        (G.before_buf          )
+-#define before_buf_size   (G.before_buf_size     )
+ #define last_line_printed (G.last_line_printed   )
  #define pattern_head      (G.pattern_head        )
  #define cur_file          (G.cur_file            )
  
-+/* An --include or --exclude GLOB, and where it stands on the command line */
++/* An --include or --exclude GLOB, in the order of the command line */
 +struct name_rule {
 +	const char *glob;
-+	int pos;
 +	smallint skip;  /* --exclude */
 +};
-+
  
  typedef struct grep_list_data_t {
  	char *pattern;
-@@ -299,6 +383,30 @@ static ssize_t FAST_FUNC bb_getline(char **line_ptr, size_t *line_alloc_len, FIL
- }
- #endif
+-/* for GNU regex, matched_range must be persistent across grep_file() calls */
+-#if !ENABLE_EXTRA_COMPAT
+-	regex_t compiled_regex;
+-	regmatch_t matched_range;
+-#else
+-	struct re_pattern_buffer compiled_regex;
+-	struct re_registers matched_range;
+-#endif
+-#define ALLOCATED 1
+-#define COMPILED 2
+-	int flg_mem_allocated_compiled;
++	size_t len;
++	smallint high_bytes;     /* the pattern has characters that are not ASCII */
++	smallint word_escapes;   /* it has \b, \B or \< */
++	perl_regex *perl;
++	/* compiled for the C locale ([0]: a character is a byte) and for UTF-8 ([1]), when first
++	 * needed: libc's regexec finds nothing at all in a line with a byte that is not UTF-8 */
++	smallint compiled[2];    /* 1: yes, -1: cannot be */
++	regex_t regex[2];
++	/* "^.\(PATTERN\)", see match_from() */
++	smallint after_compiled[2];
++	regex_t after[2];
+ } grep_list_data_t;
  
+-#if !ENABLE_EXTRA_COMPAT
+-#define print_line(line, line_len, linenum, decoration) \
+-	print_line(line, linenum, decoration)
+-#endif
+-static void print_line(const char *line, size_t line_len, int linenum, char decoration)
++static void print_name(char decoration)
++{
++	printf("%s%c", cur_file, (option_mask32 & OPT_Z) ? '\0' : decoration);
++}
++
++static void print_line(const char *line, size_t line_len, int linenum, off_t offset, char decoration)
+ {
+ #if ENABLE_FEATURE_GREP_CONTEXT
+ 	/* Happens when we go to next file, immediately hit match
+@@ -255,210 +304,334 @@ static void print_line(const char *line, size_t line_len, int linenum, char deco
+ 		return;
+ 	/* possibly print the little '--' separator */
+ 	if ((lines_before || lines_after) && did_print_line
+-	 && last_line_printed != linenum - 1
++	 && last_line_printed != linenum - 1 && last_line_printed != linenum
+ 	) {
+ 		puts("--");
+ 	}
+ 	/* guard against printing "--" before first line of first file */
+ 	did_print_line = 1;
+ 	last_line_printed = linenum;
++	/* -o: no context, but the "--" is there */
++	if (decoration == '-' && (option_mask32 & OPT_o))
++		return;
+ #endif
+ 	if (print_filename)
+-		printf("%s%c", cur_file, decoration);
++		print_name(decoration);
+ 	if (PRINT_LINE_NUM)
+ 		printf("%i%c", linenum, decoration);
+-	/* Emulate weird GNU grep behavior with -ov */
+-	if ((option_mask32 & (OPT_v|OPT_o)) != (OPT_v|OPT_o)) {
+-#if !ENABLE_EXTRA_COMPAT
+-		puts(line);
+-#else
+-		fwrite(line, 1, line_len, stdout);
+-		putchar(NUL_DELIMITED ? '\0' : '\n');
+-#endif
++	if (option_mask32 & OPT_b)
++		printf("%"OFF_FMT"u%c", offset, decoration);
++	fwrite(line, 1, line_len, stdout);
++	putchar(G.delimiter);
++}
++
++/* ---- Finding PATTERNs in a line. It may have NULs in it, and has one after it. */
++
++static void use_locale(int utf8)
++{
++	if (G.locale_is_utf8 != utf8) {
++		G.locale_is_utf8 = utf8;
++		setlocale(LC_CTYPE, utf8 ? "C.UTF-8" : "C");
++	}
++}
++
++/* 0: ASCII, 1: UTF-8, -1: neither */
++static int text_kind(const char *s, size_t len)
++{
++	const unsigned char *p = (const unsigned char *)s, *end = p + len;
++	int kind = 0;
++
++	while (p < end) {
++		unsigned size;
++		if (*p < 0x80) {
++			p++;
++			continue;
++		}
++		if (utf8_char_at(p, end, &size) >= 0x200000)
++			return -1;
++		kind = 1;
++		p += size;
+ 	}
++	return kind;
+ }
+ 
+-#if ENABLE_EXTRA_COMPAT
+-/* Unlike getline, this one removes trailing '\n' */
+-static ssize_t FAST_FUNC bb_getline(char **line_ptr, size_t *line_alloc_len, FILE *file)
++/* The first byte of the character before LINE + POS (> 0) */
++static size_t char_before(const char *line, size_t pos, int utf8)
+ {
+-	ssize_t res_sz;
+-	char *line;
+-	int delim = (NUL_DELIMITED ? '\0' : '\n');
+-
+-	res_sz = getdelim(line_ptr, line_alloc_len, delim, file);
+-	line = *line_ptr;
+-
+-	if (res_sz > 0) {
+-		if (line[res_sz - 1] == delim)
+-			line[--res_sz] = '\0';
+-	} else {
+-		free(line); /* uclibc allocates a buffer even on EOF. WTF? */
++	size_t p = pos - 1;
++
++	if (utf8)
++		while (p > 0 && pos - p < 4 && (line[p] & 0xc0) == 0x80)
++			p--;
++	return p;
++}
++
++static size_t char_after(const char *line, size_t len, size_t pos, int utf8)
++{
++	pos++;
++	if (utf8)
++		while (pos < len && (line[pos] & 0xc0) == 0x80)
++			pos++;
++	return pos;
++}
++
++static int is_word_at(const char *line, size_t len, size_t pos, int utf8)
++{
++	int c = (unsigned char)line[pos];
++
++	if (c >= 0x80) {
++		unsigned size;
++		if (!utf8)
++			return 0;
++		c = utf8_char_at((const unsigned char *)line + pos, (const unsigned char *)line + len, &size);
+ 	}
+-	return res_sz;
++	return is_word_char(c);
++}
++
++static char *wrapped_pattern(const char *before, const char *pattern, const char *after)
++{
++	int ere = option_mask32 & OPT_E;
++	return xasprintf("%s%s%s%s%s", before, ere ? "(" : "\\(", pattern, ere ? ")" : "\\)", after);
++}
++
++static int has_backrefs(const char *p)
++{
++	for (; *p; p++) {
++		if (*p == '\\') {
++			if (!*++p)
++				break;
++			if (isdigit(*p))
++				return 1;
++		}
++	}
++	return 0;
++}
++
++static void compile(grep_list_data_t *gl, int utf8)
++{
++	int flags = 0;
++	char *wrapped = NULL;
++
++	if (gl->compiled[utf8])
++		return;
++	if (option_mask32 & OPT_E)
++		flags |= REG_EXTENDED;
++	if (option_mask32 & OPT_i)
++		flags |= REG_ICASE;
++	if (!(option_mask32 & (OPT_o | OPT_w | OPT_x)))
++		flags |= REG_NOSUB;
++	/* -x: "a\|ab" must try both */
++	if ((option_mask32 & OPT_x) && gl->pattern[0] && !has_backrefs(gl->pattern))
++		wrapped = wrapped_pattern("^", gl->pattern, "$");
++	use_locale(utf8);
++	gl->compiled[utf8] = 1;
++	if (!gl->compiled[!utf8])
++		xregcomp(&gl->regex[utf8], wrapped ? wrapped : gl->pattern, flags);
++	else if (regcomp(&gl->regex[utf8], wrapped ? wrapped : gl->pattern, flags) != 0)
++		gl->compiled[utf8] = -1; /* [가-힣] is no set of bytes */
++	free(wrapped);
++}
++
++/* PATTERN in the C string at LINE + FROM: the leftmost, longest */
++static int match_from(grep_list_data_t *gl, const char *line, size_t len, size_t from, int not_eol,
++		int utf8, size_t *start, size_t *end)
++{
++	regmatch_t match[2];
++	int flags;
++
++	for (;;) {
++		int at_from_is_wrong = 0;
++
++		if (option_mask32 & OPT_F) {
++			const char *at = (option_mask32 & OPT_i)
++				? strcasestr(line + from, gl->pattern)
++				: strstr(line + from, gl->pattern);
++			if (!at)
++				return 0;
++			*start = at - line;
++			*end = *start + gl->len;
++			return 1;
++		}
++		compile(gl, utf8);
++		if (gl->compiled[utf8] < 0)
++			return 0;
++		use_locale(utf8);
++		if (gl->word_escapes && from != 0
++		 && is_word_at(line, len, char_before(line, from, utf8), utf8)
++		) {
++			/* regexec does not know what is before FROM, and so \< and \b would be true there.
++			 * Try the place after a "." that is the character before, then those further on. */
++			size_t before = char_before(line, from, utf8);
++			if (!gl->after_compiled[utf8]) {
++				char *pattern = wrapped_pattern("^.", gl->pattern, "");
++				gl->after_compiled[utf8] = 1;
++				xregcomp(&gl->after[utf8], pattern,
++					((option_mask32 & OPT_E) ? REG_EXTENDED : 0) | ((option_mask32 & OPT_i) ? REG_ICASE : 0));
++				free(pattern);
++			}
++			if (regexec(&gl->after[utf8], line + before, 2, match, not_eol ? REG_NOTEOL : 0) == 0) {
++				*start = from;
++				*end = before + match[1].rm_eo;
++				return 1;
++			}
++			if (!line[from])
++				return 0;
++			at_from_is_wrong = 1;
++		}
++		flags = (from ? REG_NOTBOL : 0) | (not_eol ? REG_NOTEOL : 0);
++		match[0].rm_so = match[0].rm_eo = 0;
++		if (regexec(&gl->regex[utf8], line + from, 1, match, flags) != 0)
++			return 0;
++		*start = from + match[0].rm_so;
++		*end = from + match[0].rm_eo;
++		if (!at_from_is_wrong || *start != from)
++			return 1;
++		from = char_after(line, len, from, utf8);
++	}
++}
++
++/* One PATTERN in LINE from FROM on, with -w and -x */
++static int match_pattern(grep_list_data_t *gl, char *line, size_t len, size_t from, int utf8,
++		size_t *start, size_t *end)
++{
++	if (gl->perl) /* (-w and -x are in its pattern) */
++		return perl_regexec(gl->perl, line, len, from, start, end);
++
++	while (from <= len) {
++		size_t stop = from + strlen(line + from); /* a NUL in the line, or its end */
++
++		if (!match_from(gl, line, len, from, stop != len, utf8, start, end)) {
++			from = stop + 1;
++			continue;
++		}
++		if (option_mask32 & OPT_x) {
++			return *start == 0 && *end == len;
++		}
++		if (!(option_mask32 & OPT_w))
++			return 1;
++		for (;;) {
++			char old;
++			size_t s, e;
++			int found;
++
++			if ((*start == 0 || !is_word_at(line, len, char_before(line, *start, utf8), utf8))
++			 && (*end == len || !is_word_at(line, len, *end, utf8))
++			) {
++				return 1;
++			}
++			/* a shorter match at the same place? */
++			if (*end == *start || (option_mask32 & OPT_F))
++				break;
++			e = char_before(line, *end, utf8);
++			old = line[e];
++			line[e] = '\0';
++			found = match_from(gl, line, len, *start, 1, utf8, &s, end) && s == *start;
++			line[e] = old;
++			if (!found)
++				break;
++		}
++		from = char_after(line, len, *start, utf8);
++	}
++	return 0;
++}
++
++/* The leftmost match of any PATTERN in LINE from FROM on, and the longest of those there.
++ * Without -o only whether there is one. */
++static int find_match(char *line, size_t len, size_t from, int kind, size_t *start, size_t *end)
++{
++	llist_t *l;
++	int found = 0;
++
++	for (l = pattern_head; l; l = l->link) {
++		grep_list_data_t *gl = (grep_list_data_t *)l->data;
++		int utf8 = G.want_utf8 && (kind > 0 || (kind == 0 && gl->high_bytes));
++		size_t s, e;
++
++		if (!match_pattern(gl, line, len, from, utf8, &s, &e))
++			continue;
++		if (!found || s < *start || (s == *start && e > *end)) {
++			*start = s;
++			*end = e;
++		}
++		found = 1;
++		if (!(option_mask32 & OPT_o))
++			break;
++	}
++	return found;
++}
++
++/* The next line, without its end; its length, or -1 */
++static ssize_t read_line(char **line, size_t *size, FILE *file)
++{
++	ssize_t len = getdelim(line, size, G.delimiter, file);
++
++	if (len > 0 && (*line)[len - 1] == G.delimiter)
++		(*line)[--len] = '\0';
++	return len;
++}
++
 +/* -I: a binary file, as GNU grep tells one in the C locale: a NUL byte in what it reads first
 + * (96 KiB). Read from where the file stands without moving it; only regular files, as a pipe
 + * cannot be read twice. */
@@ -178,35 +659,456 @@ index f6d0a73..82a3501 100644
 +	binary = n > 0 && memchr(buf, '\0', n) != NULL;
 +	free(buf);
 +	return binary;
-+}
-+
+ }
+-#endif
+ 
  static int grep_file(FILE *file)
  {
- 	smalluint found;
-@@ -321,6 +429,11 @@ static int grep_file(FILE *file)
+-	smalluint found;
+ 	int linenum = 0;
+ 	int nmatches = 0;
+-#if !ENABLE_EXTRA_COMPAT
+-	char *line;
+-#else
+ 	char *line = NULL;
++	size_t line_size = 0;
+ 	ssize_t line_len;
+-	size_t line_alloc_len;
+-# define rm_so start[0]
+-# define rm_eo end[0]
+-#endif
++	off_t offset = 0, next_offset = 0;
+ #if ENABLE_FEATURE_GREP_CONTEXT
+ 	int print_n_lines_after = 0;
+ 	int curpos = 0; /* track where we are in the circular 'before' buffer */
+-	int idx = 0; /* used for iteration through the circular buffer */
+ #else
  	enum { print_n_lines_after = 0 };
  #endif
  
+-	while (
+-#if !ENABLE_EXTRA_COMPAT
+-		(line = xmalloc_fgetline(file)) != NULL
+-#else
+-		(line_len = bb_getline(&line, &line_alloc_len, file)) >= 0
+-#endif
+-	) {
+-		llist_t *pattern_ptr = pattern_head;
+-		grep_list_data_t *gl = gl; /* for gcc */
 +	/* -I: GNU grep searches a binary file "as if it did not contain matching data": -c says 0,
 +	 * -L names it, -v finds no lines */
 +	if ((option_mask32 & OPT_I) && binary_file(file))
 +		goto no_more_lines;
-+
- 	while (
- #if !ENABLE_EXTRA_COMPAT
- 		(line = xmalloc_fgetline(file)) != NULL
-@@ -587,6 +700,7 @@ static int grep_file(FILE *file)
++	if ((option_mask32 & OPT_m) && max_matches == 0)
++		goto no_more_lines;
++	if (option_mask32 & OPT_b) {
++		/* the offsets are in the file, wherever we were given it */
++		offset = ftello(file);
++		if (offset > 0)
++			next_offset = offset;
++	}
+ 
+-		linenum++;
+-		found = 0;
+-		while (pattern_ptr) {
+-			gl = (grep_list_data_t *)pattern_ptr->data;
+-			if (FGREP_FLAG) {
+-				char *match;
+-				char *str = line;
+- opt_f_again:
+-				match = ((option_mask32 & OPT_i)
+-					? strcasestr(str, gl->pattern)
+-					: strstr(str, gl->pattern)
+-					);
+-				if (match) {
+-					if (option_mask32 & OPT_x) {
+-						if (match != str)
+-							goto opt_f_not_found;
+-						if (str[strlen(gl->pattern)] != '\0')
+-							goto opt_f_not_found;
+-					} else
+-					if (option_mask32 & OPT_w) {
+-						char c = (match != line) ? match[-1] : ' ';
+-						if (!isalnum(c) && c != '_') {
+-							c = match[strlen(gl->pattern)];
+-							if (!c || (!isalnum(c) && c != '_'))
+-								goto opt_f_found;
+-						}
+-						str = match + 1;
+-						goto opt_f_again;
+-					}
+- opt_f_found:
+-					found = 1;
+- opt_f_not_found: ;
+-				}
+-			} else {
+-#if ENABLE_EXTRA_COMPAT
+-				unsigned start_pos;
+-#else
+-				int match_flg;
+-#endif
+-				char *match_at;
++	while ((line_len = read_line(&line, &line_size, file)) >= 0) {
++		size_t start = 0, end = 0;
++		int kind = G.want_utf8 ? text_kind(line, line_len) : -1;
++		int found = find_match(line, line_len, 0, kind, &start, &end);
+ 
+-				if (!(gl->flg_mem_allocated_compiled & COMPILED)) {
+-					gl->flg_mem_allocated_compiled |= COMPILED;
+-#if !ENABLE_EXTRA_COMPAT
+-					xregcomp(&gl->compiled_regex, gl->pattern, reflags);
+-#else
+-					memset(&gl->compiled_regex, 0, sizeof(gl->compiled_regex));
+-					gl->compiled_regex.translate = case_fold; /* for -i */
+-					if (re_compile_pattern(gl->pattern, strlen(gl->pattern), &gl->compiled_regex))
+-						bb_error_msg_and_die("bad regex '%s'", gl->pattern);
+-#endif
+-				}
+-#if !ENABLE_EXTRA_COMPAT
+-				gl->matched_range.rm_so = 0;
+-				gl->matched_range.rm_eo = 0;
+-				match_flg = 0;
+-#else
+-				start_pos = 0;
+-#endif
+-				match_at = line;
+- opt_w_again:
+-//bb_error_msg("'%s' start_pos:%d line_len:%d", match_at, start_pos, line_len);
+-				if (
+-#if !ENABLE_EXTRA_COMPAT
+-					regexec(&gl->compiled_regex, match_at, 1, &gl->matched_range, match_flg) == 0
+-#else
+-					re_search(&gl->compiled_regex, match_at, line_len,
+-							start_pos, /*range:*/ line_len,
+-							&gl->matched_range) >= 0
+-#endif
+-				) {
+-					if (option_mask32 & OPT_x) {
+-						found |= (gl->matched_range.rm_so == 0
+-						         && match_at[gl->matched_range.rm_eo] == '\0');
+-					} else
+-					if (!(option_mask32 & OPT_w)) {
+-						found = 1;
+-					} else {
+-						char c = ' ';
+-						if (match_at > line || gl->matched_range.rm_so != 0) {
+-							c = match_at[gl->matched_range.rm_so - 1];
+-						}
+-						if (!isalnum(c) && c != '_') {
+-							c = match_at[gl->matched_range.rm_eo];
+-						}
+-						if (!isalnum(c) && c != '_') {
+-							found = 1;
+-						} else {
+-			/*
+-			 * Why check gl->matched_range.rm_eo?
+-			 * Zero-length match makes -w skip the line:
+-			 * "echo foo | grep ^" prints "foo",
+-			 * "echo foo | grep -w ^" prints nothing.
+-			 * Without such check, we can loop forever.
+-			 */
+-#if !ENABLE_EXTRA_COMPAT
+-							if (gl->matched_range.rm_eo != 0) {
+-								match_at += gl->matched_range.rm_eo;
+-								match_flg |= REG_NOTBOL;
+-								goto opt_w_again;
+-							}
+-#else
+-							if (gl->matched_range.rm_eo > start_pos) {
+-								start_pos = gl->matched_range.rm_eo;
+-								goto opt_w_again;
+-							}
+-#endif
+-						}
+-					}
+-				}
+-			}
+-			/* If it's a non-inverted search, we can stop
+-			 * at first match and report it.
+-			 * If it's an inverted search, we can move on
+-			 * to the next line of input, ignoring the
+-			 * rest of the patterns.
+-			 */
+-			if (found) {
+-				//if (invert_search)
+-				//	goto do_not_found;
+-				//goto do_found;
+-				break; // this accomplishes both
+-			}
+-			pattern_ptr = pattern_ptr->link;
+-		} /* while (pattern_ptr) */
++		linenum++;
++		offset = next_offset;
++		next_offset += line_len + 1;
+ 
+ 		if (found ^ invert_search) {
+- //do_found:
+ 			/* keep track of matches */
+ 			nmatches++;
+ 
+@@ -474,11 +647,12 @@ static int grep_file(FILE *file)
+ 				}
+ 				/* -l "print filenames with matches": stop after the first match */
+ 				if (option_mask32 & OPT_l) {
+-					puts(cur_file);
++					print_name('\n');
+ 					return 1;
+ 				}
+-				/* -L "print filenames without matches": return early too */
+-				return 0; /* 0: we do not print fname, hence it's "not a match" */
++				/* -L "print filenames without matches": return early too.
++				 * Its status, too, says whether a line was selected (GNU grep 3.5 on) */
++				return 1;
+ 			}
+ 
+ #if ENABLE_FEATURE_GREP_CONTEXT
+@@ -490,95 +664,57 @@ static int grep_file(FILE *file)
+ 			/* print the matched line */
+ 			if (PRINT_MATCH_COUNTS == 0) {
+ #if ENABLE_FEATURE_GREP_CONTEXT
+-				int prevpos = (curpos == 0) ? lines_before - 1 : curpos - 1;
+-
+-				/* if we were told to print 'before' lines and there is at least
+-				 * one line in the circular buffer, print them */
+-				if (lines_before && before_buf[prevpos] != NULL) {
+-					int first_buf_entry_line_num = linenum - lines_before;
+-
+-					/* advance to the first entry in the circular buffer, and
+-					 * figure out the line number is of the first line in the
+-					 * buffer */
+-					idx = curpos;
+-					while (before_buf[idx] == NULL) {
+-						idx = (idx + 1) % lines_before;
+-						first_buf_entry_line_num++;
+-					}
++				int i;
+ 
+-					/* now print each line in the buffer, clearing them as we go */
+-					while (before_buf[idx] != NULL) {
+-						print_line(before_buf[idx], before_buf_size[idx], first_buf_entry_line_num, '-');
+-						free(before_buf[idx]);
+-						before_buf[idx] = NULL;
+-						idx = (idx + 1) % lines_before;
+-						first_buf_entry_line_num++;
++				/* the lines before, from the oldest on */
++				for (i = 0; i < lines_before; i++) {
++					struct before_line *b = &before_buf[(curpos + i) % lines_before];
++					if (b->line) {
++						print_line(b->line, b->len, linenum - lines_before + i, b->offset, '-');
++						free(b->line);
++						b->line = NULL;
+ 					}
+ 				}
+ 
+ 				/* make a note that we need to print 'after' lines */
+ 				print_n_lines_after = lines_after;
+ #endif
+-				if (option_mask32 & OPT_o) {
+-					if (FGREP_FLAG) {
+-						/* -Fo just prints the pattern
+-						 * (unless -v: -Fov doesn't print anything at all) */
+-						if (found)
+-							print_line(gl->pattern, strlen(gl->pattern), linenum, ':');
+-					} else while (1) {
+-						unsigned start = gl->matched_range.rm_so;
+-						unsigned end = gl->matched_range.rm_eo;
+-						unsigned len = end - start;
+-						char old = line[end];
+-						line[end] = '\0';
++				if (!(option_mask32 & OPT_o)) {
++					print_line(line, line_len, linenum, offset, ':');
++				} else if (!invert_search) {
++					do {
+ 						/* Empty match is not printed: try "echo test | grep -o ''" */
+-						if (len != 0)
+-							print_line(line + start, len, linenum, ':');
+-						if (old == '\0')
+-							break;
+-						line[end] = old;
+-						if (len == 0)
+-							end++;
+-#if !ENABLE_EXTRA_COMPAT
+-						if (regexec(&gl->compiled_regex, line + end,
+-								1, &gl->matched_range, REG_NOTBOL) != 0)
+-							break;
+-						gl->matched_range.rm_so += end;
+-						gl->matched_range.rm_eo += end;
+-#else
+-						if (re_search(&gl->compiled_regex, line, line_len,
+-								end, line_len - end,
+-								&gl->matched_range) < 0)
+-							break;
+-#endif
+-					}
+-				} else {
+-					print_line(line, line_len, linenum, ':');
++						if (end != start) {
++							print_line(line + start, end - start, linenum, offset + start, ':');
++							start = end;
++						} else {
++							start = char_after(line, line_len, end, kind > 0);
++						}
++					} while (start < (size_t)line_len
++						&& find_match(line, line_len, start, kind, &start, &end));
+ 				}
+ 			}
+ 		}
+ #if ENABLE_FEATURE_GREP_CONTEXT
+ 		else { /* no match */
+- //do_not_found:
+ 			/* if we need to print some context lines after the last match, do so */
+ 			if (print_n_lines_after) {
+-				print_line(line, strlen(line), linenum, '-');
++				print_line(line, line_len, linenum, offset, '-');
+ 				print_n_lines_after--;
+ 			} else if (lines_before) {
+ 				/* Add the line to the circular 'before' buffer */
+-				free(before_buf[curpos]);
+-				before_buf[curpos] = line;
+-				IF_EXTRA_COMPAT(before_buf_size[curpos] = line_len;)
++				struct before_line *b = &before_buf[curpos];
++				free(b->line);
++				b->line = line;
++				b->len = line_len;
++				b->offset = offset;
+ 				curpos = (curpos + 1) % lines_before;
+-				/* avoid free(line) - we took the line */
++				/* we took the line */
+ 				line = NULL;
++				line_size = 0;
+ 			}
+ 		}
+-
+ #endif /* ENABLE_FEATURE_GREP_CONTEXT */
+-#if !ENABLE_EXTRA_COMPAT
+-		free(line);
+-#endif
+ 		/* Did we print all context after last requested match? */
+ 		if ((option_mask32 & OPT_m)
+ 		 && !print_n_lines_after
+@@ -587,6 +723,25 @@ static int grep_file(FILE *file)
  			break;
  		}
  	} /* while (read line) */
++	free(line);
++	if (ferror(file)) {
++		if (!SUPPRESS_ERR_MSGS)
++			bb_simple_perror_msg(cur_file);
++		open_errors = 1;
++	}
++#if ENABLE_FEATURE_GREP_CONTEXT
++	{ /* what is left is before no line of the next file */
++		int i;
++		for (i = 0; i < lines_before; i++) {
++			free(before_buf[i].line);
++			before_buf[i].line = NULL;
++		}
++		last_line_printed = -1;
++	}
++#endif
++	if ((option_mask32 & OPT_m) && nmatches > max_matches)
++		nmatches = max_matches;
 + no_more_lines:
  
  	/* special-case file post-processing for options where we don't print line
  	 * matches, just filenames and possibly match counts */
-@@ -654,12 +768,96 @@ static void load_pattern_list(llist_t **lst, char *pattern)
- 		llist_add_to(lst, new_grep_list_data(p, 0));
+@@ -594,7 +749,7 @@ static int grep_file(FILE *file)
+ 	/* grep -c: print [filename:]count, even if count is zero */
+ 	if (PRINT_MATCH_COUNTS) {
+ 		if (print_filename)
+-			printf("%s:", cur_file);
++			print_name(':');
+ 		printf("%d\n", nmatches);
+ 	}
+ 
+@@ -603,31 +758,56 @@ static int grep_file(FILE *file)
+ 		/* nmatches is zero, no need to check it:
+ 		 * we return 0 early if -L and we detect a match
+ 		 */
+-		puts(cur_file);
+-		return 1; /* 1: we printed fname, hence it's "a match" */
++		print_name('\n');
++		return 0;
+ 	}
+ 
+ 	return nmatches != 0; /* we return not a count, but a boolean */
  }
  
+-#if ENABLE_FEATURE_CLEAN_UP
+-#define new_grep_list_data(p, m) add_grep_list_data(p, m)
+-static char *add_grep_list_data(char *pattern, int flg_used_mem)
+-#else
+-#define new_grep_list_data(p, m) add_grep_list_data(p)
+-static char *add_grep_list_data(char *pattern)
+-#endif
++static char *new_grep_list_data(char *pattern)
+ {
+ 	grep_list_data_t *gl = xzalloc(sizeof(*gl));
++	const char *p;
++
+ 	gl->pattern = pattern;
+-#if ENABLE_FEATURE_CLEAN_UP
+-	gl->flg_mem_allocated_compiled = flg_used_mem;
+-#else
+-	/*gl->flg_mem_allocated_compiled = 0;*/
+-#endif
++	gl->len = strlen(pattern);
++	for (p = pattern; *p; p++) {
++		if (*p & 0x80)
++			gl->high_bytes = 1;
++		if (*p == '\\' && p[1]) {
++			p++;
++			if (*p == 'b' || *p == 'B' || *p == '<')
++				gl->word_escapes = 1;
++		}
++	}
++	if (has_backrefs(pattern))
++		gl->word_escapes = 0;
+ 	return (char *)gl;
+ }
+ 
++/* All of them now: a bad one is an error even if nothing is searched */
++static void compile_patterns(void)
++{
++	llist_t *l;
++
++	for (l = pattern_head; l; l = l->link) {
++		grep_list_data_t *gl = (grep_list_data_t *)l->data;
++		if (option_mask32 & OPT_P) {
++			char *pattern = gl->pattern;
++			use_locale(G.want_utf8);
++			if (option_mask32 & OPT_x)
++				pattern = xasprintf("^(?:%s)$", pattern);
++			else if (option_mask32 & OPT_w)
++				pattern = xasprintf("(?<!\\w)(?:%s)(?!\\w)", pattern);
++			gl->perl = perl_regcomp(pattern, ((option_mask32 & OPT_i) ? PERL_ICASE : 0)
++					| (G.want_utf8 ? PERL_UTF8 : 0));
++		} else if (!(option_mask32 & OPT_F)) {
++			compile(gl, G.want_utf8 && gl->high_bytes);
++		}
++	}
++}
++
+ static void load_regexes_from_file(llist_t *fopt)
+ {
+ 	while (fopt) {
+@@ -641,7 +821,7 @@ static void load_regexes_from_file(llist_t *fopt)
+ 		fp = xfopen_stdin(ffile);
+ 		while ((line = xmalloc_fgetline(fp)) != NULL) {
+ 			llist_add_to(&pattern_head,
+-				new_grep_list_data(line, ALLOCATED));
++				new_grep_list_data(line));
+ 		}
+ 		fclose_if_not_stdin(fp);
+ 	}
+@@ -651,7 +831,70 @@ static void load_pattern_list(llist_t **lst, char *pattern)
+ {
+ 	char *p;
+ 	while ((p = strsep(&pattern, "\n")) != NULL)
+-		llist_add_to(lst, new_grep_list_data(p, 0));
++		llist_add_to(lst, new_grep_list_data(p));
++}
++
 +/* Does GLOB match NAME, as GNU grep matches --include, --exclude and --exclude-dir: a name met
 + * in a directory by its last component, one from the command line by any suffix of it that
 + * starts after a slash ("../d" is "d" too; "sub/" is not "sub") */
@@ -230,17 +1132,12 @@ index f6d0a73..82a3501 100644
 +/* --include, --exclude: the last rule whose GLOB matches decides */
 +static int skip_file(const char *name, int command_line)
 +{
-+	const struct name_rule *rule, *last = NULL;
 +	int i;
 +
-+	if (!G.name_rule_count)
-+		return 0;
-+	for (i = 0; i < G.name_rule_count; i++) {
-+		rule = &G.name_rules[i];
-+		if ((!last || rule->pos > last->pos) && name_matches(rule->glob, name, command_line))
-+			last = rule;
-+	}
-+	return last ? last->skip : G.name_default_skip;
++	for (i = G.name_rule_count; --i >= 0;)
++		if (name_matches(G.name_rules[i].glob, name, command_line))
++			return G.name_rules[i].skip;
++	return G.name_default_skip;
 +}
 +
 +/* --exclude-dir */
@@ -254,29 +1151,17 @@ index f6d0a73..82a3501 100644
 +	return 0;
 +}
 +
-+/* Which argv string holds S, an option's argument ("--include=GLOB" or "--include GLOB"): where
-+ * the option stands. getopt moves operands after the options but keeps the options' order. */
-+static int argv_position(char **argv, const char *s)
++static void add_name_rule(const char *glob, int skip)
 +{
-+	int i;
++	struct name_rule *rule;
 +
-+	for (i = 0; argv[i]; i++)
-+		if (s >= argv[i] && s <= argv[i] + strlen(argv[i]))
-+			return i;
-+	return 0;
-+}
-+
-+static void add_name_rules(char **argv, llist_t *globs, int skip)
-+{
-+	for (; globs; globs = globs->link) {
-+		struct name_rule *rule;
-+
-+		G.name_rules = xrealloc_vector(G.name_rules, 3, G.name_rule_count);
-+		rule = &G.name_rules[G.name_rule_count++];
-+		rule->glob = globs->data;
-+		rule->pos = argv_position(argv, globs->data);
-+		rule->skip = skip;
-+	}
++	/* a name no rule matches is skipped if the first rule is an --include */
++	if (!G.name_rule_count)
++		G.name_default_skip = !skip;
++	G.name_rules = xrealloc_vector(G.name_rules, 3, G.name_rule_count);
++	rule = &G.name_rules[G.name_rule_count++];
++	rule->glob = glob;
++	rule->skip = skip;
 +}
 +
 +/* A name found under -r: "./x" is "x" when grep chose "." itself */
@@ -285,11 +1170,10 @@ index f6d0a73..82a3501 100644
 +	if (G.no_dot_slash && filename[0] == '.' && filename[1] == '/')
 +		return filename + 2;
 +	return filename;
-+}
-+
+ }
+ 
  static int FAST_FUNC file_action_grep(struct recursive_state *state UNUSED_PARAM,
- 		const char *filename,
- 		struct stat *statbuf)
+@@ -660,6 +903,10 @@ static int FAST_FUNC file_action_grep(struct recursive_state *state UNUSED_PARAM
  {
  	FILE *file;
  
@@ -300,7 +1184,7 @@ index f6d0a73..82a3501 100644
  	/* If we are given a link to a directory, we should bail out now, rather
  	 * than trying to open the "file" and hoping getline gives us nothing,
  	 * since that is not portable across operating systems (FreeBSD for
-@@ -688,6 +886,16 @@ static int FAST_FUNC file_action_grep(struct recursive_state *state UNUSED_PARAM
+@@ -688,6 +935,16 @@ static int FAST_FUNC file_action_grep(struct recursive_state *state UNUSED_PARAM
  	return 1;
  }
  
@@ -317,7 +1201,7 @@ index f6d0a73..82a3501 100644
  static int grep_dir(const char *dir)
  {
  	int matched = 0;
-@@ -695,10 +903,9 @@ static int grep_dir(const char *dir)
+@@ -695,68 +952,143 @@ static int grep_dir(const char *dir)
  		| ACTION_RECURSE
  		| ((option_mask32 & OPT_R) ? ACTION_FOLLOWLINKS : 0)
  		| ACTION_FOLLOWLINKS_L0 /* grep -r ... SYMLINK follows it */
@@ -330,81 +1214,224 @@ index f6d0a73..82a3501 100644
  		/* userData= */ &matched
  	);
  	return matched;
-@@ -710,6 +917,9 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
+ }
+ 
+ int grep_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+-int grep_main(int argc UNUSED_PARAM, char **argv)
++int grep_main(int argc, char **argv)
+ {
  	FILE *file;
- 	int matched;
+-	int matched;
++	int matched, c;
++	unsigned opts = 0;
  	llist_t *fopt = NULL;
-+	llist_t *include = NULL, *exclude = NULL;
-+	char *binary_files = NULL;
++	const char *locale;
 +	static char *const dot[] = { (char *)".", NULL };
  #if ENABLE_FEATURE_GREP_CONTEXT
- 	int Copt, opts;
+-	int Copt, opts;
++	int before = -1, after = -1, both = 0;
++	int digits_in = -1; /* the argv string that "-12" is in */
  #endif
-@@ -720,15 +930,17 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
+ 	INIT_G();
++	G.delimiter = '\n';
++	G.stdin_name = "(standard input)";
  
- 	/* do normal option parsing */
- #if ENABLE_FEATURE_GREP_CONTEXT
+ 	/* For grep, exitcode of 1 is "not found". Other errors are 2: */
+ 	xfunc_error_retval = 2;
+ 
+-	/* do normal option parsing */
+-#if ENABLE_FEATURE_GREP_CONTEXT
 -	/* -H unsets -h; -C unsets -A,-B */
-+	/* -H unsets -h; -C unsets -A,-B; -a and -I unset each other */
- 	opts = getopt32long(argv, "^"
- 		OPTSTR_GREP
- 			"\0"
+-	opts = getopt32long(argv, "^"
+-		OPTSTR_GREP
+-			"\0"
 -			"H-h:C-AB",
 -		"color\0" Optional_argument "\xff",
-+			"H-h:C-AB:a-I:I-a",
-+		grep_longopts,
- 		&pattern_head, &fopt, &max_matches,
- 		&lines_after, &lines_before, &Copt
+-		&pattern_head, &fopt, &max_matches,
+-		&lines_after, &lines_before, &Copt
 -		, NULL
-+		IF_LONG_OPTS(, &include, &exclude, &G.exclude_dirs)
-+		, NULL /* --color */
-+		IF_LONG_OPTS(, &binary_files)
- 	);
+-	);
++	if (applet_name[0] == 'f')
++		opts = OPT_F;
++	if (applet_name[0] == 'e')
++		opts = OPT_E;
  
- 	if (opts & OPT_C) {
-@@ -753,8 +965,36 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
- 	}
- #else
- 	/* with auto sanity checks */
--	getopt32(argv, "^" OPTSTR_GREP "\0" "H-h:c-n:q-n:l-n:", // why trailing ":"?
--		&pattern_head, &fopt, &max_matches);
-+	getopt32long(argv, "^" OPTSTR_GREP "\0" "H-h:c-n:q-n:l-n:a-I:I-a", // why trailing ":"?
-+		grep_longopts,
-+		&pattern_head, &fopt, &max_matches
-+		IF_LONG_OPTS(, &include, &exclude, &G.exclude_dirs)
-+		, NULL /* --color */
-+		IF_LONG_OPTS(, &binary_files)
-+	);
+-	if (opts & OPT_C) {
+-		/* -C unsets prev -A and -B, but following -A or -B
+-		 * may override it */
+-		if (!(opts & OPT_A)) /* not overridden */
+-			lines_after = Copt;
+-		if (!(opts & OPT_B)) /* not overridden */
+-			lines_before = Copt;
++	GETOPT_RESET();
++	for (;;) {
++#if ENABLE_FEATURE_GREP_CONTEXT
++		int in = optind ? optind : 1;
 +#endif
 +#if ENABLE_LONG_OPTS
-+	if (binary_files) {
-+		if (strcmp(binary_files, "without-match") == 0)
-+			option_mask32 |= OPT_I;
-+		else if (strcmp(binary_files, "binary") == 0 || strcmp(binary_files, "text") == 0)
-+			option_mask32 &= ~OPT_I; /* searched as text, as always here */
-+		else
-+			bb_simple_error_msg_and_die("unknown binary-files type");
-+	}
-+	if (option_mask32 & OPT_line_buffered)
-+		setvbuf(stdout, NULL, _IOLBF, 0);
-+	add_name_rules(argv, include, 0);
-+	add_name_rules(argv, exclude, 1);
-+	if (G.name_rule_count) {
-+		/* a name no rule matches is skipped if the first rule is an --include */
-+		const struct name_rule *first = &G.name_rules[0];
-+		int i;
-+		for (i = 1; i < G.name_rule_count; i++)
-+			if (G.name_rules[i].pos < first->pos)
-+				first = &G.name_rules[i];
-+		G.name_default_skip = !first->skip;
-+	}
++		c = getopt_long(argc, argv, grep_opts, grep_longopts, NULL);
++#else
++		c = getopt(argc, argv, grep_opts);
++#endif
++		if (c == -1)
++			break;
++		switch (c) {
++		case 'l': opts |= OPT_l; break;
++		case 'L': opts |= OPT_L; break;
++		case 'n': opts |= OPT_n; break;
++		case 'q': opts |= OPT_q; break;
++		case 'v': opts |= OPT_v; break;
++		case 's': opts |= OPT_s; break;
++		case 'c': opts |= OPT_c; break;
++		case 'i': opts |= OPT_i; break;
++		case 'o': opts |= OPT_o; break;
++		case 'w': opts |= OPT_w; break;
++		case 'x': opts |= OPT_x; break;
++		case 'b': opts |= OPT_b; break;
++		case 'z': opts |= OPT_z; G.delimiter = '\0'; break;
++		case 'Z': opts |= OPT_Z; break;
++		case 'r': opts |= OPT_r; opts &= ~OPT_R; break;
++		case 'R': opts |= OPT_R; opts &= ~OPT_r; break;
++		case 'H': opts |= OPT_H; opts &= ~OPT_h; break;
++		case 'h': opts |= OPT_h; opts &= ~OPT_H; break;
++		/* the last of these decides */
++		case 'F': opts &= ~(OPT_E | OPT_P); opts |= OPT_F; break;
++		case 'E': opts &= ~(OPT_F | OPT_P); opts |= OPT_E; break;
++		case 'P': opts &= ~(OPT_F | OPT_E); opts |= OPT_P; break;
++		case 'G': opts &= ~(OPT_F | OPT_E | OPT_P); break;
++		case 'I': opts |= OPT_I; break;
++		case 'a': opts &= ~OPT_I; break; /* as text: always so here */
++		case 'U': break; /* no CR is ever stripped here */
++		case 'u': break;
++		case 'e': llist_add_to_end(&pattern_head, optarg); break;
++		case 'f': llist_add_to_end(&fopt, optarg); opts |= OPT_f; break;
++		case 'm':
++			opts |= OPT_m;
++			max_matches = xatoi(optarg);
++			if (max_matches < 0) /* no limit */
++				opts &= ~OPT_m;
++			break;
++#if ENABLE_FEATURE_GREP_CONTEXT
++		case 'A': after = xatoi_positive(optarg); break;
++		case 'B': before = xatoi_positive(optarg); break;
++		case 'C': both = xatoi_positive(optarg); break;
++		case '0': case '1': case '2': case '3': case '4':
++		case '5': case '6': case '7': case '8': case '9':
++			if (digits_in != in || both > INT_MAX / 10 - 1)
++				both = 0;
++			digits_in = in;
++			both = both * 10 + (c - '0');
++			break;
++#endif
++#if ENABLE_LONG_OPTS
++		case LONG_ignored: break;
++		case LONG_no_ignore_case: opts &= ~OPT_i; break;
++		case LONG_include: add_name_rule(optarg, 0); break;
++		case LONG_exclude: add_name_rule(optarg, 1); break;
++		case LONG_exclude_dir: llist_add_to(&G.exclude_dirs, optarg); break;
++		case LONG_label: G.stdin_name = optarg; break;
++		case LONG_line_buffered: setvbuf(stdout, NULL, _IOLBF, 0); break;
++		case LONG_binary_files:
++			if (strcmp(optarg, "without-match") == 0)
++				opts |= OPT_I;
++			else if (strcmp(optarg, "binary") == 0 || strcmp(optarg, "text") == 0)
++				opts &= ~OPT_I; /* searched as text, as always here */
++			else
++				bb_simple_error_msg_and_die("unknown binary-files type");
++			break;
++#endif
++		default:
++			bb_show_usage();
++		}
+ 	}
+-	/* sanity checks */
++
++	option_mask32 = opts;
++	invert_search = ((opts & OPT_v) != 0); /* 0 | 1 */
++#if ENABLE_FEATURE_GREP_CONTEXT
++	/* -A and -B are stronger than -C, wherever they are */
++	lines_after = after >= 0 ? after : both;
++	lines_before = before >= 0 ? before : both;
+ 	if (opts & (OPT_c|OPT_q|OPT_l|OPT_L)) {
+-		option_mask32 &= ~OPT_n;
+ 		lines_before = 0;
+ 		lines_after = 0;
+ 	} else if (lines_before > 0) {
+-		if (lines_before > INT_MAX / sizeof(long long))
+-			lines_before = INT_MAX / sizeof(long long);
+-		/* overflow in (lines_before * sizeof(x)) is prevented (above) */
++		if (lines_before > 1024 * 1024)
++			lines_before = 1024 * 1024;
+ 		before_buf = xzalloc(lines_before * sizeof(before_buf[0]));
+-		IF_EXTRA_COMPAT(before_buf_size = xzalloc(lines_before * sizeof(before_buf_size[0]));)
+ 	}
+-#else
+-	/* with auto sanity checks */
+-	getopt32(argv, "^" OPTSTR_GREP "\0" "H-h:c-n:q-n:l-n:", // why trailing ":"?
+-		&pattern_head, &fopt, &max_matches);
  #endif
- 	invert_search = ((option_mask32 & OPT_v) != 0); /* 0 | 1 */
+-	invert_search = ((option_mask32 & OPT_v) != 0); /* 0 | 1 */
++	/* UTF-8, if nothing says that it is not */
++	locale = getenv("LC_ALL");
++	if (!locale || !*locale)
++		locale = getenv("LC_CTYPE");
++	if (!locale || !*locale)
++		locale = getenv("LANG");
++	G.want_utf8 = !(locale && (strcmp(locale, "C") == 0 || strcmp(locale, "POSIX") == 0));
  
-@@ -817,6 +1057,13 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
+ 	{	/* convert char **argv to pattern_list */
+ 		llist_t *cur, *new = NULL;
+@@ -770,43 +1102,11 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
+ 		if (!pattern_head) { /* -f EMPTY_FILE? */
+ 			/* GNU grep treats it as "nothing matches" except when -x */
+ 			const char *data = (option_mask32 & OPT_x) ? ".*" : "";
+-			llist_add_to(&pattern_head, new_grep_list_data((char*)data, 0));
++			llist_add_to(&pattern_head, new_grep_list_data((char*)data));
+ 			invert_search ^= 1;
+ 		}
+ 	}
+ 
+-	if (ENABLE_FGREP && applet_name[0] == 'f')
+-		option_mask32 |= OPT_F;
+-
+-#if !ENABLE_EXTRA_COMPAT
+-	if (!(option_mask32 & (OPT_o | OPT_w | OPT_x)))
+-		reflags = REG_NOSUB;
+-#endif
+-
+-	if ((ENABLE_EGREP && applet_name[0] == 'e')
+-	 || (option_mask32 & OPT_E)
+-	) {
+-		reflags |= REG_EXTENDED;
+-	}
+-#if ENABLE_EXTRA_COMPAT
+-	else {
+-		reflags = RE_SYNTAX_GREP;
+-	}
+-#endif
+-
+-	if (option_mask32 & OPT_i) {
+-#if !ENABLE_EXTRA_COMPAT
+-		reflags |= REG_ICASE;
+-#else
+-		int i;
+-		case_fold = xmalloc(256);
+-		for (i = 0; i < 256; i++)
+-			case_fold[i] = (unsigned char)i;
+-		for (i = 'a'; i <= 'z'; i++)
+-			case_fold[i] = (unsigned char)(i - ('a' - 'A'));
+-#endif
+-	}
+-
+ 	argv += optind;
+ 
+ 	/* if we didn't get a pattern from -e and no command file was specified,
+@@ -817,6 +1117,15 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
  		load_pattern_list(&pattern_head, *argv++);
  	}
  
++	compile_patterns();
++
 +	/* -r with no FILE searches the current directory, as GNU grep does (not stdin), and names
 +	 * what it finds without "./" */
 +	if (!argv[0] && (option_mask32 & (OPT_r|OPT_R))) {
@@ -415,7 +1442,15 @@ index f6d0a73..82a3501 100644
  	/* argv[0..(argc-1)] should be names of file to grep through. If
  	 * there is more than one file to grep, we will print the filenames. */
  	if (argv[0] && argv[1])
-@@ -841,10 +1088,14 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
+@@ -834,17 +1143,21 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
+ 		cur_file = *argv;
+ 		file = stdin;
+ 		if (!cur_file || LONE_DASH(cur_file)) {
+-			cur_file = "(standard input)";
++			cur_file = G.stdin_name;
+ 		} else {
+ 			if (option_mask32 & (OPT_r|OPT_R)) {
+ 				struct stat st;
  				if (stat(cur_file, &st) == 0 && S_ISDIR(st.st_mode)) {
  					if (!(option_mask32 & OPT_h))
  						print_filename = 1;
@@ -431,3 +1466,1370 @@ index f6d0a73..82a3501 100644
  			/* else: fopen(dir) will succeed, but reading won't */
  			file = fopen_for_read(cur_file);
  			if (file == NULL) {
+@@ -859,21 +1172,6 @@ int grep_main(int argc UNUSED_PARAM, char **argv)
+  grep_done: ;
+ 	} while (*argv && *++argv);
+ 
+-	/* destroy all the elements in the pattern list */
+-	if (ENABLE_FEATURE_CLEAN_UP) {
+-		while (pattern_head) {
+-			llist_t *pattern_head_ptr = pattern_head;
+-			grep_list_data_t *gl = (grep_list_data_t *)pattern_head_ptr->data;
+-
+-			pattern_head = pattern_head->link;
+-			if (gl->flg_mem_allocated_compiled & ALLOCATED)
+-				free(gl->pattern);
+-			if (gl->flg_mem_allocated_compiled & COMPILED)
+-				regfree(&gl->compiled_regex);
+-			free(gl);
+-			free(pattern_head_ptr);
+-		}
+-	}
+ 	/* 0 = success, 1 = failed, 2 = error */
+ 	if (open_errors)
+ 		return 2;
+diff --git a/include/perl_regex.h b/include/perl_regex.h
+new file mode 100644
+index 0000000..c6b7376
+--- /dev/null
++++ b/include/perl_regex.h
+@@ -0,0 +1,25 @@
++/* vi: set sw=4 ts=4: */
++/* Perl's regular expressions, for grep -P (libbb/perl_regex.c).
++ * Licensed under GPLv2, see file LICENSE in this source tree. */
++#ifndef PERL_REGEX_H
++#define PERL_REGEX_H 1
++
++enum {
++	PERL_ICASE     = 1 << 0,
++	PERL_MULTILINE = 1 << 1,
++	PERL_UTF8      = 1 << 2,
++};
++
++typedef struct perl_regex perl_regex;
++
++/* Dies on a pattern that is wrong, or uses what is not here. */
++perl_regex *perl_regcomp(const char *pattern, int flags) FAST_FUNC;
++/* The leftmost match in S (LEN bytes, any) from START on: 1 and its place, or 0. */
++int perl_regexec(perl_regex *re, const char *s, size_t len, size_t start,
++		size_t *match_start, size_t *match_end) FAST_FUNC;
++
++/* The character at S (not END); *SIZE is its bytes. A byte that is not of UTF-8: + 0x200000. */
++int utf8_char_at(const unsigned char *s, const unsigned char *end, unsigned *size) FAST_FUNC;
++int is_word_char(int c) FAST_FUNC;
++
++#endif
+diff --git a/libbb/perl_regex.c b/libbb/perl_regex.c
+new file mode 100644
+index 0000000..ed9b360
+--- /dev/null
++++ b/libbb/perl_regex.c
+@@ -0,0 +1,1308 @@
++/* vi: set sw=4 ts=4: */
++/*
++ * Perl's regular expressions, for grep -P: a backtracking matcher over bytes, so that a NUL and
++ * \xHH are characters like others, and UTF-8 ones are single characters to ".", sets and \x{...}.
++ *
++ * It has: \d \w \s \h \v \N \R and their negations, \xHH \x{H...} \0oo \t \n..., \Q...\E, sets
++ * with ranges, escapes, [:class:] and \p{L Lu Ll N P Z Han Hangul Hiragana Katakana}; greedy,
++ * lazy and possessive quantifiers; groups (capturing, (?:...), named, atomic), (?imsx-imsx),
++ * back references, \b \B \A \z \Z ^ $, \K, look-ahead and look-behind.
++ * It has not: recursion, conditions, callouts, (*VERBS).
++ *
++ * A pattern with a byte \x80 to \xff in it is one for bytes: "." and sets take bytes then.
++ *
++ * Licensed under GPLv2, see file LICENSE in this source tree.
++ */
++//kbuild:lib-$(CONFIG_GREP) += perl_regex.o
++
++#include "libbb.h"
++#include "perl_regex.h"
++#include <wctype.h>
++
++enum {
++	OP_BYTE,    /* x: the byte */
++	OP_ICHAR,   /* x: the character, in lower case */
++	OP_ANY,     /* any character but a newline */
++	OP_ALL,     /* any character */
++	OP_SET,     /* x: which of re->sets */
++	OP_LAST_CONSUMING = OP_SET,
++	OP_BOL,
++	OP_MBOL,
++	OP_EOL,
++	OP_MEOL,
++	OP_BOS,
++	OP_EOS,
++	OP_WORDB,
++	OP_NWORDB,
++	OP_SPLIT,   /* go on at +x; if that fails, at +y */
++	OP_JMP,     /* +x */
++	OP_SAVE,    /* slot x = the position */
++	OP_CLOSE,   /* the group x is from slot y to the position */
++	OP_LOOPCHK, /* if nothing was matched since slot x was saved: +y */
++	OP_BACKREF, /* x: the group */
++	OP_LOOK,    /* x: LOOK_xxx; y: where to go on. Its own code comes next, up to an OP_MATCH */
++	OP_MATCH,
++};
++enum {
++	LOOK_AHEAD,
++	LOOK_NOT_AHEAD,
++	LOOK_BEHIND,
++	LOOK_NOT_BEHIND,
++	LOOK_ATOMIC,
++};
++
++struct insn {
++	int op, x, y;
++};
++
++struct range {
++	int lo, hi; /* lo < 0: the property -lo; hi: is it negated */
++};
++
++struct set {
++	struct range *ranges;
++	int count;
++	smallint negated;
++	smallint icase;
++	uint8_t low[128 / 8]; /* the answers for ASCII */
++};
++
++struct saved { /* on the backtracking stack */
++	int insn;   /* where to go on, or -1 - SLOT: a slot to put back */
++	size_t pos;
++};
++
++struct perl_regex {
++	struct insn *code;
++	int code_len;
++	struct set *sets;
++	int set_count;
++	char **names;       /* of the groups */
++	int group_count;    /* with the whole match, 0 */
++	int slot_count;
++	int flags;
++	/* matching */
++	const unsigned char *s;
++	size_t len;
++	size_t *slots;
++	struct saved *stack;
++	size_t stack_len, stack_size;
++	unsigned long steps;
++	/* parsing */
++	const char *pattern;
++	const char *p;
++	smallint literal;   /* in \Q...\E */
++	int icase, multiline, dotall, extended;
++	int depth;
++	int max_backref;
++};
++
++#define NONE ((size_t)-1)
++
++enum {
++	PROP_L = 1, PROP_LU, PROP_LL, PROP_N, PROP_P, PROP_Z, PROP_W, PROP_S,
++	PROP_CLASS = 16, /* + the place in posix_names */
++};
++
++#define MAX_CHAR 0x7fffffff
++static const struct range digit_ranges[] = { { '0', '9' }, { -1, -1 } };
++static const struct range word_ranges[] = { { '0', '9' }, { 'A', 'Z' }, { '_', '_' }, { 'a', 'z' }, { -1, -1 } };
++static const struct range space_ranges[] = { { 9, 13 }, { ' ', ' ' }, { -1, -1 } };
++static const struct range hspace_ranges[] = { { 9, 9 }, { ' ', ' ' }, { 0xa0, 0xa0 }, { 0x1680, 0x1680 },
++	{ 0x2000, 0x200a }, { 0x202f, 0x202f }, { 0x205f, 0x205f }, { 0x3000, 0x3000 }, { -1, -1 } };
++static const struct range vspace_ranges[] = { { 10, 13 }, { 0x85, 0x85 }, { 0x2028, 0x2029 }, { -1, -1 } };
++static const struct range han_ranges[] = { { 0x2e80, 0x2fd5 }, { 0x3005, 0x3007 }, { 0x3021, 0x3029 },
++	{ 0x3038, 0x303b }, { 0x3400, 0x4dbf }, { 0x4e00, 0x9fff }, { 0xf900, 0xfad9 }, { 0x20000, 0x323af }, { -1, -1 } };
++static const struct range hangul_ranges[] = { { 0x1100, 0x11ff }, { 0x302e, 0x302f }, { 0x3131, 0x318e },
++	{ 0x3200, 0x321e }, { 0x3260, 0x327e }, { 0xa960, 0xa97c }, { 0xac00, 0xd7a3 }, { 0xd7b0, 0xd7fb },
++	{ 0xffa0, 0xffdc }, { -1, -1 } };
++static const struct range hiragana_ranges[] = { { 0x3041, 0x3096 }, { 0x309d, 0x309f }, { -1, -1 } };
++static const struct range katakana_ranges[] = { { 0x30a1, 0x30fa }, { 0x30fd, 0x30ff }, { 0x31f0, 0x31ff },
++	{ 0xff66, 0xff6f }, { 0xff71, 0xff9d }, { -1, -1 } };
++
++/* ---- Characters */
++
++/* The character at S (not END); *SIZE is its bytes. A byte that is no UTF-8 is itself + 0x200000:
++ * outside every range, and so in every negated set. */
++int FAST_FUNC utf8_char_at(const unsigned char *s, const unsigned char *end, unsigned *size)
++{
++	static const int least[] = { 0, 0x80, 0x800, 0x10000 };
++	int c = *s, more, i;
++
++	*size = 1;
++	if (c < 0x80)
++		return c;
++	more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : 1;
++	if (c >= 0xc2 && c < 0xf5 && end - s > more) {
++		int v = c & (0x3f >> more);
++		for (i = 1; i <= more; i++) {
++			if ((s[i] & 0xc0) != 0x80)
++				return c + 0x200000;
++			v = (v << 6) | (s[i] & 0x3f);
++		}
++		if (v >= least[more] && v < 0x110000) {
++			*size = more + 1;
++			return v;
++		}
++	}
++	return c + 0x200000;
++}
++
++static ALWAYS_INLINE int char_at(const unsigned char *s, const unsigned char *end, int utf8, unsigned *size)
++{
++	*size = 1;
++	return (utf8 && *s >= 0x80) ? utf8_char_at(s, end, size) : *s;
++}
++
++static int lower(int c)
++{
++	if (c < 0x80)
++		return (c >= 'A' && c <= 'Z') ? c + 32 : c;
++	return c < 0x110000 ? (int)towlower(c) : c;
++}
++
++int FAST_FUNC is_word_char(int c)
++{
++	if (c < 0x80)
++		return isalnum(c) || c == '_';
++	return c < 0x110000 && iswalnum(c);
++}
++
++/* Is the character before POS, or the one at it, one of a word */
++static int word_before(perl_regex *re, size_t pos)
++{
++	size_t p = pos - 1;
++	unsigned size;
++
++	if (re->s[p] < 0x80 || !(re->flags & PERL_UTF8))
++		return re->s[p] < 0x80 && is_word_char(re->s[p]);
++	while (p > 0 && pos - p < 4 && (re->s[p] & 0xc0) == 0x80)
++		p--;
++	return is_word_char(utf8_char_at(re->s + p, re->s + re->len, &size));
++}
++
++static int word_after(perl_regex *re, size_t pos)
++{
++	unsigned size;
++
++	if (re->s[pos] < 0x80 || !(re->flags & PERL_UTF8))
++		return re->s[pos] < 0x80 && is_word_char(re->s[pos]);
++	return is_word_char(utf8_char_at(re->s + pos, re->s + re->len, &size));
++}
++
++static const char posix_names[] ALIGN1 =
++	"alpha\0" "digit\0" "alnum\0" "upper\0" "lower\0" "space\0" "blank\0"
++	"punct\0" "print\0" "graph\0" "cntrl\0" "xdigit\0" "word\0" "ascii\0";
++
++static int in_posix_class(int class, int c)
++{
++	if (c >= 0x80) {
++		switch (class) {
++		case 0: return iswalpha(c) != 0;
++		case 2: return iswalnum(c) != 0;
++		case 3: return iswupper(c) != 0;
++		case 4: return iswlower(c) != 0;
++		case 5: return c == 0x85 || c == 0xa0 || iswspace(c);
++		case 6: return c == 0xa0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200a);
++		case 7: return iswpunct(c) != 0;
++		case 8: return iswprint(c) != 0;
++		case 9: return iswprint(c) && !iswspace(c);
++		case 10: return c < 0xa0;
++		case 12: return is_word_char(c);
++		}
++		return 0;
++	}
++	switch (class) {
++	case 0: return isalpha(c) != 0;
++	case 1: return isdigit(c) != 0;
++	case 2: return isalnum(c) != 0;
++	case 3: return isupper(c) != 0;
++	case 4: return islower(c) != 0;
++	case 5: return isspace(c) != 0;
++	case 6: return c == ' ' || c == '\t';
++	case 7: return c > ' ' && c < 127 && !isalnum(c);
++	case 8: return c >= ' ' && c < 127;
++	case 9: return c > ' ' && c < 127;
++	case 10: return c < ' ' || c == 127;
++	case 11: return isxdigit(c) != 0;
++	case 12: return is_word_char(c);
++	}
++	return 1;
++}
++
++static int has_prop(int prop, int c)
++{
++	if (c >= 0x110000)
++		return 0;
++	if (prop >= PROP_CLASS)
++		return in_posix_class(prop - PROP_CLASS, c);
++	switch (prop) {
++	case PROP_L:  return iswalpha(c) && !iswdigit(c);
++	case PROP_LU: return iswupper(c);
++	case PROP_LL: return iswlower(c);
++	case PROP_N:  return iswdigit(c);
++	case PROP_W:  return is_word_char(c);
++	case PROP_S:  return (c < 0x80) ? isspace(c) != 0 : (c == 0x85 || c == 0xa0 || iswspace(c));
++	case PROP_P:  return c < 0x80 ? (ispunct(c) && !strchr("$+<=>^`|~", c)) : iswpunct(c);
++	}
++	return iswspace(c) && c >= ' ';
++}
++
++static int in_ranges(const struct set *set, int c)
++{
++	int i;
++
++	for (i = 0; i < set->count; i++) {
++		const struct range *r = &set->ranges[i];
++		if (r->lo < 0 ? has_prop(-r->lo, c) != r->hi : (c >= r->lo && c <= r->hi))
++			return 1;
++	}
++	return 0;
++}
++
++static int in_set_slow(const struct set *set, int c)
++{
++	int found = in_ranges(set, c);
++
++	if (!found && set->icase) {
++		found = in_ranges(set, lower(c));
++		if (!found && c < 0x110000)
++			found = in_ranges(set, c < 0x80 ? toupper(c) : (int)towupper(c));
++	}
++	return found != set->negated;
++}
++
++static int in_set(const struct set *set, int c)
++{
++	if (c < 0x80)
++		return (set->low[c >> 3] >> (c & 7)) & 1;
++	return in_set_slow(set, c);
++}
++
++/* ---- The pattern */
++
++static void bad_pattern(perl_regex *re, const char *why) NORETURN;
++static void bad_pattern(perl_regex *re, const char *why)
++{
++	bb_error_msg_and_die("%s in '%s' at %d", why, re->pattern, (int)(re->p - re->pattern));
++}
++
++static void emit(perl_regex *re, int op, int x, int y)
++{
++	struct insn *insn;
++
++	if (re->code_len > 1000000)
++		bad_pattern(re, "too many repeats");
++	re->code = xrealloc_vector(re->code, 6, re->code_len);
++	insn = &re->code[re->code_len++];
++	insn->op = op;
++	insn->x = x;
++	insn->y = y;
++}
++
++/* An instruction before those from AT on (jumps are relative, and none crosses AT) */
++static void insert(perl_regex *re, int at, int op, int x, int y)
++{
++	struct insn insn;
++
++	emit(re, op, x, y);
++	insn = re->code[re->code_len - 1];
++	memmove(re->code + at + 1, re->code + at, (re->code_len - 1 - at) * sizeof(insn));
++	re->code[at] = insn;
++}
++
++static int new_set(perl_regex *re)
++{
++	re->sets = xrealloc_vector(re->sets, 3, re->set_count);
++	memset(&re->sets[re->set_count], 0, sizeof(re->sets[0]));
++	re->sets[re->set_count].icase = re->icase;
++	return re->set_count++;
++}
++
++static void add_range(struct set *set, int lo, int hi)
++{
++	set->ranges = xrealloc_vector(set->ranges, 3, set->count);
++	set->ranges[set->count].lo = lo;
++	set->ranges[set->count].hi = hi;
++	set->count++;
++}
++
++static void add_ranges(struct set *set, const struct range *r, int negated)
++{
++	int from = 0;
++
++	for (; r->lo >= 0; r++) {
++		if (!negated) {
++			add_range(set, r->lo, r->hi);
++			continue;
++		}
++		if (r->lo > from)
++			add_range(set, from, r->lo - 1);
++		from = r->hi + 1;
++	}
++	if (negated)
++		add_range(set, from, MAX_CHAR);
++}
++
++static void set_done(perl_regex *re, int n)
++{
++	struct set *set = &re->sets[n];
++	int c;
++
++	for (c = 0; c < 128; c++)
++		if (in_set_slow(set, c))
++			set->low[c >> 3] |= 1 << (c & 7);
++	emit(re, OP_SET, n, 0);
++}
++
++/* \d \D \w \W \s \S \h \H \v \V \p{...} \P{...}, P after the letter C: into SET. 0: another. */
++static int class_escape(perl_regex *re, struct set *set, char c)
++{
++	static const char props[] ALIGN1 =
++		"L\0" "Lu\0" "Ll\0" "N\0" "P\0" "Z\0" "Nd\0" "Zs\0" "Alphabetic\0"
++		"Han\0" "Hangul\0" "Hiragana\0" "Katakana\0" "Any\0";
++	int negated = isupper(c) != 0;
++	char name[16];
++	const char *end;
++	int n;
++
++	switch (c | 0x20) {
++	case 'd': add_ranges(set, digit_ranges, negated); return 1;
++	case 'w':
++		if (re->flags & PERL_UTF8)
++			add_range(set, -PROP_W, negated);
++		else
++			add_ranges(set, word_ranges, negated);
++		return 1;
++	case 's':
++		if (re->flags & PERL_UTF8)
++			add_range(set, -PROP_S, negated);
++		else
++			add_ranges(set, space_ranges, negated);
++		return 1;
++	case 'h': add_ranges(set, hspace_ranges, negated); return 1;
++	case 'v': add_ranges(set, vspace_ranges, negated); return 1;
++	case 'p': break;
++	default: return 0;
++	}
++	if (*re->p == '{') {
++		re->p++;
++		if (*re->p == '^') {
++			negated ^= 1;
++			re->p++;
++		}
++		end = strchr(re->p, '}');
++	} else {
++		end = *re->p ? re->p + 1 : NULL;
++	}
++	if (!end || end - re->p >= (int)sizeof(name))
++		bad_pattern(re, "malformed \\p");
++	safe_strncpy(name, re->p, end - re->p + 1);
++	n = index_in_strings(props, name);
++	if (n < 0)
++		bad_pattern(re, "\\p{...} not supported here");
++	re->p = end + (*end == '}');
++	if (n == 13)
++		negated ? (void)0 : add_range(set, 0, MAX_CHAR);
++	else if (n >= 9)
++		add_ranges(set, n == 9 ? han_ranges : n == 10 ? hangul_ranges : n == 11 ? hiragana_ranges : katakana_ranges, negated);
++	else
++		add_range(set, -(n < 6 ? n + 1 : n == 6 ? PROP_N : n == 7 ? PROP_Z : PROP_L), negated);
++	return 1;
++}
++
++/* The character an escape stands for, P after the backslash; -1 (P where it was): no character.
++ * *IS_CHAR: it is a code point (\x{...}), not a byte. */
++static int char_escape(perl_regex *re, int in_set_brackets, int *is_char)
++{
++	const char *start = re->p;
++	char c = *re->p;
++	int v = 0, n;
++
++	*is_char = 0;
++	if (!c)
++		bad_pattern(re, "\\ at the end");
++	re->p++;
++	switch (c) {
++	case 'a': return 7;
++	case 'e': return 27;
++	case 'f': return '\f';
++	case 'n': return '\n';
++	case 'r': return '\r';
++	case 't': return '\t';
++	case 'b':
++		if (in_set_brackets)
++			return '\b';
++		break;
++	case 'c':
++		if (!*re->p)
++			bad_pattern(re, "\\c at the end");
++		return toupper(*re->p++) ^ 0x40;
++	case 'x':
++		if (*re->p == '{') {
++			char *end;
++			v = strtoul(re->p + 1, &end, 16);
++			if (*end != '}' || v < 0 || v > 0x10ffff)
++				bad_pattern(re, "malformed \\x{...}");
++			re->p = end + 1;
++			*is_char = 1;
++			return v;
++		}
++		for (n = 0; n < 2 && isxdigit(*re->p); n++) {
++			char d = *re->p++;
++			v = v * 16 + (isdigit(d) ? d - '0' : (d | 0x20) - 'a' + 10);
++		}
++		return v;
++	case 'o':
++		if (*re->p == '{') {
++			char *end;
++			v = strtoul(re->p + 1, &end, 8);
++			if (*end != '}' || v < 0 || v > 0x10ffff)
++				bad_pattern(re, "malformed \\o{...}");
++			re->p = end + 1;
++			*is_char = 1;
++			return v;
++		}
++		break;
++	case '0':
++		for (n = 0; n < 2 && *re->p >= '0' && *re->p <= '7'; n++)
++			v = v * 8 + (*re->p++ - '0');
++		return v;
++	}
++	if (isdigit(c)) {
++		/* \1 is a group; \101, and \1 in a set, a character */
++		if (c <= '7' && (in_set_brackets
++		 || (start[1] >= '0' && start[1] <= '7' && start[2] >= '0' && start[2] <= '7'))
++		) {
++			re->p = start;
++			for (n = 0; n < 3 && *re->p >= '0' && *re->p <= '7'; n++)
++				v = v * 8 + (*re->p++ - '0');
++			return v & 0xff;
++		}
++	} else if (!isalpha(c)) {
++		return (unsigned char)c;
++	}
++	re->p = start;
++	return -1;
++}
++
++static void emit_char(perl_regex *re, int c, int is_char)
++{
++	if (re->icase && (c < 0x80 || is_char)) {
++		int l = lower(c);
++		if (l != c || (c < 0x80 ? toupper(c) : (int)towupper(c)) != c) {
++			emit(re, OP_ICHAR, l, 0);
++			return;
++		}
++	}
++	if (is_char && c >= 0x80 && (re->flags & PERL_UTF8)) {
++		if (c >= 0x10000) {
++			emit(re, OP_BYTE, 0xf0 | (c >> 18), 0);
++			emit(re, OP_BYTE, 0x80 | ((c >> 12) & 0x3f), 0);
++		} else if (c >= 0x800) {
++			emit(re, OP_BYTE, 0xe0 | (c >> 12), 0);
++		}
++		if (c >= 0x800)
++			emit(re, OP_BYTE, 0x80 | ((c >> 6) & 0x3f), 0);
++		else
++			emit(re, OP_BYTE, 0xc0 | (c >> 6), 0);
++		emit(re, OP_BYTE, 0x80 | (c & 0x3f), 0);
++		return;
++	}
++	emit(re, OP_BYTE, c, 0);
++}
++
++/* A character written as itself in the pattern */
++static int pattern_char(perl_regex *re)
++{
++	unsigned size;
++	int c = char_at((const unsigned char *)re->p, (const unsigned char *)re->p + strlen(re->p),
++			re->flags & PERL_UTF8, &size);
++
++	re->p += size;
++	return c & 0x1fffff;
++}
++
++/* A set, P after its "[" */
++static void parse_set(perl_regex *re)
++{
++	int n = new_set(re);
++	struct set *set = &re->sets[n];
++	int first = 1;
++
++	if (*re->p == '^') {
++		set->negated = 1;
++		re->p++;
++	}
++	for (;; first = 0) {
++		int lo, hi, is_char;
++
++		if (!*re->p)
++			bad_pattern(re, "missing ]");
++		if (*re->p == ']' && !first)
++			break;
++		if (re->p[0] == '[' && re->p[1] == ':') {
++			const char *name = re->p + 2 + (re->p[2] == '^');
++			const char *end = strstr(name, ":]");
++			if (end) {
++				char buf[8];
++				int class = -1;
++				if (end - name < (int)sizeof(buf)) {
++					safe_strncpy(buf, name, end - name + 1);
++					class = index_in_strings(posix_names, buf);
++				}
++				if (class < 0)
++					bad_pattern(re, "unknown [:class:]");
++				if (re->flags & PERL_UTF8) {
++					add_range(set, -(PROP_CLASS + class), re->p[2] == '^');
++					re->p = end + 2;
++					continue;
++				}
++				for (lo = 0; lo < 128; lo++)
++					if (in_posix_class(class, lo) == (re->p[2] != '^'))
++						add_range(set, lo, lo);
++				if (re->p[2] == '^')
++					add_range(set, 128, MAX_CHAR);
++				re->p = end + 2;
++				continue;
++			}
++		}
++		if (*re->p == '\\') {
++			re->p++;
++			if (*re->p && strchr("dDwWsShHvVpP", *re->p)) {
++				char c = *re->p++;
++				class_escape(re, set, c);
++				continue;
++			}
++			if (*re->p == 'Q' || *re->p == 'E') {
++				re->p++;
++				continue;
++			}
++			lo = char_escape(re, 1, &is_char);
++			if (lo < 0)
++				bad_pattern(re, "unknown escape in a set");
++		} else {
++			lo = pattern_char(re);
++		}
++		hi = lo;
++		if (re->p[0] == '-' && re->p[1] && re->p[1] != ']') {
++			const char *dash = re->p++;
++			if (*re->p == '\\') {
++				re->p++;
++				if (strchr("dDwWsShHvVpP", *re->p)) {
++					re->p = dash; /* [a-\d]: a "-" */
++				} else {
++					hi = char_escape(re, 1, &is_char);
++				}
++			} else if (re->p[0] == '[' && re->p[1] == ':') {
++				re->p = dash;
++			} else {
++				hi = pattern_char(re);
++			}
++			if (re->p == dash) {
++				add_range(set, '-', '-');
++				re->p++;
++			}
++			if (hi < lo)
++				bad_pattern(re, "range out of order");
++		}
++		add_range(set, lo, hi);
++	}
++	re->p++;
++	set_done(re, n);
++}
++
++static void parse_alternatives(perl_regex *re);
++
++static int group_named(perl_regex *re, char terminator)
++{
++	const char *end = strchr(re->p, terminator);
++	int i;
++
++	if (end) {
++		for (i = 1; i < re->group_count; i++) {
++			const char *name = re->names[i];
++			if (name && strlen(name) == (size_t)(end - re->p) && is_prefixed_with(re->p, name)) {
++				re->p = end + 1;
++				return i;
++			}
++		}
++	}
++	bad_pattern(re, "reference to a group that is not there");
++}
++
++/* What a "(" starts, P after it; up to and with its ")" */
++static void parse_group(perl_regex *re)
++{
++	int icase = re->icase, multiline = re->multiline, dotall = re->dotall, extended = re->extended;
++	int look = -1, group = 0, start = re->code_len;
++	int start_slot = 0; /* a reference to a group from in it is to what it was before */
++
++	if (++re->depth > 250)
++		bad_pattern(re, "groups too deep");
++	if (*re->p == '*')
++		bad_pattern(re, "(*...) not supported here");
++	if (*re->p != '?') {
++		group = re->group_count;
++	} else {
++		char c = *++re->p;
++		char terminator = '\0';
++
++		re->p++;
++		if (c == 'P' && *re->p == '<')
++			c = *re->p++;
++		else if (c == 'P' && *re->p == '=') {
++			re->p++;
++			emit(re, OP_BACKREF, group_named(re, ')'), 0);
++			re->depth--;
++			return;
++		}
++		if (c == '#') {
++			re->p = strchrnul(re->p, ')');
++			if (!*re->p)
++				bad_pattern(re, "missing )");
++			re->p++;
++			re->depth--;
++			return;
++		}
++		if (c == '=')
++			look = LOOK_AHEAD;
++		else if (c == '!')
++			look = LOOK_NOT_AHEAD;
++		else if (c == '>')
++			look = LOOK_ATOMIC;
++		else if (c == '<' && *re->p == '=') {
++			re->p++;
++			look = LOOK_BEHIND;
++		} else if (c == '<' && *re->p == '!') {
++			re->p++;
++			look = LOOK_NOT_BEHIND;
++		} else if (c == '<') {
++			terminator = '>';
++		} else if (c == '\'') {
++			terminator = '\'';
++		} else if (c != ':') {
++			int on = 1;
++
++			re->p--;
++			while (*re->p && *re->p != ')' && *re->p != ':') {
++				switch (*re->p++) {
++				case '-': on = 0; break;
++				case 'i': re->icase = on; break;
++				case 'm': re->multiline = on; break;
++				case 's': re->dotall = on; break;
++				case 'x': re->extended = on; break;
++				case '^': re->icase = re->multiline = re->dotall = re->extended = 0; break;
++				default:
++					re->p--;
++					bad_pattern(re, "(?...) not supported here");
++				}
++			}
++			if (*re->p == ')') { /* (?i): from here to the end of the group around */
++				re->p++;
++				re->depth--;
++				return;
++			}
++			if (*re->p)
++				re->p++;
++		}
++		if (terminator) {
++			const char *end = strchr(re->p, terminator);
++			if (!end || end == re->p)
++				bad_pattern(re, "malformed group name");
++			group = re->group_count;
++			re->names[group] = xstrndup(re->p, end - re->p);
++			re->p = end + 1;
++		}
++	}
++	if (group) {
++		re->group_count++;
++		start_slot = re->slot_count++;
++		emit(re, OP_SAVE, start_slot, 0);
++	}
++	if (look >= 0)
++		emit(re, OP_LOOK, look, 0);
++	parse_alternatives(re);
++	if (*re->p != ')')
++		bad_pattern(re, "missing )");
++	re->p++;
++	if (group)
++		emit(re, OP_CLOSE, group, start_slot);
++	if (look >= 0) {
++		emit(re, OP_MATCH, 0, 0);
++		re->code[start].y = re->code_len - start;
++	}
++	re->icase = icase;
++	re->multiline = multiline;
++	re->dotall = dotall;
++	re->extended = extended;
++	re->depth--;
++}
++
++static int parse_number(const char **pp)
++{
++	const char *p = *pp;
++	int n = 0;
++
++	if (!isdigit(*p))
++		return -1;
++	while (isdigit(*p)) {
++		n = n * 10 + (*p++ - '0');
++		if (n > 65535)
++			n = 65536;
++	}
++	*pp = p;
++	return n;
++}
++
++/* {N}, {N,}, {N,M}, {,M}: 1; the text may be no repeat, then 0 */
++static int parse_braces(perl_regex *re, int *min, int *max)
++{
++	const char *p = re->p + 1;
++
++	*min = parse_number(&p);
++	*max = *min;
++	if (*p == ',') {
++		p++;
++		*max = parse_number(&p);
++		if (*min < 0 && *max < 0)
++			return 0;
++		if (*min < 0)
++			*min = 0;
++	}
++	if (*p != '}' || *min < 0)
++		return 0;
++	re->p = p + 1;
++	if (*min > 65535 || *max > 65535)
++		bad_pattern(re, "number too big in {}");
++	if (*max >= 0 && *max < *min)
++		bad_pattern(re, "numbers out of order in {}");
++	return 1;
++}
++
++/* The repeats of the code from AT on */
++static void parse_repeats(perl_regex *re, int at)
++{
++	for (;;) {
++		int min, max, lazy = 0, possessive = 0;
++		int atom_len = re->code_len - at;
++		struct insn *atom;
++		int i, start;
++
++		while (re->extended && isspace(*re->p))
++			re->p++;
++		if (*re->p == '*') {
++			min = 0, max = -1;
++			re->p++;
++		} else if (*re->p == '+') {
++			min = 1, max = -1;
++			re->p++;
++		} else if (*re->p == '?') {
++			min = 0, max = 1;
++			re->p++;
++		} else if (*re->p != '{' || !parse_braces(re, &min, &max)) {
++			return;
++		}
++		if (*re->p == '?') {
++			lazy = 1;
++			re->p++;
++		} else if (*re->p == '+') {
++			possessive = 1;
++			re->p++;
++		}
++
++		atom = xmemdup(re->code + at, atom_len * sizeof(atom[0]));
++#define EMIT_ATOM() do { \
++	int k; \
++	for (k = 0; k < atom_len; k++) \
++		emit(re, atom[k].op, atom[k].x, atom[k].y); \
++} while (0)
++		re->code_len = at;
++		if (possessive)
++			emit(re, OP_LOOK, LOOK_ATOMIC, 0);
++		for (i = 0; i < min; i++)
++			EMIT_ATOM();
++		start = re->code_len;
++		if (max < 0) {
++			int checked = !(atom_len == 1 && atom[0].op <= OP_LAST_CONSUMING);
++			int len = atom_len + 2 * checked + 2; /* of all of the loop */
++
++			emit(re, OP_SPLIT, lazy ? len : 1, lazy ? 1 : len);
++			if (checked)
++				emit(re, OP_SAVE, re->slot_count, 0);
++			EMIT_ATOM();
++			if (checked)
++				emit(re, OP_LOOPCHK, re->slot_count++, 2);
++			emit(re, OP_JMP, start - re->code_len, 0);
++		} else {
++			int left = max - min;
++			while (left) {
++				int len = left * (atom_len + 1);
++				emit(re, OP_SPLIT, lazy ? len : 1, lazy ? 1 : len);
++				EMIT_ATOM();
++				left--;
++			}
++		}
++		if (possessive) {
++			emit(re, OP_MATCH, 0, 0);
++			re->code[at].y = re->code_len - at;
++		}
++		free(atom);
++	}
++}
++
++/* An escape outside of sets, P after its backslash */
++static void parse_escape(perl_regex *re)
++{
++	int c, is_char, group;
++	char e = *re->p;
++
++	if (e && strchr("dDwWsShHvVpP", e)) {
++		int n = new_set(re);
++		re->p++;
++		class_escape(re, &re->sets[n], e);
++		set_done(re, n);
++		return;
++	}
++	switch (e) {
++	case 'b': re->p++; emit(re, OP_WORDB, 0, 0); return;
++	case 'B': re->p++; emit(re, OP_NWORDB, 0, 0); return;
++	case 'A': re->p++; emit(re, OP_BOS, 0, 0); return;
++	case 'z': re->p++; emit(re, OP_EOS, 0, 0); return;
++	case 'Z': re->p++; emit(re, OP_EOL, 0, 0); return;
++	case 'K': re->p++; emit(re, OP_SAVE, 0, 0); return;
++	case 'N': re->p++; emit(re, OP_ANY, 0, 0); return;
++	case 'R': {
++		const char *after = re->p + 1;
++		re->p = "(?>\\r\\n|\\v)";
++		re->p++;
++		parse_group(re);
++		re->p = after;
++		return;
++	}
++	case 'g': {
++		int sign = 1;
++		int braces;
++		re->p++;
++		braces = (*re->p == '{');
++		re->p += braces;
++		if (*re->p == '-') {
++			sign = -1;
++			re->p++;
++		}
++		group = parse_number(&re->p);
++		if (group < 0) {
++			if (!braces)
++				bad_pattern(re, "malformed \\g");
++			group = group_named(re, '}');
++		} else {
++			if (sign < 0)
++				group = re->group_count - group;
++			if (braces && *re->p++ != '}')
++				bad_pattern(re, "malformed \\g");
++		}
++		goto backref;
++	}
++	case 'k':
++		re->p++;
++		c = *re->p++;
++		if (c != '<' && c != '{' && c != '\'')
++			bad_pattern(re, "malformed \\k");
++		group = group_named(re, c == '<' ? '>' : c == '{' ? '}' : '\'');
++		goto backref;
++	}
++	c = char_escape(re, 0, &is_char);
++	if (c >= 0) {
++		emit_char(re, c, is_char);
++		return;
++	}
++	group = parse_number(&re->p);
++	if (group <= 0)
++		bad_pattern(re, "unknown escape");
++ backref:
++	/* (one to a group further on is good, in a loop) */
++	if (group <= 0)
++		bad_pattern(re, "reference to a group that is not there");
++	if (group > re->max_backref)
++		re->max_backref = group;
++	emit(re, OP_BACKREF, group, re->icase);
++}
++
++static void parse_sequence(perl_regex *re)
++{
++	for (;;) {
++		int at = re->code_len;
++		char c = *re->p;
++
++		if (!c)
++			return;
++		if (re->literal) {
++			if (c == '\\' && re->p[1] == 'E') {
++				re->literal = 0;
++				re->p += 2;
++				continue;
++			}
++			goto ordinary;
++		}
++		if (c == '|' || c == ')')
++			return;
++		if (re->extended) {
++			if (isspace(c)) {
++				re->p++;
++				continue;
++			}
++			if (c == '#') {
++				re->p = strchrnul(re->p, '\n');
++				continue;
++			}
++		}
++		if (strchr("*+?", c))
++			bad_pattern(re, "nothing to repeat");
++		re->p++;
++		switch (c) {
++		case '(':
++			parse_group(re);
++			break;
++		case '[':
++			parse_set(re);
++			break;
++		case '.':
++			emit(re, re->dotall ? OP_ALL : OP_ANY, 0, 0);
++			break;
++		case '^':
++			emit(re, re->multiline ? OP_MBOL : OP_BOL, 0, 0);
++			break;
++		case '$':
++			emit(re, re->multiline ? OP_MEOL : OP_EOL, 0, 0);
++			break;
++		case '\\':
++			if (*re->p == 'Q') {
++				re->p++;
++				re->literal = 1;
++				continue;
++			}
++			if (*re->p == 'E') {
++				re->p++;
++				continue;
++			}
++			parse_escape(re);
++			break;
++		default:
++			re->p--;
++ ordinary:
++			{
++				int ch = pattern_char(re);
++				emit_char(re, ch, ch >= 0x80 && (re->flags & PERL_UTF8));
++			}
++			/* a repeat is of the whole character: make its bytes one group */
++			break;
++		}
++		if (re->literal)
++			continue;
++		/* one assertion alone, not in a group, is not to be repeated */
++		if (re->code_len == at + 1 && c != '('
++		 && re->code[at].op >= OP_BOL && re->code[at].op <= OP_NWORDB
++		) {
++			continue;
++		}
++		parse_repeats(re, at);
++	}
++}
++
++static void parse_alternatives(perl_regex *re)
++{
++	int at = re->code_len, jump;
++
++	parse_sequence(re);
++	if (*re->p != '|')
++		return;
++	re->p++;
++	insert(re, at, OP_SPLIT, 1, re->code_len - at + 2);
++	jump = re->code_len;
++	emit(re, OP_JMP, 0, 0);
++	parse_alternatives(re);
++	re->code[jump].x = re->code_len - jump;
++}
++
++/* Does the pattern name a byte 0x80 to 0xff: \xHH, or an octal \2xx, \3xx */
++static int names_high_bytes(const char *p)
++{
++	for (; *p; p++) {
++		if (*p != '\\')
++			continue;
++		p++;
++		if (!*p)
++			break;
++		if (*p == 'x' && strchr("89abcdefABCDEF", p[1]) && p[1] && isxdigit(p[2]))
++			return 1;
++		if ((*p == '2' || *p == '3') && p[1] >= '0' && p[1] <= '7' && p[2] >= '0' && p[2] <= '7')
++			return 1;
++	}
++	return 0;
++}
++
++perl_regex* FAST_FUNC perl_regcomp(const char *pattern, int flags)
++{
++	perl_regex *re = xzalloc(sizeof(*re));
++
++	if (names_high_bytes(pattern))
++		flags &= ~PERL_UTF8;
++	re->pattern = re->p = pattern;
++	re->flags = flags;
++	re->icase = (flags & PERL_ICASE) != 0;
++	re->multiline = (flags & PERL_MULTILINE) != 0;
++	re->group_count = 1;
++	/* slots: two for each group (a "(" too many is no harm), then the loops' */
++	{
++		const char *p;
++		re->slot_count = 2;
++		for (p = pattern; *p; p++)
++			re->slot_count += 2 * (*p == '(');
++	}
++	re->names = xzalloc(re->slot_count / 2 * sizeof(re->names[0]));
++	parse_alternatives(re);
++	if (*re->p)
++		bad_pattern(re, "unmatched )");
++	if (re->max_backref >= re->group_count)
++		bad_pattern(re, "reference to a group that is not there");
++	emit(re, OP_MATCH, 0, 0);
++	re->slots = xmalloc(re->slot_count * sizeof(re->slots[0]));
++	return re;
++}
++
++/* ---- Matching */
++
++static void push(perl_regex *re, int insn, size_t pos)
++{
++	if (re->stack_len == re->stack_size) {
++		re->stack_size = re->stack_size ? re->stack_size * 2 : 256;
++		if (re->stack_size > (64 << 20) / sizeof(re->stack[0]) * 4)
++			bb_simple_error_msg_and_die("exceeded the backtracking limit");
++		re->stack = xrealloc(re->stack, re->stack_size * sizeof(re->stack[0]));
++	}
++	re->stack[re->stack_len].insn = insn;
++	re->stack[re->stack_len].pos = pos;
++	re->stack_len++;
++}
++
++static void set_slot(perl_regex *re, int slot, size_t pos)
++{
++	push(re, -1 - slot, re->slots[slot]);
++	re->slots[slot] = pos;
++}
++
++/* Puts back what was changed since the stack was BASE long */
++static void unwind(perl_regex *re, size_t base)
++{
++	while (re->stack_len > base) {
++		struct saved *top = &re->stack[--re->stack_len];
++		if (top->insn < 0)
++			re->slots[-1 - top->insn] = top->pos;
++	}
++}
++
++static int run(perl_regex *re, int at, size_t *ppos, size_t must_end);
++
++static int look(perl_regex *re, int at, size_t *ppos)
++{
++	int kind = re->code[at].x;
++	size_t base = re->stack_len, pos = *ppos, end = pos, i, kept;
++	int found = 0;
++
++	if (kind == LOOK_BEHIND || kind == LOOK_NOT_BEHIND) {
++		/* from the nearest start to the furthest */
++		size_t start = pos;
++		for (;;) {
++			end = start;
++			found = run(re, at + 1, &end, pos);
++			if (found || start == 0 || pos - start >= 1000)
++				break;
++			start--;
++		}
++	} else {
++		found = run(re, at + 1, &end, NONE);
++	}
++	if (kind == LOOK_NOT_AHEAD || kind == LOOK_NOT_BEHIND) {
++		unwind(re, base);
++		return !found;
++	}
++	if (!found)
++		return 0;
++	/* it is not tried again: only what puts the slots back stays */
++	for (i = kept = base; i < re->stack_len; i++)
++		if (re->stack[i].insn < 0)
++			re->stack[kept++] = re->stack[i];
++	re->stack_len = kept;
++	if (kind == LOOK_ATOMIC)
++		*ppos = end;
++	return 1;
++}
++
++/* Runs the code from AT on at *PPOS to its OP_MATCH: 1, *PPOS where it ended, what it could
++ * have done else on the stack; or 0, the stack and slots as they were. MUST_END: the only
++ * place to end at. */
++static int run(perl_regex *re, int at, size_t *ppos, size_t must_end)
++{
++	size_t base = re->stack_len, pos = *ppos;
++	const unsigned char *s = re->s, *end = re->s + re->len;
++	size_t len = re->len;
++	int utf8 = re->flags & PERL_UTF8;
++
++	for (;;) {
++		const struct insn *in = &re->code[at];
++		unsigned size;
++		int c;
++
++		if (++re->steps > 200000000)
++			bb_simple_error_msg_and_die("exceeded the backtracking limit");
++		switch (in->op) {
++		case OP_BYTE:
++			if (pos == len || s[pos] != in->x)
++				goto fail;
++			pos++;
++			break;
++		case OP_ICHAR:
++			if (pos == len || lower(char_at(s + pos, end, utf8, &size)) != in->x)
++				goto fail;
++			pos += size;
++			break;
++		case OP_ANY:
++			if (pos == len || s[pos] == '\n')
++				goto fail;
++			/* fall through */
++		case OP_ALL:
++			if (pos == len)
++				goto fail;
++			char_at(s + pos, end, utf8, &size);
++			pos += size;
++			break;
++		case OP_SET:
++			if (pos == len)
++				goto fail;
++			c = char_at(s + pos, end, utf8, &size);
++			if (!in_set(&re->sets[in->x], c))
++				goto fail;
++			pos += size;
++			break;
++		case OP_BOS:
++		case OP_BOL:
++			if (pos != 0)
++				goto fail;
++			break;
++		case OP_MBOL:
++			if (pos != 0 && s[pos - 1] != '\n')
++				goto fail;
++			break;
++		case OP_EOL:
++			if (pos != len && !(pos + 1 == len && s[pos] == '\n'))
++				goto fail;
++			break;
++		case OP_MEOL:
++			if (pos != len && s[pos] != '\n')
++				goto fail;
++			break;
++		case OP_EOS:
++			if (pos != len)
++				goto fail;
++			break;
++		case OP_WORDB:
++		case OP_NWORDB:
++			c = (pos != 0 && word_before(re, pos)) != (pos != len && word_after(re, pos));
++			if (c != (in->op == OP_WORDB))
++				goto fail;
++			break;
++		case OP_SPLIT:
++			push(re, at + in->y, pos);
++			at += in->x;
++			continue;
++		case OP_JMP:
++			at += in->x;
++			continue;
++		case OP_SAVE:
++			set_slot(re, in->x, pos);
++			break;
++		case OP_CLOSE:
++			set_slot(re, in->x * 2, re->slots[in->y]);
++			set_slot(re, in->x * 2 + 1, pos);
++			break;
++		case OP_LOOPCHK:
++			if (re->slots[in->x] == pos) {
++				at += in->y;
++				continue;
++			}
++			break;
++		case OP_BACKREF: {
++			size_t from = re->slots[in->x * 2], to = re->slots[in->x * 2 + 1];
++			if (from == NONE || to == NONE || to < from || to - from > len - pos)
++				goto fail;
++			if (in->y ? strncasecmp((char*)s + from, (char*)s + pos, to - from) != 0
++			          : memcmp(s + from, s + pos, to - from) != 0)
++				goto fail;
++			pos += to - from;
++			break;
++		}
++		case OP_LOOK:
++			if (!look(re, at, &pos))
++				goto fail;
++			at += in->y;
++			continue;
++		case OP_MATCH:
++			if (must_end != NONE && pos != must_end)
++				goto fail;
++			*ppos = pos;
++			return 1;
++		}
++		at++;
++		continue;
++ fail:
++		for (;;) {
++			struct saved *top;
++			if (re->stack_len == base)
++				return 0;
++			top = &re->stack[--re->stack_len];
++			if (top->insn >= 0) {
++				at = top->insn;
++				pos = top->pos;
++				break;
++			}
++			re->slots[-1 - top->insn] = top->pos;
++		}
++	}
++}
++
++int FAST_FUNC perl_regexec(perl_regex *re, const char *s, size_t len, size_t start,
++		size_t *match_start, size_t *match_end)
++{
++	const struct insn *first = re->code;
++
++	re->s = (const unsigned char *)s;
++	re->len = len;
++	re->steps = 0;
++	while (start <= len) {
++		size_t pos;
++		unsigned size = 1;
++		int i;
++
++		if (first->op == OP_BYTE) {
++			const char *next = memchr(s + start, first->x, len - start);
++			if (!next)
++				return 0;
++			start = next - s;
++		} else if ((first->op == OP_BOL || first->op == OP_BOS) && start != 0) {
++			return 0;
++		}
++		for (i = 0; i < re->slot_count; i++)
++			re->slots[i] = NONE;
++		re->slots[0] = pos = start;
++		re->stack_len = 0;
++		if (run(re, 0, &pos, NONE)) {
++			*match_start = re->slots[0];
++			*match_end = pos;
++			return 1;
++		}
++		if (start < len)
++			char_at(re->s + start, re->s + len, re->flags & PERL_UTF8, &size);
++		start += size;
++	}
++	return 0;
++}

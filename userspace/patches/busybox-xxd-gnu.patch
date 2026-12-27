@@ -1,0 +1,578 @@
+diff --git a/util-linux/hexdump_xxd.c b/util-linux/hexdump_xxd.c
+index 1e8ecb6..3c8ed91 100644
+--- a/util-linux/hexdump_xxd.c
++++ b/util-linux/hexdump_xxd.c
+@@ -41,34 +41,42 @@
+ //    -u          use upper case hex letters.
+ 
+ //usage:#define xxd_trivial_usage
+-//usage:       "[-pri] [-g N] [-c N] [-l LEN] [-s OFS] [-o OFS] [FILE]"
++//usage:       "[-abCdeEipruv] [-g N] [-c N] [-l LEN] [-s [+][-]OFS] [-o OFS] [-n NAME] [FILE [OUTFILE]]"
+ //usage:#define xxd_full_usage "\n\n"
+ //usage:       "Hex dump FILE (or stdin)\n"
+-//usage:     "\n	-g N		Bytes per group"
+-//usage:     "\n	-c N		Bytes per line"
+-//usage:     "\n	-p		Show only hex bytes, assumes -c30"
+-//usage:     "\n	-i		C include file style"
+-// exactly the same help text lines in hexdump and xxd:
++//usage:     "\n	-g N		Bytes per group (default 2; -e: 4; -b: 1; 0: all)"
++//usage:     "\n	-c N		Bytes per line (default 16; -i: 12; -p: 30; -b: 6)"
++//usage:     "\n	-p, -ps		Show only hex bytes (-c0: on one line)"
++//usage:     "\n	-b		Binary digits instead of hex"
++//usage:     "\n	-e		Little-endian groups"
++//usage:     "\n	-u		Upper case hex digits"
++//usage:     "\n	-i		C include file style (-n NAME: its name, -C: capitals)"
++//usage:     "\n	-a		Replace lines of NULs with a *"
++//usage:     "\n	-d		Decimal offsets"
++//usage:     "\n	-E		EBCDIC characters"
+ //usage:     "\n	-l LENGTH	Show only first LENGTH bytes"
+-//usage:     "\n	-s OFFSET	Skip OFFSET bytes"
++//usage:     "\n	-s OFFSET	Skip OFFSET bytes (negative: from the end; +: from where stdin is)"
+ //usage:     "\n	-o OFFSET	Add OFFSET to displayed offset"
+-//usage:     "\n	-r		Reverse (with -p, assumes no offsets in input)"
++//usage:     "\n	-r		Reverse: write the bytes a dump shows (with -p, no offsets in it;"
++//usage:     "\n			with -b, binary digits). An OUTFILE is patched, not truncated"
+ 
+ #include "libbb.h"
+ #include "common_bufsiz.h"
+-#include "dump.h"
+ 
+ /* This is a NOEXEC applet. Be very careful! */
+ 
+-#define OPT_l (1 << 0)
+-#define OPT_s (1 << 1)
+-#define OPT_a (1 << 2)
+-#define OPT_p (1 << 3)
+-#define OPT_i (1 << 4)
+-#define OPT_r (1 << 5)
+-#define OPT_g (1 << 6)
+-#define OPT_c (1 << 7)
+-#define OPT_o (1 << 8)
++enum {
++	OPT_p = 1 << 0,
++	OPT_i = 1 << 1,
++	OPT_r = 1 << 2,
++	OPT_a = 1 << 3,
++	OPT_b = 1 << 4,
++	OPT_e = 1 << 5,
++	OPT_u = 1 << 6,
++	OPT_d = 1 << 7,
++	OPT_E = 1 << 8,
++	OPT_C = 1 << 9,
++};
+ 
+ #define fillbuf bb_common_bufsiz1
+ 
+@@ -83,21 +91,33 @@ static void write_zeros(off_t count)
+ 	} while (count != 0);
+ }
+ 
+-static void reverse(unsigned opt, const char *filename, char *opt_s)
++/* xxd -r -b: "00000000: 01100001 01100010  ab" */
++static unsigned reverse_bits(char *p)
+ {
+-	FILE *fp;
+-	char *buf;
+-	off_t cur, opt_s_ofs;
++	unsigned count = 0;
+ 
+-	memset(fillbuf, 0, COMMON_BUFSIZE);
+-	opt_s_ofs = cur = 0;
+-	if (opt_s) {
+-		opt_s_ofs = BB_STRTOOFF(opt_s, NULL, 0);
+-		if (errno || opt_s_ofs < 0)
+-			bb_error_msg_and_die("invalid number '%s'", opt_s);
++	for (;; count++) {
++		unsigned val = 0, i;
++
++		if (*p == ' ')
++			p++;
++		for (i = 0; i < 8; i++) {
++			if (p[i] != '0' && p[i] != '1')
++				return count;
++			val = val * 2 + (p[i] - '0');
++		}
++		putchar(val);
++		p += 8;
+ 	}
++}
+ 
+-	fp = filename ? xfopen_for_read(filename) : stdin;
++static void reverse(unsigned opt, FILE *fp, off_t opt_s_ofs)
++{
++	char *buf;
++	off_t cur;
++
++	memset(fillbuf, 0, COMMON_BUFSIZE);
++	cur = 0;
+ 
+  get_new_line:
+ 	while ((buf = xmalloc_fgetline(fp)) != NULL) {
+@@ -115,7 +135,9 @@ static void reverse(unsigned opt, const char *filename, char *opt_s)
+ 			/* -s SEEK value should be added before seeking */
+ 			 || (ofs += opt_s_ofs) < 0
+ 			) {
+-				bb_error_msg_and_die("invalid number '%s'", p);
++				/* not a line of a dump */
++				free(buf);
++				continue;
+ 			}
+ 			if (ofs != cur) {
+ 				if (fseeko(stdout, ofs, SEEK_SET) != 0) {
+@@ -130,6 +152,11 @@ static void reverse(unsigned opt, const char *filename, char *opt_s)
+ 			/* But if colon is there, skip it: */
+ 			if (*p == ':')
+ 				p++;
++			if (opt & OPT_b) {
++				cur += reverse_bits(p);
++				free(buf);
++				continue;
++			}
+ 		}
+ 
+ 		/* Process hex bytes optionally separated by whitespace */
+@@ -215,128 +242,347 @@ static void reverse(unsigned opt, const char *filename, char *opt_s)
+ 	fflush_stdout_and_exit_SUCCESS();
+ }
+ 
+-static void print_C_style(const char *p, const char *hdr)
++static void print_C_name(const char *p, unsigned opt)
+ {
+-	printf(hdr, isdigit(p[0]) ? "__" : "");
++	if (isdigit(p[0]))
++		fputs_stdout("__");
+ 	while (*p) {
+-		bb_putchar(isalnum(*p) ? *p : '_');
++		int c = isalnum(*p) ? *p : '_';
++		bb_putchar((opt & OPT_C) ? toupper(c) : c);
+ 		p++;
+ 	}
+ }
+ 
+-int xxd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+-int xxd_main(int argc UNUSED_PARAM, char **argv)
++static off_t get_off(const char *str)
+ {
+-	char buf[80];
+-	dumper_t *dumper;
+-	char *opt_l, *opt_o;
+-	char *opt_s = NULL;
+-	unsigned bytes = 2;
+-	unsigned cols = 0;
++	return xstrtoll(str, /*base:*/ 0);
++}
++
++/* xxd's options are words after one dash, and may be cut short: -p, -ps, -plain; -c 8, -c8,
++ * -cols 8. Several letters in one argument are several options here, where they make no word:
++ * -rp (xxd itself takes only the first). */
++struct xxd_args {
+ 	unsigned opt;
+-	int r;
++	int cols;     /* -1: not given */
++	int bytes;
++	off_t length; /* -1: all */
++	off_t skip;
++	smallint skip_given;
++	smallint skip_from_here;
++	off_t display_off;
++	const char *name;
++};
+ 
+-	setup_common_bufsiz();
++static char **parse_args(char **argv, struct xxd_args *a)
++{
++	static const char flag_words[] ALIGN1 =
++		"ps\0" "postscript\0" "plain\0" "include\0" "revert\0" "reverse\0"
++		"autoskip\0" "bits\0" "uppercase\0" "upper\0" "decimal\0" "EBCDIC\0" "capitalize\0";
++	static const char flag_of_word[] ALIGN1 = "pppirrabuudEC";
++	static const char flags[] ALIGN1 = "pirabeudEC";
++	/* the options with a value, and what may follow their letter before it */
++	static const char value_words[] ALIGN1 =
++		"cols\0" "groupsize\0" "group\0" "len\0" "length\0" "name\0" "offset\0" "seek\0" "skip\0" "R\0";
+ 
+-	dumper = alloc_dumper();
+-
+-	opt = getopt32(argv, "^" "l:s:apirg:+c:+o:" "\0" "?1" /* 1 argument max */,
+-			&opt_l, &opt_s, &bytes, &cols, &opt_o
+-	);
+-	argv += optind;
+-
+-	dumper->dump_vflag = ALL;
+-//	if (opt & OPT_a)
+-//		dumper->dump_vflag = SKIPNUL; ..does not exist
+-	if (opt & OPT_l) {
+-		dumper->dump_length = xstrtou_range(
+-				opt_l,
+-				/*base:*/ 0,
+-				/*lo:*/ 0, /*hi:*/ INT_MAX
+-		);
+-	}
+-	if (opt & OPT_s) {
+-		dumper->dump_skip = xstrtoull_range(
+-				opt_s,
+-				/*base:*/ 0,
+-				/*lo:*/ 0, /*hi:*/ OFF_T_MAX
+-		);
+-		//BUGGY for /proc/version (unseekable?)
+-	}
++	while (*argv && argv[0][0] == '-' && argv[0][1]) {
++		char *p = *argv++ + 1;
++		int n;
+ 
+-	if (opt & OPT_r) {
+-		reverse(opt, argv[0], opt_s);
++		if (*p == '-') {
++			if (!*++p)
++				break;
++		}
++		n = index_in_strings(flag_words, p);
++		if (n >= 0) {
++			a->opt |= 1 << (strchr(flags, flag_of_word[n]) - flags);
++			continue;
++		}
++		if (strcmp(p, "version") == 0)
++			p[1] = '\0';
++		while (*p) {
++			char c = *p;
++			char *value;
++			const char *f = strchr(flags, c);
++
++			if (f) {
++				a->opt |= 1 << (f - flags);
++				p++;
++				continue;
++			}
++			if (c == 'v') {
++				puts("xxd (busybox)");
++				fflush_stdout_and_exit_SUCCESS();
++			}
++			if (!strchr("cglnosR", c))
++				bb_show_usage();
++			value = p + 1;
++			if (index_in_strings(value_words, p) >= 0)
++				value = NULL;
++			if (!value || !*value) {
++				value = *argv;
++				if (!value) {
++					bb_error_msg("option requires an argument -- '%c'", c);
++					bb_show_usage();
++				}
++				argv++;
++			}
++			switch (c) {
++			case 'c':
++				a->cols = xatoi_positive(value);
++				break;
++			case 'g':
++				a->bytes = xatoi_positive(value);
++				break;
++			case 'l':
++				a->length = get_off(value);
++				break;
++			case 'n':
++				a->name = value;
++				break;
++			case 'o':
++				a->display_off = get_off(value);
++				break;
++			case 'R':
++				if (strcmp(value, "never") != 0 && strcmp(value, "auto") != 0)
++					bb_simple_error_msg_and_die("no colors here: -R never or auto");
++				break;
++			case 's':
++				a->skip_given = 1;
++				if (*value == '+') {
++					value++;
++					a->skip_from_here = 1;
++				}
++				a->skip = get_off(value);
++				break;
++			}
++			break;
++		}
+ 	}
++	return argv;
++}
+ 
+-	if (opt & OPT_o) {
+-		/* -o accepts negative numbers too */
+-		dumper->xxd_displayoff = xstrtoll(opt_o, /*base:*/ 0);
++static void seek_input(const struct xxd_args *a)
++{
++	off_t skip = a->skip;
++
++	if (skip < 0) {
++		if (fseeko(stdin, skip, a->skip_from_here ? SEEK_CUR : SEEK_END) != 0)
++			bb_simple_error_msg_and_die("cannot seek");
++		return;
++	}
++	if (skip && fseeko(stdin, skip, a->skip_from_here ? SEEK_CUR : SEEK_SET) != 0) {
++		while (skip && getchar() != EOF)
++			skip--;
+ 	}
++}
+ 
+-	if (opt & OPT_p) {
+-		if (cols == 0)
+-			cols = 30;
+-		bytes = cols; /* -p ignores -gN */
+-	} else {
+-		if (cols == 0)
+-			cols = (opt & OPT_i) ? 12 : 16;
+-		if (opt & OPT_i) {
+-			bytes = 1; // -i ignores -gN
+-			// output is "  0xXX, 0xXX, 0xXX...", add leading space
+-			bb_dump_add(dumper, "\" \"");
+-		} else
+-			bb_dump_add(dumper, "\"%08_ax: \""); // "address: "
++/* A line of a dump. With -a, lines of NULs in a row are the first of them and a "*" (or all of
++ * them, when they are two). NUL_LINE: 1 no, 0 yes, -1 the end of the input. */
++static void autoskip_line(const char *line, int nul_line)
++{
++	static char *held;
++	static int seen;
++
++	if (nul_line != 1 && seen == 1) {
++		free(held);
++		held = xstrdup(line);
++	}
++	if (nul_line == 0 && seen++)
++		return;
++	if (nul_line != 0) {
++		if (nul_line < 0)
++			seen--;
++		if (seen == 2)
++			fputs_stdout(held);
++		if (seen > 2)
++			puts("*");
+ 	}
++	if (nul_line >= 0 || seen > 0)
++		fputs_stdout(line);
++	if (nul_line != 0)
++		seen = 0;
++}
+ 
+-	if (bytes < 1 || bytes >= cols) {
+-		sprintf(buf, "%u/1 \"%%02x\"", cols); // cols * "XX"
+-		bb_dump_add(dumper, buf);
++static void dump(const struct xxd_args *a)
++{
++	static const char ebcdic[] ALIGN1 = /* from 0x40 on */
++	" ...........<(+|&.........!$*);~"
++	"-/.........,%_>?.........`:#@'=\""
++	".abcdefghi.......jklmnopqr^....."
++	"..stuvwxyz...[...............].."
++	"{ABCDEFGHI......}JKLMNOPQR......"
++	"\\.STUVWXYZ......0123456789......";
++	unsigned opt = a->opt;
++	unsigned cols = a->cols;
++	unsigned group = a->bytes;
++	unsigned digits = (opt & OPT_b) ? 8 : 2;
++	const char *hex = (opt & OPT_u) ? "0123456789ABCDEF" : "0123456789abcdef";
++	/* the address, the groups with a space after each, two spaces, the characters */
++	unsigned hex_width = (digits * group + 1) * cols / group;
++	char *line = xmalloc(sizeof(off_t)*3 + 4 + hex_width + digits * group + cols + 4);
++	off_t left = a->length;
++	off_t address = a->skip + a->display_off;
++	unsigned pos = 0, addr_len = 0, chars_at = 0;
++	int c, not_nul = 0;
++
++	if (a->skip_from_here || a->skip < 0)
++		address = ftello(stdin) + a->display_off;
++
++	while (left != 0 && (c = getchar()) != EOF) {
++		unsigned at, i, shown;
++
++		if (left > 0)
++			left--;
++		if (pos == 0) {
++			addr_len = sprintf(line, (opt & OPT_d) ? "%08"OFF_FMT"d:" : "%08"OFF_FMT"x:", address);
++			chars_at = addr_len + 3 + ((digits * group + 1) * cols - 1) / group;
++			memset(line + addr_len, ' ', chars_at + cols - addr_len);
++			not_nul = 0;
++		}
++		at = (opt & OPT_e) ? (pos ^ (group - 1)) : pos;
++		at = addr_len + 1 + (digits * group + 1) * (at / group) + digits * (at % group);
++		if (opt & OPT_b) {
++			for (i = 0; i < 8; i++)
++				line[at + i] = '0' + ((c >> (7 - i)) & 1);
++		} else {
++			line[at] = hex[c >> 4];
++			line[at + 1] = hex[c & 0xf];
++		}
++		if (c)
++			not_nul = 1;
++		shown = c;
++		if (opt & OPT_E)
++			shown = (c < 0x40) ? '.' : (unsigned char)ebcdic[c - 0x40];
++		line[chars_at + pos] = isprint_asciionly(shown) ? shown : '.';
++		address++;
++		if (++pos == cols) {
++			line[chars_at + pos] = '\n';
++			line[chars_at + pos + 1] = '\0';
++			if (opt & OPT_a)
++				autoskip_line(line, not_nul);
++			else
++				fputs_stdout(line);
++			pos = 0;
++		}
+ 	}
+-	else if (bytes == 1) {
+-		if (opt & OPT_i)
+-			sprintf(buf, "%u/1 \" 0x%%02x,\"", cols); // cols * " 0xXX,"
+-//TODO: compat: omit the last comma after the very last byte
++	if (pos) {
++		line[chars_at + pos] = '\n';
++		line[chars_at + pos + 1] = '\0';
++		if (opt & OPT_a)
++			autoskip_line(line, 1);
+ 		else
+-			sprintf(buf, "%u/1 \"%%02x \"", cols); // cols * "XX "
+-		bb_dump_add(dumper, buf);
++			fputs_stdout(line);
++	} else if (opt & OPT_a) {
++		autoskip_line(line, -1);
+ 	}
+-	else {
+-/* Format "print byte" with and without trailing space */
+-#define BS "/1 \"%02x \""
+-#define B  "/1 \"%02x\""
+-		unsigned i;
+-		char *bigbuf = xmalloc(cols * (sizeof(BS)-1));
+-		char *p = bigbuf;
+-		for (i = 1; i <= cols; i++) {
+-			if (i == cols || i % bytes)
+-				p = stpcpy(p, B);
+-			else
+-				p = stpcpy(p, BS);
++}
++
++static void dump_plain(const struct xxd_args *a)
++{
++	off_t left = a->length;
++	unsigned pos = 0;
++	int c;
++
++	while (left != 0 && (c = getchar()) != EOF) {
++		if (left > 0)
++			left--;
++		printf((a->opt & OPT_u) ? "%02X" : "%02x", c);
++		if (++pos == (unsigned)a->cols) {
++			bb_putchar('\n');
++			pos = 0;
+ 		}
+-		// for -g3, this results in B B BS B B BS... B = "xxxxxx xxxxxx .....xx"
+-		// todo: can be more clever and use
+-		// one 'bytes-1/1 "%02x"' format instead of many "B B B..." formats
+-		//bb_error_msg("ADDED:'%s'", bigbuf);
+-		bb_dump_add(dumper, bigbuf);
+-		free(bigbuf);
+ 	}
++	if (pos)
++		bb_putchar('\n');
++}
+ 
+-	if (!(opt & (OPT_p|OPT_i))) {
+-		sprintf(buf, "\"  \"%u/1 \"%%_p\"\"\n\"", cols); // "  ASCII\n"
+-		bb_dump_add(dumper, buf);
+-	} else {
+-		bb_dump_add(dumper, "\"\n\"");
+-		dumper->xxd_eofstring = "\n";
++static void dump_C(const struct xxd_args *a)
++{
++	off_t left = a->length;
++	unsigned count = 0;
++	int c;
++
++	if (a->name) {
++		fputs_stdout("unsigned char ");
++		print_C_name(a->name, a->opt);
++		puts("[] = {");
++	}
++	while (left != 0 && (c = getchar()) != EOF) {
++		if (left > 0)
++			left--;
++		fputs_stdout((count % a->cols) ? ", " : count ? ",\n  " : "  ");
++		printf((a->opt & OPT_u) ? "0X%02X" : "0x%02x", c);
++		count++;
++	}
++	if (count)
++		bb_putchar('\n');
++	if (a->name) {
++		fputs_stdout("};\nunsigned int ");
++		print_C_name(a->name, a->opt);
++		printf("_%s = %u;\n", (a->opt & OPT_C) ? "LEN" : "len", count);
+ 	}
++}
++
++int xxd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
++int xxd_main(int argc UNUSED_PARAM, char **argv)
++{
++	struct xxd_args a;
++	const char *infile;
++	unsigned opt;
+ 
+-	if ((opt & OPT_i) && argv[0]) {
+-		print_C_style(argv[0], "unsigned char %s");
+-		printf("[] = {\n");
++	setup_common_bufsiz();
++	memset(&a, 0, sizeof(a));
++	a.cols = a.bytes = -1;
++	a.length = -1;
++	argv = parse_args(argv + 1, &a);
++	opt = a.opt;
++	if (argv[0] && argv[1] && argv[2])
++		bb_show_usage();
++
++	xfunc_error_retval = 2;
++	infile = argv[0];
++	if (infile && LONE_DASH(infile))
++		infile = NULL;
++	if (infile)
++		xmove_fd(xopen(infile, O_RDONLY), STDIN_FILENO);
++	if (argv[0] && argv[1] && NOT_LONE_DASH(argv[1])) {
++		/* -r patches the file that is there */
++		int flags = O_WRONLY | O_CREAT | ((opt & OPT_r) ? 0 : O_TRUNC);
++		xmove_fd(xopen(argv[1], flags), STDOUT_FILENO);
+ 	}
+-	r = bb_dump_dump(dumper, argv);
+-	if (r == 0 && (opt & OPT_i) && argv[0]) {
+-		print_C_style(argv[0], "};\nunsigned int %s");
+-		printf("_len = %"OFF_FMT"u;\n", dumper->address);
++	xfunc_error_retval = 1;
++
++	if ((opt & OPT_b) && (opt & (OPT_p | OPT_i)))
++		bb_simple_error_msg_and_die("-b does not go with -p or -i");
++	if ((opt & OPT_e) && (opt & (OPT_p | OPT_i | OPT_r)))
++		bb_simple_error_msg_and_die("-e does not go with -p, -i or -r");
++	if (opt & OPT_r)
++		reverse(opt, stdin, a.skip);
++
++	if (a.cols < 0)
++		a.cols = (opt & OPT_p) ? 30 : (opt & OPT_i) ? 12 : (opt & OPT_b) ? 6 : 16;
++	if (a.cols == 0 && !(opt & OPT_p))
++		a.cols = (opt & OPT_i) ? 12 : (opt & OPT_b) ? 6 : 16;
++	seek_input(&a);
++
++	if (opt & OPT_i) {
++		if (!a.name)
++			a.name = infile;
++		dump_C(&a);
++	} else if (opt & OPT_p) {
++		dump_plain(&a);
++	} else {
++		if (a.cols > 256)
++			bb_simple_error_msg_and_die("invalid number of columns (max. 256)");
++		if (a.bytes < 0)
++			a.bytes = (opt & OPT_b) ? 1 : (opt & OPT_e) ? 4 : 2;
++		if (a.bytes == 0 || a.bytes > a.cols)
++			a.bytes = a.cols;
++		if ((opt & OPT_e) && (a.bytes & (a.bytes - 1)))
++			bb_simple_error_msg_and_die("number of octets per group must be a power of 2 with -e");
++		dump(&a);
+ 	}
+-	return r;
++	if (ferror(stdin))
++		bb_perror_msg_and_die("%s", infile ? infile : bb_msg_standard_input);
++	fflush_stdout_and_exit_SUCCESS();
+ }

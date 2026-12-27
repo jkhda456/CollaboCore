@@ -1,0 +1,200 @@
+diff --git a/coreutils/od_bloaty.c b/coreutils/od_bloaty.c
+index e886a4e..af8bdb8 100644
+--- a/coreutils/od_bloaty.c
++++ b/coreutils/od_bloaty.c
+@@ -68,6 +68,7 @@ enum {
+ 	OPT_S = 1 << 23,
+ 	OPT_w = 1 << 24,
+ 	OPT_traditional = (1 << 25) * ENABLE_LONG_OPTS,
++	OPT_endian = (1 << 26) * ENABLE_LONG_OPTS,
+ };
+ 
+ #define OD_GETOPT32() getopt32long(argv, \
+@@ -76,7 +77,7 @@ enum {
+ 	/* -S was -s and also had optional parameter */ \
+ 	/* but in coreutils 6.3 it was renamed and now has */ \
+ 	/* _mandatory_ parameter */ \
+-	&str_A, &str_N, &str_j, &lst_t, &str_S, &G.bytes_per_block)
++	&str_A, &str_N, &str_j, &lst_t, &str_S, &G.bytes_per_block, &str_endian)
+ 
+ 
+ /* Check for 0x7f is a coreutils 6.3 addition */
+@@ -142,6 +143,9 @@ struct tspec {
+ 	char *fmt_string;
+ 	int hexl_mode_trailer;
+ 	int field_width;
++	/* Spaces to spread over a full line's fields, so that they stand
++	   under those of a wider format of the same bytes.  */
++	unsigned pad_width;
+ };
+ 
+ /* Convert the number of 8-bit bytes of a binary representation to
+@@ -220,6 +224,7 @@ struct globals {
+ 
+ 	bool not_first;
+ 	bool prev_pair_equal;
++	bool swap_bytes; /* --endian is not the machine's */
+ 
+ 	char address_fmt[sizeof("%0n"OFF_FMT"xc")];
+ } FIX_ALIASING;
+@@ -563,6 +568,15 @@ check_and_close(void)
+    S_ORIG is solely for reporting errors.  It should be the full format
+    string argument. */
+ 
++/* The size in a type string ("1" of "x1z").  Not bb_strtou: that takes
++   a number with a letter after it for an error.  */
++static unsigned
++decode_size(const char *s, char **end)
++{
++	unsigned long size = strtoul(s, end, 10);
++	return MIN(size, UINT_MAX);
++}
++
+ static NOINLINE const char *
+ decode_one_format(const char *s_orig, const char *s, struct tspec *tspec)
+ {
+@@ -590,9 +604,8 @@ decode_one_format(const char *s_orig, const char *s, struct tspec *tspec)
+ 		if (!p || *p == '\0') {
+ 			size = sizeof(int);
+ 			if (isdigit(s[0])) {
+-				size = bb_strtou(s, &end, 0);
+-				if (errno == ERANGE
+-				 || MAX_INTEGRAL_TYPE_SIZE < size
++				size = decode_size(s, &end);
++				if (MAX_INTEGRAL_TYPE_SIZE < size
+ 				 || integral_type_size[size] == NO_SIZE
+ 				) {
+ 					bb_error_msg_and_die("invalid type string '%s'; "
+@@ -685,8 +698,8 @@ decode_one_format(const char *s_orig, const char *s, struct tspec *tspec)
+ 		if (!p || *p == '\0') {
+ 			size = sizeof(double);
+ 			if (isdigit(s[0])) {
+-				size = bb_strtou(s, &end, 0);
+-				if (errno == ERANGE || size > MAX_FP_TYPE_SIZE
++				size = decode_size(s, &end);
++				if (size > MAX_FP_TYPE_SIZE
+ 				 || fp_type_size[size] == NO_SIZE
+ 				) {
+ 					bb_error_msg_and_die("invalid type string '%s'; "
+@@ -899,6 +912,36 @@ dump_hexl_mode_trailer(size_t n_bytes, const char *block)
+ 	putchar('<');
+ }
+ 
++/* Print the block's fields in one format: one by one when they need
++   padding or their bytes the other way round.  */
++static void
++print_fields(const struct tspec *spec, size_t n_bytes, const char *block)
++{
++	unsigned width = width_bytes[spec->size];
++	unsigned fields = G.bytes_per_block / width;
++	unsigned i;
++
++	if (!spec->pad_width && !G.swap_bytes) {
++		spec->print_function(n_bytes, block, spec->fmt_string);
++		return;
++	}
++	for (i = fields; n_bytes != 0; i--) {
++		union {
++			char c[sizeof(longdouble_t)];
++			longdouble_t ld;
++			ulonglong_t ll;
++		} datum;
++		unsigned b;
++
++		for (b = 0; b < width; b++)
++			datum.c[b] = block[G.swap_bytes ? width - 1 - b : b];
++		printf("%*s", spec->pad_width * i / fields - spec->pad_width * (i - 1) / fields, "");
++		spec->print_function(width, datum.c, spec->fmt_string);
++		block += width;
++		n_bytes -= width;
++	}
++}
++
+ /* Write N_BYTES bytes from CURR_BLOCK to standard output once for each
+    of the N_SPEC format specs.  CURRENT_OFFSET is the byte address of
+    CURR_BLOCK in the concatenation of input files, and it is printed
+@@ -932,17 +975,23 @@ write_block(off_t current_offset, size_t n_bytes,
+ 		G.not_first = 1;
+ 		G.prev_pair_equal = 0;
+ 		for (i = 0; i < G.n_specs; i++) {
++			unsigned datum_width, n_padded;
++
+ 			if (i == 0)
+ 				G.format_address(current_offset, '\0');
+ 			else
+ 				printf("%*s", address_pad_len_char - '0', "");
+-			(*G.spec[i].print_function) (n_bytes, curr_block, G.spec[i].fmt_string);
++			/* Whole fields: a short last block has zeros after it,
++			   which only a field that began before them shows.  */
++			datum_width = width_bytes[G.spec[i].size];
++			n_padded = (n_bytes + datum_width - 1) / datum_width * datum_width;
++			print_fields(&G.spec[i], n_padded, curr_block);
+ 			if (G.spec[i].hexl_mode_trailer) {
+ 				/* space-pad out to full line width, then dump the trailer */
+-				unsigned datum_width = width_bytes[G.spec[i].size];
+-				unsigned blank_fields = (G.bytes_per_block - n_bytes) / datum_width;
++				unsigned blank_fields = (G.bytes_per_block - n_padded) / datum_width;
+ 				unsigned field_width = G.spec[i].field_width + 1;
+-				printf("%*s", blank_fields * field_width, "");
++				unsigned pad = G.spec[i].pad_width * blank_fields / (G.bytes_per_block / datum_width);
++				printf("%*s", blank_fields * field_width + pad, "");
+ 				dump_hexl_mode_trailer(n_bytes, curr_block);
+ 			}
+ 			putchar('\n');
+@@ -1049,7 +1098,7 @@ dump(off_t current_offset, off_t end_offset)
+ 		bytes_to_write = l_c_m * ((n_bytes_read + l_c_m - 1) / l_c_m);
+ 
+ 		memset(block[idx] + n_bytes_read, 0, bytes_to_write - n_bytes_read);
+-		write_block(current_offset, bytes_to_write,
++		write_block(current_offset, n_bytes_read,
+ 				block[idx ^ 1], block[idx]);
+ 		current_offset += n_bytes_read;
+ 	}
+@@ -1203,11 +1252,14 @@ int od_main(int argc UNUSED_PARAM, char **argv)
+ 		"strings\0"           Optional_argument "S"
+ 		"width\0"             Optional_argument "w"
+ 		"traditional\0"       No_argument       "\xff"
++		"endian\0"            Required_argument "\xfe"
+ 		;
+ #endif
+ 	const char *str_A, *str_N, *str_j, *str_S = "3";
++	const char *str_endian;
+ 	llist_t *lst_t = NULL;
+ 	unsigned opt;
++	unsigned i, line_width;
+ 	int l_c_m;
+ 	/* The number of input bytes to skip before formatting and writing.  */
+ 	off_t n_bytes_to_skip = 0;
+@@ -1245,6 +1297,12 @@ int od_main(int argc UNUSED_PARAM, char **argv)
+ 		address_base_char = doxn_address_base_char[pos];
+ 		address_pad_len_char = doxn_address_pad_len_char[pos];
+ 	}
++	if (opt & OPT_endian) {
++		bool big = str_endian[0] == 'b';
++		if (!str_endian[0] || !is_prefixed_with(big ? "big" : "little", str_endian))
++			bb_error_msg_and_die("invalid argument '%s' for '--endian'", str_endian);
++		G.swap_bytes = (big != BB_BIG_ENDIAN);
++	}
+ 	if (opt & OPT_N) {
+ 		max_bytes_to_format = xstrtooff_sfx(str_N, 0, bkm_suffixes);
+ 	}
+@@ -1390,9 +1448,18 @@ int od_main(int argc UNUSED_PARAM, char **argv)
+ 			G.bytes_per_block *= DEFAULT_BYTES_PER_BLOCK / l_c_m;
+ 	}
+ 
++	/* The formats of one line keep their columns under each other */
++	line_width = 0;
++	for (i = 0; i < G.n_specs; i++) {
++		unsigned w = (G.spec[i].field_width + 1) * (G.bytes_per_block / width_bytes[G.spec[i].size]);
++		G.spec[i].pad_width = w;
++		line_width = MAX(line_width, w);
++	}
++	for (i = 0; i < G.n_specs; i++)
++		G.spec[i].pad_width = line_width - G.spec[i].pad_width;
++
+ #ifdef DEBUG
+ 	{
+-		int i;
+ 		for (i = 0; i < G.n_specs; i++) {
+ 			printf("%d: fmt='%s' width=%d\n",
+ 				i, G.spec[i].fmt_string,

@@ -1,0 +1,271 @@
+diff --git a/editors/cmp.c b/editors/cmp.c
+index 54f3475..b501e1b 100644
+--- a/editors/cmp.c
++++ b/editors/cmp.c
+@@ -18,82 +18,111 @@
+ //kbuild:lib-$(CONFIG_CMP) += cmp.o
+ 
+ //usage:#define cmp_trivial_usage
+-//usage:       "[-ls] [-n NUM] FILE1 [FILE2" IF_DESKTOP(" [SKIP1 [SKIP2]]") "]"
++//usage:       "[-bls] [-i SKIP[:SKIP2]] [-n NUM] FILE1 [FILE2" IF_DESKTOP(" [SKIP1 [SKIP2]]") "]"
+ //usage:#define cmp_full_usage "\n\n"
+ //usage:       "Compare FILE1 with FILE2 (or stdin)\n"
++//usage:     "\n	-b	Print the differing bytes too"
+ //usage:     "\n	-l	Write the byte numbers (decimal) and values (octal)"
+ //usage:     "\n		for all differing bytes"
+ //usage:     "\n	-s	Quiet"
++//usage:     "\n	-i N[:M]	Skip the first N bytes (of FILE2: M)"
+ //usage:     "\n	-n NUM	Compare at most NUM bytes"
++//usage:     "\n	(numbers may be 0x10, 1K, 1kB, 1M...)"
+ 
+-/* BB_AUDIT SUSv3 (virtually) compliant -- uses nicer GNU format for -l. */
++/* BB_AUDIT SUSv3 (virtually) compliant -- uses GNU's messages and format for -l. */
+ /* http://www.opengroup.org/onlinepubs/007904975/utilities/cmp.html */
+ 
+ #include "libbb.h"
++#include "gnu_size.h"
+ 
+-static const char fmt_eof[] ALIGN1 = "cmp: EOF on %s\n";
+-static const char fmt_differ[] ALIGN1 = "%s %s differ: char %"OFF_FMT"u, line %u\n";
+-// This fmt_l_opt uses gnu-isms.  SUSv3 would be "%.0s%.0s%"OFF_FMT"u %o %o\n"
+-static const char fmt_l_opt[] ALIGN1 = "%.0s%.0s%"OFF_FMT"u %3o %3o\n";
+-
+-#define OPT_STR "sln:+"
++#define OPT_STR "sln:i:b"
+ #define CMP_OPT_s (1<<0)
+ #define CMP_OPT_l (1<<1)
+ #define CMP_OPT_n (1<<2)
++#define CMP_OPT_i (1<<3)
++#define CMP_OPT_b (1<<4)
++
++/* A byte as cmp -b and cat -vte show it: a, ^A, M-a, M-^A */
++static char *shown_byte(char *buf, unsigned c)
++{
++	char *p = buf;
++
++	if (c >= 128) {
++		*p++ = 'M';
++		*p++ = '-';
++		c -= 128;
++	}
++	if (c < ' ' || c == 127) {
++		*p++ = '^';
++		c ^= 0x40;
++	}
++	*p++ = c;
++	*p = '\0';
++	return buf;
++}
++
++static void skip_bytes(FILE *fp, off_t count)
++{
++	if (count && fseeko(fp, count, SEEK_CUR) == 0)
++		return;
++	while (count && getc(fp) != EOF)
++		count--;
++}
+ 
+ int cmp_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int cmp_main(int argc UNUSED_PARAM, char **argv)
+ {
+-	FILE *fp1, *fp2, *outfile = stdout;
++	FILE *fp1, *fp2;
+ 	const char *filename1, *filename2 = "-";
+ 	off_t skip1 = 0, skip2 = 0, char_pos = 0;
+-	int line_pos = 1; /* Hopefully won't overflow... */
+-	const char *fmt;
+-	int c1, c2;
++	off_t max_count = -1;
++	unsigned long line_pos = 1;
++	int c1, c2, last = 0;
+ 	unsigned opt;
++	int width = 1;
+ 	int retval = 0;
+-	int max_count = -1;
++	char *str_n, *str_i;
++	char shown1[8], shown2[8];
++	struct stat st1, st2;
+ 
+-#if !ENABLE_LONG_OPTS
+-	opt = getopt32(argv, "^"
+-			OPT_STR
+-			"\0" "-1"
+-			IF_DESKTOP(":?4")
+-			IF_NOT_DESKTOP(":?2")
+-			":l--s:s--l",
+-			&max_count
+-	);
+-#else
+-	static const char cmp_longopts[] ALIGN1 =
+-		"bytes\0"          Required_argument  "n"
+-		"quiet\0"          No_argument        "s"
+-		"silent\0"         No_argument        "s"
+-		"verbose\0"        No_argument        "l"
+-		;
++	xfunc_error_retval = 2;
+ 	opt = getopt32long(argv, "^"
+ 			OPT_STR
+ 			"\0" "-1"
+ 			IF_DESKTOP(":?4")
+ 			IF_NOT_DESKTOP(":?2")
+ 			":l--s:s--l",
+-			cmp_longopts,
+-			&max_count
++			"bytes\0"          Required_argument  "n"
++			"ignore-initial\0" Required_argument  "i"
++			"print-bytes\0"    No_argument        "b"
++			"quiet\0"          No_argument        "s"
++			"silent\0"         No_argument        "s"
++			"verbose\0"        No_argument        "l"
++			, &str_n, &str_i
+ 	);
+-#endif
+ 	argv += optind;
+ 
++	if (opt & CMP_OPT_n)
++		max_count = xgnu_size(str_n, GNU_SIZE_HEX, "--bytes value");
++	if (opt & CMP_OPT_i) {
++		char *colon = strchr(str_i, ':');
++		if (colon)
++			*colon++ = '\0';
++		skip1 = xgnu_size(str_i, GNU_SIZE_HEX, "--ignore-initial value");
++		skip2 = colon ? (off_t)xgnu_size(colon, GNU_SIZE_HEX, "--ignore-initial value") : skip1;
++	}
++
+ 	filename1 = *argv;
+ 	if (*++argv) {
+ 		filename2 = *argv;
+ 		if (ENABLE_DESKTOP && *++argv) {
+-			skip1 = XATOOFF(*argv);
++			skip1 = xgnu_size(*argv, GNU_SIZE_HEX, "SKIP value");
+ 			if (*++argv) {
+-				skip2 = XATOOFF(*argv);
++				skip2 = xgnu_size(*argv, GNU_SIZE_HEX, "SKIP value");
+ 			}
+ 		}
+ 	}
+ 
+-	xfunc_error_retval = 2;  /* missing file results in exitcode 2 */
+ 	if (opt & CMP_OPT_s)
+ 		logmode = 0;  /* -s suppresses open error messages */
+ 	fp1 = xfopen_stdin(filename1);
+@@ -107,57 +136,74 @@ int cmp_main(int argc UNUSED_PARAM, char **argv)
+ 	}
+ 	logmode = LOGMODE_STDIO;
+ 
+-	if (opt & CMP_OPT_l)
+-		fmt = fmt_l_opt;
+-	else
+-		fmt = fmt_differ;
+-
+-	if (ENABLE_DESKTOP) {
+-		while (skip1) { getc(fp1); skip1--; }
+-		while (skip2) { getc(fp2); skip2--; }
++	if (opt & CMP_OPT_l) {
++		/* GNU cmp makes the first column as wide as the last number it could print */
++		off_t most = max_count;
++		if (fstat(fileno(fp1), &st1) == 0 && S_ISREG(st1.st_mode)
++		 && (most < 0 || st1.st_size - skip1 < most)
++		) {
++			most = st1.st_size - skip1;
++		}
++		if (fstat(fileno(fp2), &st2) == 0 && S_ISREG(st2.st_mode)
++		 && (most < 0 || st2.st_size - skip2 < most)
++		) {
++			most = st2.st_size - skip2;
++		}
++		if (most < 0)
++			most = OFF_T_MAX;
++		while ((most /= 10) != 0)
++			width++;
+ 	}
+-	do {
+-		if (max_count >= 0 && --max_count < 0)
+-			break;
++
++	skip_bytes(fp1, skip1);
++	skip_bytes(fp2, skip2);
++
++	while (max_count < 0 || char_pos < max_count) {
+ 		c1 = getc(fp1);
+ 		c2 = getc(fp2);
+-		++char_pos;
+-		if (c1 != c2) {			/* Remember: a read error may have occurred. */
+-			retval = 1;		/* But assume the files are different for now. */
+-			if (c2 == EOF) {
+-				/* We know that fp1 isn't at EOF or in an error state.  But to
+-				 * save space below, things are setup to expect an EOF in fp1
+-				 * if an EOF occurred.  So, swap things around.
+-				 */
+-				fp1 = fp2;
+-				filename1 = filename2;
+-				c1 = c2;
+-			}
+-			if (c1 == EOF) {
+-				die_if_ferror(fp1, filename1);
+-				fmt = fmt_eof;	/* Well, no error, so it must really be EOF. */
+-				outfile = stderr;
+-				/* There may have been output to stdout (option -l), so
+-				 * make sure we fflush before writing to stderr. */
+-				fflush_all();
+-			}
+-			if (!(opt & CMP_OPT_s)) {
+-				if (opt & CMP_OPT_l) {
+-					line_pos = c1;	/* line_pos is unused in the -l case. */
+-				}
+-				fprintf(outfile, fmt, filename1, filename2, char_pos, line_pos, c2);
+-				if (opt) {	/* This must be -l since not -s. */
+-					/* If we encountered an EOF,
+-					 * the while check will catch it. */
+-					continue;
+-				}
+-			}
++		if (c1 == c2) {
++			if (c1 == EOF)
++				break;
++			char_pos++;
++			if (c1 == '\n')
++				line_pos++;
++			last = c1;
++			continue;
++		}
++		/* A read error may have occurred. */
++		die_if_ferror(fp1, filename1);
++		die_if_ferror(fp2, filename2);
++		retval = 1;
++		if (opt & CMP_OPT_s)
++			break;
++		if (c1 == EOF || c2 == EOF) {
++			const char *name = (c1 == EOF) ? filename1 : filename2;
++			/* There may have been output to stdout (option -l), so
++			 * make sure we fflush before writing to stderr. */
++			fflush_all();
++			if (char_pos == 0)
++				bb_error_msg("EOF on '%s' which is empty", name);
++			else if (opt & CMP_OPT_l)
++				bb_error_msg("EOF on '%s' after byte %"OFF_FMT"u", name, char_pos);
++			else
++				bb_error_msg("EOF on '%s' after byte %"OFF_FMT"u, %sline %lu", name, char_pos,
++						last == '\n' ? "" : "in ", line_pos - (last == '\n'));
+ 			break;
+ 		}
+-		if (c1 == '\n') {
+-			++line_pos;
++		char_pos++;
++		if (!(opt & CMP_OPT_l)) {
++			printf("%s %s differ: byte %"OFF_FMT"u, line %lu", filename1, filename2, char_pos, line_pos);
++			if (opt & CMP_OPT_b)
++				printf(" is %3o %s %3o %s", c1, shown_byte(shown1, c1), c2, shown_byte(shown2, c2));
++			bb_putchar('\n');
++			break;
+ 		}
+-	} while (c1 != EOF);
++		if (opt & CMP_OPT_b)
++			printf("%*"OFF_FMT"u %3o %-4s %3o %s\n", width, char_pos,
++					c1, shown_byte(shown1, c1), c2, shown_byte(shown2, c2));
++		else
++			printf("%*"OFF_FMT"u %3o %3o\n", width, char_pos, c1, c2);
++	}
+ 
+ 	die_if_ferror(fp1, filename1);
+ 	die_if_ferror(fp2, filename2);

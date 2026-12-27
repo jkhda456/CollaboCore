@@ -1,0 +1,373 @@
+diff --git a/coreutils/head.c b/coreutils/head.c
+index ec83a28..0641dc6 100644
+--- a/coreutils/head.c
++++ b/coreutils/head.c
+@@ -31,15 +31,16 @@
+ //usage:#define head_full_usage "\n\n"
+ //usage:       "Print first 10 lines of FILEs (or stdin).\n"
+ //usage:       "With more than one FILE, precede each with a filename header.\n"
+-//usage:     "\n	-n N[bkm]	Print first N lines"
++//usage:     "\n	-n N	Print first N lines"
+ //usage:	IF_FEATURE_FANCY_HEAD(
+-//usage:     "\n	-n -N[bkm]	Print all except N last lines"
+-//usage:     "\n	-c [-]N[bkm]	Print first N bytes"
++//usage:     "\n	-n -N	Print all except N last lines"
++//usage:     "\n	-c [-]N	Print first N bytes"
+ //usage:	)
+-//usage:     "\n			(b:*512 k:*1024 m:*1024^2)"
++//usage:     "\n			(N may be 1K, 1kB, 1M, 1b...)"
+ //usage:	IF_FEATURE_FANCY_HEAD(
+ //usage:     "\n	-q		Never print headers"
+ //usage:     "\n	-v		Always print headers"
++//usage:     "\n	-z		Lines end with NUL"
+ //usage:	)
+ //usage:
+ //usage:#define head_example_usage
+@@ -48,173 +49,186 @@
+ //usage:       "daemon:x:1:1:daemon:/usr/sbin:/bin/sh\n"
+ 
+ #include "libbb.h"
++#include "gnu_size.h"
++#include <getopt.h>
+ 
+ /* This is a NOEXEC applet. Be very careful! */
+ 
+-#if !ENABLE_FEATURE_FANCY_HEAD
+-# define print_first_N(fp,count,bytes) print_first_N(fp,count)
+-#endif
+ static void
+-print_first_N(FILE *fp, unsigned long count, bool count_bytes)
++print_first_N(FILE *fp, unsigned long long count, int count_bytes, int delimiter)
+ {
+-#if !ENABLE_FEATURE_FANCY_HEAD
+-	const int count_bytes = 0;
+-#endif
+ 	while (count) {
+ 		int c = getc(fp);
+ 		if (c == EOF)
+ 			break;
+-		if (count_bytes || (c == '\n'))
++		if (count_bytes || c == delimiter)
+ 			--count;
+ 		putchar(c);
+ 	}
+ }
+ 
+-#if ENABLE_FEATURE_FANCY_HEAD
+ static void
+-print_except_N_last_bytes(FILE *fp, unsigned count)
++print_except_N_last_bytes(FILE *fp, unsigned long long count)
+ {
+-	unsigned char *circle = xmalloc(++count);
+-	unsigned head = 0;
++	struct stat st;
++	off_t at = ftello(fp);
++	unsigned char *circle = NULL;
++	size_t size = 0, head = 0;
++	int c;
++
++	/* of a file it is known how much that is (not in /proc: 0) */
++	if (at >= 0 && fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
++		if (count < (unsigned long long)(st.st_size - at))
++			print_first_N(fp, st.st_size - at - count, 1, 0);
++		return;
++	}
+ 	for (;;) {
+-		int c;
+ 		c = getc(fp);
+ 		if (c == EOF)
+-			goto ret;
+-		circle[head++] = c;
++			goto ret; /* no more than COUNT */
+ 		if (head == count)
+ 			break;
++		if (head == size) {
++			size = size ? size * 2 : 4096;
++			circle = xrealloc(circle, size);
++		}
++		circle[head++] = c;
+ 	}
+-	for (;;) {
+-		int c;
+-		if (head == count)
+-			head = 0;
+-		putchar(circle[head]);
++	size = head; /* COUNT, now full */
++	head = 0;
++	do {
++		if (size) {
++			int old = circle[head];
++			circle[head] = c;
++			c = old;
++			if (++head == size)
++				head = 0;
++		}
++		putchar(c);
+ 		c = getc(fp);
+-		if (c == EOF)
+-			goto ret;
+-		circle[head] = c;
+-		head++;
+-	}
++	} while (c != EOF);
+  ret:
+ 	free(circle);
+ }
+ 
++struct held_line {
++	char *text;
++	size_t len, size;
++};
++
+ static void
+-print_except_N_last_lines(FILE *fp, unsigned count)
++print_except_N_last_lines(FILE *fp, unsigned long long count, int delimiter)
+ {
+-	char **circle = xzalloc((++count) * sizeof(circle[0]));
+-	unsigned head = 0;
+-	for (;;) {
+-		char *c;
+-		c = xmalloc_fgets(fp);
+-		if (!c)
+-			goto ret;
+-		circle[head++] = c;
+-		if (head == count)
+-			break;
+-	}
+-	for (;;) {
+-		char *c;
+-		if (head == count)
+-			head = 0;
+-		fputs_stdout(circle[head]);
+-		c = xmalloc_fgets(fp);
+-		if (!c)
+-			goto ret;
+-		free(circle[head]);
+-		circle[head++] = c;
++	struct held_line *circle = NULL;
++	size_t size = 0, used = 0, head = 0;
++	struct held_line line;
++
++	if (count == 0) {
++		print_first_N(fp, ULLONG_MAX, 1, 0);
++		return;
+ 	}
+- ret:
+-	head = 0;
++	memset(&line, 0, sizeof(line));
+ 	for (;;) {
+-		free(circle[head++]);
+-		if (head == count)
++		ssize_t len = getdelim(&line.text, &line.size, delimiter, fp);
++		if (len < 0)
+ 			break;
++		line.len = len;
++		if (used < count) {
++			if (used == size) {
++				size = size ? size * 2 : 64;
++				circle = xrealloc(circle, size * sizeof(circle[0]));
++			}
++			circle[used++] = line;
++			memset(&line, 0, sizeof(line));
++		} else {
++			struct held_line old = circle[head];
++			fwrite(old.text, 1, old.len, stdout);
++			circle[head] = line;
++			line = old; /* its buffer is used again */
++			if (++head == used)
++				head = 0;
++		}
+ 	}
++	free(line.text);
++	while (used)
++		free(circle[--used].text);
+ 	free(circle);
+ }
+-#else
+-/* Must never be called */
+-void print_except_N_last_bytes(FILE *fp, unsigned count);
+-void print_except_N_last_lines(FILE *fp, unsigned count);
+-#endif
+-
+-#if !ENABLE_FEATURE_FANCY_HEAD
+-# define eat_num(negative_N,p) eat_num(p)
+-#endif
+-static unsigned long
+-eat_num(bool *negative_N, const char *p)
+-{
+-#if ENABLE_FEATURE_FANCY_HEAD
+-	if (*p == '-') {
+-		*negative_N = 1;
+-		p++;
+-	}
+-#endif
+-	return xatoul_sfx(p, bkm_suffixes);
+-}
+-
+-static const char head_opts[] ALIGN1 =
+-	"n:"
+-#if ENABLE_FEATURE_FANCY_HEAD
+-	"c:qv"
+-#endif
+-	;
+ 
+ #define header_fmt_str "\n==> %s <==\n"
+ 
+ int head_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int head_main(int argc, char **argv)
+ {
+-	unsigned long count = 10;
+-#if ENABLE_FEATURE_FANCY_HEAD
++	unsigned long long count = 10;
+ 	int header_threshhold = 1;
+-	bool count_bytes = 0;
+-	bool negative_N = 0;
+-#else
+-# define header_threshhold 1
+-# define count_bytes       0
+-# define negative_N        0
+-#endif
++	int count_bytes = 0;
++	int negative_N = 0;
++	int delimiter = '\n';
+ 	FILE *fp;
+ 	const char *fmt;
+-	char *p;
++	const char *p;
+ 	int opt;
+ 	int retval = EXIT_SUCCESS;
++#if ENABLE_LONG_OPTS
++	static const struct option longopts[] ALIGN_PTR = {
++		{ "bytes"          , 1, NULL, 'c' },
++		{ "lines"          , 1, NULL, 'n' },
++		{ "quiet"          , 0, NULL, 'q' },
++		{ "silent"         , 0, NULL, 'q' },
++		{ "verbose"        , 0, NULL, 'v' },
++		{ "zero-terminated", 0, NULL, 'z' },
++		{ NULL, 0, NULL, 0 }
++	};
++#endif
+ 
+-#if ENABLE_INCLUDE_SUSv2 || ENABLE_FEATURE_FANCY_HEAD
+-	/* Allow legacy syntax of an initial numeric option without -n. */
++	/* Allow legacy syntax of an initial numeric option without -n: -5, -5c, -5q */
+ 	if (argv[1] && argv[1][0] == '-'
+ 	 && isdigit(argv[1][1])
+ 	) {
++		char *end = argv[1] + 1 + strspn(argv[1] + 1, "0123456789");
++		char *number;
++		unsigned suffix = (*end && strchr("bkm", *end)) ? 1 : 0;
++		number = xstrndup(argv[1] + 1, end + suffix - (argv[1] + 1));
++		for (end += suffix; *end; end++) {
++			switch (*end) {
++			case 'c': count_bytes = 1; break;
++			case 'l': count_bytes = 0; break;
++			case 'q': header_threshhold = INT_MAX; break;
++			case 'v': header_threshhold = -1; break;
++			case 'z': delimiter = '\0'; break;
++			default: bb_show_usage();
++			}
++		}
++		count = xgnu_size(number, 0, "number of lines");
++		argv[1] = argv[0];
+ 		--argc;
+ 		++argv;
+-		p = argv[0] + 1;
+-		goto GET_COUNT;
+ 	}
+-#endif
+ 
+-	/* No size benefit in converting this to getopt32 */
+-	while ((opt = getopt(argc, argv, head_opts)) > 0) {
++#if ENABLE_LONG_OPTS
++	while ((opt = getopt_long(argc, argv, "n:c:qvz", longopts, NULL)) > 0) {
++#else
++	while ((opt = getopt(argc, argv, "n:c:qvz")) > 0) {
++#endif
+ 		switch (opt) {
+-#if ENABLE_FEATURE_FANCY_HEAD
+ 		case 'q':
+ 			header_threshhold = INT_MAX;
+ 			break;
+ 		case 'v':
+ 			header_threshhold = -1;
+ 			break;
++		case 'z':
++			delimiter = '\0';
++			break;
+ 		case 'c':
+-			count_bytes = 1;
+-			/* fall through */
+-#endif
+ 		case 'n':
++			count_bytes = (opt == 'c');
+ 			p = optarg;
+-#if ENABLE_INCLUDE_SUSv2 || ENABLE_FEATURE_FANCY_HEAD
+- GET_COUNT:
+-#endif
+-			count = eat_num(&negative_N, p);
++			negative_N = (*p == '-');
++			if (*p == '-' || *p == '+')
++				p++;
++			count = xgnu_size(p, 0, count_bytes ? "number of bytes" : "number of lines");
+ 			break;
+ 		default:
+ 			bb_show_usage();
+@@ -228,15 +242,7 @@ int head_main(int argc, char **argv)
+ 
+ 	fmt = header_fmt_str + 1;
+ 	if (argc <= header_threshhold) {
+-#if ENABLE_FEATURE_FANCY_HEAD
+ 		header_threshhold = 0;
+-#else
+-		fmt += 11; /* "" */
+-#endif
+-	}
+-	if (negative_N) {
+-		if (count >= INT_MAX / sizeof(char*))
+-			bb_error_msg("count is too big: %lu", count);
+ 	}
+ 
+ 	do {
+@@ -247,17 +253,28 @@ int head_main(int argc, char **argv)
+ 			}
+ 			if (header_threshhold) {
+ 				printf(fmt, *argv);
++				fmt = header_fmt_str;
+ 			}
+ 			if (negative_N) {
+-				if (count_bytes) {
++				if (count_bytes)
+ 					print_except_N_last_bytes(fp, count);
+-				} else {
+-					print_except_N_last_lines(fp, count);
+-				}
++				else
++					print_except_N_last_lines(fp, count, delimiter);
+ 			} else {
+-				print_first_N(fp, count, count_bytes);
++				print_first_N(fp, count, count_bytes, delimiter);
+ 			}
+ 			die_if_ferror_stdout();
++			if (ferror(fp)) {
++				bb_simple_perror_msg(*argv);
++				retval = EXIT_FAILURE;
++			}
++			if (fp == stdin) {
++				/* "(head -n1; sort) <FILE": sort starts where we stopped, not
++				 * where our buffer did */
++				off_t at = ftello(fp);
++				if (at >= 0)
++					lseek(STDIN_FILENO, at, SEEK_SET);
++			}
+ 			if (fclose_if_not_stdin(fp)) {
+ 				bb_simple_perror_msg(*argv);
+ 				retval = EXIT_FAILURE;
+@@ -265,7 +282,6 @@ int head_main(int argc, char **argv)
+ 		} else {
+ 			retval = EXIT_FAILURE;
+ 		}
+-		fmt = header_fmt_str;
+ 	} while (*++argv);
+ 
+ 	fflush_stdout_and_exit(retval);

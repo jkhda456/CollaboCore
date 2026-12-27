@@ -1,0 +1,156 @@
+diff --git a/coreutils/cut.c b/coreutils/cut.c
+index d81f36b..3a57bcf 100644
+--- a/coreutils/cut.c
++++ b/coreutils/cut.c
+@@ -53,6 +53,10 @@
+ //usage:     "\n	-O SEP	Output field delimeter (default = -d)"
+ //usage:     )
+ //usage:     )
++//usage:     "\n	-z	Lines end with NUL"
++//usage:	IF_LONG_OPTS(
++//usage:     "\n	--complement	Output what LIST does not name"
++//usage:	)
+ //usage:     "\n	-n	Ignored"
+ //(manpage:-n with -b: don't split multibyte characters)
+ //usage:
+@@ -72,7 +76,7 @@
+ 
+ 
+ /* option vars */
+-#define OPT_STR "b:c:f:d:O:sD"IF_FEATURE_CUT_REGEX("F:")"n"
++#define OPT_STR "b:c:f:d:O:sD"IF_FEATURE_CUT_REGEX("F:")"nz"
+ #define OPT_BYTE     (1 << 0)
+ #define OPT_CHAR     (1 << 1)
+ #define OPT_FIELDS   (1 << 2)
+@@ -82,6 +86,9 @@
+ #define OPT_NOSORT   (1 << 6)
+ #define OPT_REGEX    ((1 << 7) * ENABLE_FEATURE_CUT_REGEX)
+ 
++#define OPT_ZERO     (1 << (8 + ENABLE_FEATURE_CUT_REGEX))
++#define OPT_COMPLEMENT (1 << (9 + ENABLE_FEATURE_CUT_REGEX))
++
+ #define opt_REGEX (option_mask32 & OPT_REGEX)
+ 
+ struct cut_range {
+@@ -105,13 +112,27 @@ static void cut_file(FILE *file, const char *delim, const char *odelim,
+ 	char *line;
+ 	unsigned linenum = 0;	/* keep these zero-based to be consistent */
+ 	int first_print = 1;
++	char eol = (option_mask32 & OPT_ZERO) ? '\0' : '\n';
+ 
+ 	/* go through every line in the file */
+-	while ((line = xmalloc_fgetline(file)) != NULL) {
++	while (1) {
++		size_t size = 0;
++		ssize_t len;
++		unsigned linelen, cl_pos;
++
++		/* (there may be NULs in it) */
++		line = NULL;
++		len = getdelim(&line, &size, eol, file);
++		if (len <= 0) {
++			free(line);
++			break;
++		}
++		if (line[len - 1] == eol)
++			line[--len] = '\0';
+ 
+ 		/* set up a list so we can keep track of what's been printed */
+-		unsigned linelen = strlen(line);
+-		unsigned cl_pos = 0;
++		linelen = len;
++		cl_pos = 0;
+ 
+ 		/* Cut based on chars/bytes XXX: only works when sizeof(char) == byte */
+ 		if (option_mask32 & (OPT_CHAR | OPT_BYTE)) {
+@@ -268,9 +289,9 @@ static void cut_file(FILE *file, const char *delim, const char *odelim,
+ 				{
+ 					if (first_print) {
+ 						first_print = 0;
+-						printf("%.*s", end - start, line + start);
+ 					} else
+-						printf("%s%.*s", odelim, end - start, line + start);
++						fputs_stdout(odelim);
++					fwrite(line + start, 1, end - start, stdout);
+ 				}
+ 				start = next;
+ 				//if (dcount == 0)
+@@ -278,14 +299,14 @@ static void cut_file(FILE *file, const char *delim, const char *odelim,
+ 			} /* byte loop */
+ 		}
+ 		/* if we printed anything, finish with newline */
+-		putchar('\n');
++		putchar(eol);
+  next_line:
+ 		free(line);
+ 	} /* while (got line) */
+ 
+ 	/* For -d$'\n' --output-delimiter=^, the overall output is still terminated with \n, not ^ */
+ 	if (!opt_REGEX && *delim == '\n' && !first_print)
+-		putchar('\n');
++		putchar(eol);
+ }
+ 
+ int cut_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+@@ -304,6 +325,13 @@ int cut_main(int argc UNUSED_PARAM, char **argv)
+ #if ENABLE_LONG_OPTS
+ 	static const char cut_longopts[] ALIGN1 =
+ 		"output-delimiter\0" Required_argument "O"
++		"bytes\0"            Required_argument "b"
++		"characters\0"       Required_argument "c"
++		"fields\0"           Required_argument "f"
++		"delimiter\0"        Required_argument "d"
++		"only-delimited\0"   No_argument       "s"
++		"zero-terminated\0"  No_argument       "z"
++		"complement\0"       No_argument       "\xff"
+ 		;
+ #endif
+ 
+@@ -322,6 +350,8 @@ int cut_main(int argc UNUSED_PARAM, char **argv)
+ 		);
+ 	if (!odelim)
+ 		odelim = (opt & OPT_REGEX) ? " " : delim;
++	if (delim && !(opt & OPT_REGEX) && delim[0] && delim[1])
++		bb_simple_error_msg_and_die("the delimiter must be a single character");
+ 	if (!delim)
+ 		delim = (opt & OPT_REGEX) ? "[[:space:]]+" : "\t";
+ 
+@@ -347,7 +377,7 @@ int cut_main(int argc UNUSED_PARAM, char **argv)
+ 	 * more than one range can be separated by commas
+ 	 */
+ 	/* take apart the ranges, one by one (separated with commas) */
+-	while ((ltok = strsep(&LIST, ",")) != NULL) {
++	while ((ltok = strsep(&LIST, ", ")) != NULL) {
+ 		char *ntok;
+ 		int s, e;
+ 
+@@ -404,9 +434,28 @@ int cut_main(int argc UNUSED_PARAM, char **argv)
+ 	/* now that the lists are parsed, we need to sort them to make life
+ 	 * easier on us when it comes time to print the chars / fields / lines
+ 	 */
+-	if (!(opt & OPT_NOSORT))
++	if (!(opt & OPT_NOSORT) || (opt & OPT_COMPLEMENT))
+ 		qsort(cut_list, nranges, sizeof(cut_list[0]), cmpfunc);
+ 
++	if (opt & OPT_COMPLEMENT) {
++		struct cut_range *others = xzalloc((nranges + 2) * sizeof(others[0]));
++		unsigned from = 0, i, n = 0;
++		for (i = 0; i < nranges; i++) {
++			if (cut_list[i].startpos > from) {
++				others[n].startpos = from;
++				others[n++].endpos = cut_list[i].startpos - 1;
++			}
++			if (cut_list[i].endpos >= from)
++				from = cut_list[i].endpos == INT_MAX ? INT_MAX : cut_list[i].endpos + 1;
++		}
++		if (from != INT_MAX || n == 0) {
++			others[n].startpos = from == INT_MAX ? INT_MAX - 1 : from; /* (nothing) */
++			others[n++].endpos = INT_MAX;
++		}
++		others[n].startpos = UINT_MAX;
++		cut_list = others;
++	}
++
+ #if ENABLE_FEATURE_CUT_REGEX
+ 	if (opt & OPT_REGEX) {
+ 		xregcomp(&reg, delim, REG_EXTENDED);

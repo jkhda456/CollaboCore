@@ -1,0 +1,1097 @@
+diff --git a/coreutils/cksum.c b/coreutils/cksum.c
+index 1fb6ef2..67e1749 100644
+--- a/coreutils/cksum.c
++++ b/coreutils/cksum.c
+@@ -15,16 +15,14 @@
+ //config:	default y
+ 
+ //                APPLET_NOEXEC:name   main   location        suid_type     help
+-//applet:IF_CKSUM(APPLET_NOEXEC(cksum, cksum, BB_DIR_USR_BIN, BB_SUID_DROP, cksum))
+-//applet:IF_CRC32(APPLET_NOEXEC(crc32, cksum, BB_DIR_USR_BIN, BB_SUID_DROP, cksum))
++//applet:IF_CRC32(APPLET_NOEXEC(crc32, cksum, BB_DIR_USR_BIN, BB_SUID_DROP, crc32))
+ /* bb_common_bufsiz1 usage here is safe wrt NOEXEC: not expecting it to be zeroed. */
+ 
+-//kbuild:lib-$(CONFIG_CKSUM) += cksum.o
+ //kbuild:lib-$(CONFIG_CRC32) += cksum.o
+ 
+-//usage:#define cksum_trivial_usage
++//usage:#define crc32_trivial_usage
+ //usage:       "FILE..."
+-//usage:#define cksum_full_usage "\n\n"
++//usage:#define crc32_full_usage "\n\n"
+ //usage:       "Calculate CRC32 checksum of FILEs"
+ 
+ #include "libbb.h"
+@@ -32,8 +30,13 @@
+ 
+ /* This is a NOEXEC applet. Be very careful! */
+ 
+-#define IS_CKSUM (ENABLE_CKSUM && (!ENABLE_CRC32 || applet_name[1] == 'k'))
+-#define IS_CRC32 (ENABLE_CRC32 && (!ENABLE_CKSUM || applet_name[1] == 'r'))
++/* "cksum" is in md5_sha1_sum.c now */
++#undef ENABLE_CKSUM
++#define ENABLE_CKSUM 0
++#undef IF_CKSUM
++#define IF_CKSUM(...)
++#define IS_CKSUM 0
++#define IS_CRC32 1
+ 
+ int cksum_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int cksum_main(int argc UNUSED_PARAM, char **argv)
+diff --git a/coreutils/md5_sha1_sum.c b/coreutils/md5_sha1_sum.c
+index 978d328..94dbe3f 100644
+--- a/coreutils/md5_sha1_sum.c
++++ b/coreutils/md5_sha1_sum.c
+@@ -35,327 +35,831 @@
+ //config:	help
+ //config:	Compute and check SHA3 message digest
+ //config:
+-//config:comment "Common options for md5sum, sha1sum, sha256sum, sha512sum, sha3sum"
+-//config:	depends on MD5SUM || SHA1SUM || SHA256SUM || SHA512SUM || SHA3SUM
++//config:config SHA224SUM
++//config:	bool "sha224sum"
++//config:	default y
++//config:	help
++//config:	Compute and check SHA224 message digest
++//config:
++//config:config SHA384SUM
++//config:	bool "sha384sum"
++//config:	default y
++//config:	help
++//config:	Compute and check SHA384 message digest
++//config:
++//config:config B2SUM
++//config:	bool "b2sum"
++//config:	default y
++//config:	help
++//config:	Compute and check BLAKE2b message digest
+ //config:
+ //config:config FEATURE_MD5_SHA1_SUM_CHECK
+-//config:	bool "Enable -c, -s and -w options"
++//config:	bool "Enable -c and its options"
+ //config:	default y
+-//config:	depends on MD5SUM || SHA1SUM || SHA256SUM || SHA512SUM || SHA3SUM
+ //config:	help
+-//config:	Enabling the -c options allows files to be checked
+-//config:	against pre-calculated hash values.
+-//config:	-s and -w are useful options when verifying checksums.
++//config:	Here always there.
+ 
+ //applet:IF_MD5SUM(APPLET_NOEXEC(md5sum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, md5sum))
+ //applet:IF_SHA1SUM(APPLET_NOEXEC(sha1sum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, sha1sum))
+ //applet:IF_SHA3SUM(APPLET_NOEXEC(sha3sum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, sha3sum))
++//applet:IF_SHA224SUM(APPLET_NOEXEC(sha224sum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, sha224sum))
+ //applet:IF_SHA256SUM(APPLET_NOEXEC(sha256sum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, sha256sum))
++//applet:IF_SHA384SUM(APPLET_NOEXEC(sha384sum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, sha384sum))
+ //applet:IF_SHA512SUM(APPLET_NOEXEC(sha512sum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, sha512sum))
++//applet:IF_B2SUM(APPLET_NOEXEC(b2sum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, b2sum))
++//applet:IF_CKSUM(APPLET_NOEXEC(cksum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, cksum))
+ 
+ //kbuild:lib-$(CONFIG_MD5SUM)    += md5_sha1_sum.o
+ //kbuild:lib-$(CONFIG_SHA1SUM)   += md5_sha1_sum.o
++//kbuild:lib-$(CONFIG_SHA224SUM) += md5_sha1_sum.o
+ //kbuild:lib-$(CONFIG_SHA256SUM) += md5_sha1_sum.o
++//kbuild:lib-$(CONFIG_SHA384SUM) += md5_sha1_sum.o
+ //kbuild:lib-$(CONFIG_SHA512SUM) += md5_sha1_sum.o
+ //kbuild:lib-$(CONFIG_SHA3SUM)   += md5_sha1_sum.o
++//kbuild:lib-$(CONFIG_B2SUM)     += md5_sha1_sum.o
++//kbuild:lib-$(CONFIG_CKSUM)     += md5_sha1_sum.o
+ 
+ //usage:#define md5sum_trivial_usage
+-//usage:	IF_FEATURE_MD5_SHA1_SUM_CHECK("[-c[sw]] ")"[FILE]..."
++//usage:       "[-bz] [--tag] [FILE]... | -c [-w] [--quiet|--status] [--strict] [FILE]..."
+ //usage:#define md5sum_full_usage "\n\n"
+-//usage:       "Print" IF_FEATURE_MD5_SHA1_SUM_CHECK(" or check") " MD5 checksums"
+-//usage:	IF_FEATURE_MD5_SHA1_SUM_CHECK( "\n"
+-//usage:     "\n	-c	Check sums against list in FILEs"
+-//usage:     "\n	-s	Don't output anything, status code shows success"
+-//usage:     "\n	-w	Warn about improperly formatted checksum lines"
+-//usage:	)
+-//usage:
+-//usage:#define md5sum_example_usage
+-//usage:       "$ md5sum < busybox\n"
+-//usage:       "6fd11e98b98a58f64ff3398d7b324003\n"
+-//usage:       "$ md5sum busybox\n"
+-//usage:       "6fd11e98b98a58f64ff3398d7b324003  busybox\n"
+-//usage:       "$ md5sum -c -\n"
+-//usage:       "6fd11e98b98a58f64ff3398d7b324003  busybox\n"
+-//usage:       "busybox: OK\n"
+-//usage:       "^D\n"
++//usage:       "Print or check MD5 checksums\n"
++//usage:     "\n	-c	Check the sums listed in FILEs"
++//usage:     "\n	--quiet	With -c: don't print OK"
++//usage:     "\n	-s, --status	With -c: print nothing, the exit status tells"
++//usage:     "\n	--ignore-missing	With -c: skip files that are not there"
++//usage:     "\n	--strict	With -c: fail if a line is malformed (-w: warn about each)"
++//usage:     "\n	--tag	Print BSD style lines"
++//usage:     "\n	-z	End lines with NUL"
+ //usage:
+ //usage:#define sha1sum_trivial_usage
+-//usage:	IF_FEATURE_MD5_SHA1_SUM_CHECK("[-c[sw]] ")"[FILE]..."
++//usage:       "[-bz] [--tag] [FILE]... | -c [-w] [--quiet|--status] [--strict] [FILE]..."
+ //usage:#define sha1sum_full_usage "\n\n"
+-//usage:       "Print" IF_FEATURE_MD5_SHA1_SUM_CHECK(" or check") " SHA1 checksums"
+-//usage:	IF_FEATURE_MD5_SHA1_SUM_CHECK( "\n"
+-//usage:     "\n	-c	Check sums against list in FILEs"
+-//usage:     "\n	-s	Don't output anything, status code shows success"
+-//usage:     "\n	-w	Warn about improperly formatted checksum lines"
+-//usage:	)
++//usage:       "Print or check SHA1 checksums\n"
++//usage:     "\n	-c	Check the sums listed in FILEs"
++//usage:     "\n	--quiet	With -c: don't print OK"
++//usage:     "\n	-s, --status	With -c: print nothing, the exit status tells"
++//usage:     "\n	--ignore-missing	With -c: skip files that are not there"
++//usage:     "\n	--strict	With -c: fail if a line is malformed (-w: warn about each)"
++//usage:     "\n	--tag	Print BSD style lines"
++//usage:     "\n	-z	End lines with NUL"
++//usage:
++//usage:#define sha224sum_trivial_usage
++//usage:       "[-bz] [--tag] [FILE]... | -c [-w] [--quiet|--status] [--strict] [FILE]..."
++//usage:#define sha224sum_full_usage "\n\n"
++//usage:       "Print or check SHA224 checksums\n"
++//usage:     "\n	-c	Check the sums listed in FILEs"
++//usage:     "\n	--quiet	With -c: don't print OK"
++//usage:     "\n	-s, --status	With -c: print nothing, the exit status tells"
++//usage:     "\n	--ignore-missing	With -c: skip files that are not there"
++//usage:     "\n	--strict	With -c: fail if a line is malformed (-w: warn about each)"
++//usage:     "\n	--tag	Print BSD style lines"
++//usage:     "\n	-z	End lines with NUL"
+ //usage:
+ //usage:#define sha256sum_trivial_usage
+-//usage:	IF_FEATURE_MD5_SHA1_SUM_CHECK("[-c[sw]] ")"[FILE]..."
++//usage:       "[-bz] [--tag] [FILE]... | -c [-w] [--quiet|--status] [--strict] [FILE]..."
+ //usage:#define sha256sum_full_usage "\n\n"
+-//usage:       "Print" IF_FEATURE_MD5_SHA1_SUM_CHECK(" or check") " SHA256 checksums"
+-//usage:	IF_FEATURE_MD5_SHA1_SUM_CHECK( "\n"
+-//usage:     "\n	-c	Check sums against list in FILEs"
+-//usage:     "\n	-s	Don't output anything, status code shows success"
+-//usage:     "\n	-w	Warn about improperly formatted checksum lines"
+-//usage:	)
++//usage:       "Print or check SHA256 checksums\n"
++//usage:     "\n	-c	Check the sums listed in FILEs"
++//usage:     "\n	--quiet	With -c: don't print OK"
++//usage:     "\n	-s, --status	With -c: print nothing, the exit status tells"
++//usage:     "\n	--ignore-missing	With -c: skip files that are not there"
++//usage:     "\n	--strict	With -c: fail if a line is malformed (-w: warn about each)"
++//usage:     "\n	--tag	Print BSD style lines"
++//usage:     "\n	-z	End lines with NUL"
++//usage:
++//usage:#define sha384sum_trivial_usage
++//usage:       "[-bz] [--tag] [FILE]... | -c [-w] [--quiet|--status] [--strict] [FILE]..."
++//usage:#define sha384sum_full_usage "\n\n"
++//usage:       "Print or check SHA384 checksums\n"
++//usage:     "\n	-c	Check the sums listed in FILEs"
++//usage:     "\n	--quiet	With -c: don't print OK"
++//usage:     "\n	-s, --status	With -c: print nothing, the exit status tells"
++//usage:     "\n	--ignore-missing	With -c: skip files that are not there"
++//usage:     "\n	--strict	With -c: fail if a line is malformed (-w: warn about each)"
++//usage:     "\n	--tag	Print BSD style lines"
++//usage:     "\n	-z	End lines with NUL"
+ //usage:
+ //usage:#define sha512sum_trivial_usage
+-//usage:	IF_FEATURE_MD5_SHA1_SUM_CHECK("[-c[sw]] ")"[FILE]..."
++//usage:       "[-bz] [--tag] [FILE]... | -c [-w] [--quiet|--status] [--strict] [FILE]..."
+ //usage:#define sha512sum_full_usage "\n\n"
+-//usage:       "Print" IF_FEATURE_MD5_SHA1_SUM_CHECK(" or check") " SHA512 checksums"
+-//usage:	IF_FEATURE_MD5_SHA1_SUM_CHECK( "\n"
+-//usage:     "\n	-c	Check sums against list in FILEs"
+-//usage:     "\n	-s	Don't output anything, status code shows success"
+-//usage:     "\n	-w	Warn about improperly formatted checksum lines"
+-//usage:	)
++//usage:       "Print or check SHA512 checksums\n"
++//usage:     "\n	-c	Check the sums listed in FILEs"
++//usage:     "\n	--quiet	With -c: don't print OK"
++//usage:     "\n	-s, --status	With -c: print nothing, the exit status tells"
++//usage:     "\n	--ignore-missing	With -c: skip files that are not there"
++//usage:     "\n	--strict	With -c: fail if a line is malformed (-w: warn about each)"
++//usage:     "\n	--tag	Print BSD style lines"
++//usage:     "\n	-z	End lines with NUL"
+ //usage:
+ //usage:#define sha3sum_trivial_usage
+-//usage:	IF_FEATURE_MD5_SHA1_SUM_CHECK("[-c[sw]] ")"[-a BITS] [FILE]..."
++//usage:       "[-a BITS] [-bz] [--tag] [FILE]... | -c [-w] [--quiet|--status] [--strict] [FILE]..."
+ //usage:#define sha3sum_full_usage "\n\n"
+-//usage:       "Print" IF_FEATURE_MD5_SHA1_SUM_CHECK(" or check") " SHA3 checksums"
+-//usage:	IF_FEATURE_MD5_SHA1_SUM_CHECK( "\n"
+-//usage:     "\n	-c	Check sums against list in FILEs"
+-//usage:     "\n	-s	Don't output anything, status code shows success"
+-//usage:     "\n	-w	Warn about improperly formatted checksum lines"
+-//usage:	)
++//usage:       "Print or check SHA3 checksums\n"
++//usage:     "\n	-c	Check the sums listed in FILEs"
++//usage:     "\n	--quiet	With -c: don't print OK"
++//usage:     "\n	-s, --status	With -c: print nothing, the exit status tells"
++//usage:     "\n	--ignore-missing	With -c: skip files that are not there"
++//usage:     "\n	--strict	With -c: fail if a line is malformed (-w: warn about each)"
++//usage:     "\n	--tag	Print BSD style lines"
++//usage:     "\n	-z	End lines with NUL"
+ //usage:     "\n	-a BITS	224 (default), 256, 384, 512"
+-
+-//FIXME: GNU coreutils 8.25 has no -s option, it has only these two long opts:
+-// --quiet   don't print OK for each successfully verified file
+-// --status  don't output anything, status code shows success
++//usage:
++//usage:#define b2sum_trivial_usage
++//usage:       "[-l BITS] [-bz] [--tag] [FILE]... | -c [-w] [--quiet|--status] [--strict] [FILE]..."
++//usage:#define b2sum_full_usage "\n\n"
++//usage:       "Print or check BLAKE2b checksums\n"
++//usage:     "\n	-c	Check the sums listed in FILEs"
++//usage:     "\n	--quiet	With -c: don't print OK"
++//usage:     "\n	-s, --status	With -c: print nothing, the exit status tells"
++//usage:     "\n	--ignore-missing	With -c: skip files that are not there"
++//usage:     "\n	--strict	With -c: fail if a line is malformed (-w: warn about each)"
++//usage:     "\n	--tag	Print BSD style lines"
++//usage:     "\n	-z	End lines with NUL"
++//usage:     "\n	-l BITS	Length of the sum (default 512)"
++//usage:
++//usage:#define cksum_trivial_usage
++//usage:       "[-a ALGORITHM] [-l BITS] [--untagged|--raw|--base64] [-z] [FILE]... | -c [FILE]..."
++//usage:#define cksum_full_usage "\n\n"
++//usage:       "Print or check checksums of FILEs\n"
++//usage:     "\n	-a ALG	crc (default), crc32b, bsd, sysv, md5, sha1, sha224, sha256, sha384,"
++//usage:     "\n		sha512, sha2, sha3 (these two with -l BITS), blake2b"
++//usage:     "\n	-c	Check the sums listed in FILEs"
++//usage:     "\n	--untagged	Print 'SUM  FILE' lines"
++//usage:     "\n	--raw	Print the sum as bytes (--base64: in base64)"
+ 
+ #include "libbb.h"
++#include "gnu_size.h"
+ 
+ /* This is a NOEXEC applet. Be very careful! */
+ 
+-enum {
+-	/* 4th letter of applet_name is... */
+-	HASH_MD5 = 's', /* "md5>s<um" */
+-	HASH_SHA1 = '1',
+-	HASH_SHA256 = '2',
+-	HASH_SHA3 = '3',
+-	HASH_SHA512 = '5',
++/* ---- BLAKE2b (RFC 7693) */
++
++typedef struct blake2b_ctx_t {
++	uint64_t h[8];
++	uint64_t total;
++	uint8_t buf[128];
++	unsigned used;
++	unsigned hash_len;
++} blake2b_ctx_t;
++
++static const uint64_t blake2b_iv[8] = {
++	0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
++	0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
++};
++static const uint8_t blake2b_sigma[10][16] = {
++	{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
++	{ 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
++	{ 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4 },
++	{ 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8 },
++	{ 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13 },
++	{ 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9 },
++	{ 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11 },
++	{ 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10 },
++	{ 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5 },
++	{ 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0 },
+ };
+ 
+-#define FLAG_SILENT  1
+-#define FLAG_CHECK   2
+-#define FLAG_WARN    4
++static ALWAYS_INLINE uint64_t rotr64(uint64_t x, unsigned n)
++{
++	return (x >> n) | (x << (64 - n));
++}
++
++static void blake2b_block(blake2b_ctx_t *ctx, int last)
++{
++	uint64_t v[16], m[16];
++	int i;
++
++	for (i = 0; i < 16; i++) {
++		move_from_unaligned64(m[i], ctx->buf + i * 8);
++		m[i] = SWAP_LE64(m[i]);
++	}
++	for (i = 0; i < 8; i++) {
++		v[i] = ctx->h[i];
++		v[i + 8] = blake2b_iv[i];
++	}
++	v[12] ^= ctx->total;
++	if (last)
++		v[14] = ~v[14];
++	for (i = 0; i < 12; i++) {
++		const uint8_t *s = blake2b_sigma[i % 10];
++#define MIX(a, b, c, d, x, y) do { \
++	v[a] += v[b] + m[x]; v[d] = rotr64(v[d] ^ v[a], 32); \
++	v[c] += v[d];        v[b] = rotr64(v[b] ^ v[c], 24); \
++	v[a] += v[b] + m[y]; v[d] = rotr64(v[d] ^ v[a], 16); \
++	v[c] += v[d];        v[b] = rotr64(v[b] ^ v[c], 63); \
++} while (0)
++		MIX(0, 4,  8, 12, s[0], s[1]);
++		MIX(1, 5,  9, 13, s[2], s[3]);
++		MIX(2, 6, 10, 14, s[4], s[5]);
++		MIX(3, 7, 11, 15, s[6], s[7]);
++		MIX(0, 5, 10, 15, s[8], s[9]);
++		MIX(1, 6, 11, 12, s[10], s[11]);
++		MIX(2, 7,  8, 13, s[12], s[13]);
++		MIX(3, 4,  9, 14, s[14], s[15]);
++#undef MIX
++	}
++	for (i = 0; i < 8; i++)
++		ctx->h[i] ^= v[i] ^ v[i + 8];
++}
+ 
+-/* This might be useful elsewhere */
+-static unsigned char *hash_bin_to_hex(unsigned char *hash_value,
+-				unsigned hash_length)
++static void blake2b_begin(blake2b_ctx_t *ctx, unsigned hash_len)
+ {
+-	/* xzalloc zero-terminates */
+-	char *hex_value = xzalloc((hash_length * 2) + 1);
+-	bin2hex(hex_value, (char*)hash_value, hash_length);
+-	return (unsigned char *)hex_value;
++	memset(ctx, 0, sizeof(*ctx));
++	memcpy(ctx->h, blake2b_iv, sizeof(ctx->h));
++	ctx->h[0] ^= 0x01010000 ^ hash_len;
++	ctx->hash_len = hash_len;
+ }
+ 
++static void FAST_FUNC blake2b_hash(void *vctx, const void *data, size_t len)
++{
++	blake2b_ctx_t *ctx = vctx;
++	const uint8_t *p = data;
++
++	while (len) {
++		size_t n;
++		if (ctx->used == 128) { /* and more comes: it is not the last one */
++			ctx->total += 128;
++			blake2b_block(ctx, 0);
++			ctx->used = 0;
++		}
++		n = MIN(len, 128 - ctx->used);
++		memcpy(ctx->buf + ctx->used, p, n);
++		ctx->used += n;
++		p += n;
++		len -= n;
++	}
++}
++
++static unsigned FAST_FUNC blake2b_end(void *vctx, void *out)
++{
++	blake2b_ctx_t *ctx = vctx;
++	int i;
++
++	ctx->total += ctx->used;
++	memset(ctx->buf + ctx->used, 0, 128 - ctx->used);
++	blake2b_block(ctx, 1);
++	for (i = 0; i < 8; i++)
++		ctx->h[i] = SWAP_LE64(ctx->h[i]);
++	memcpy(out, ctx->h, ctx->hash_len);
++	return ctx->hash_len;
++}
++
++/* ---- The algorithms */
++
++enum {
++	ALG_MD5, ALG_SHA1, ALG_SHA224, ALG_SHA256, ALG_SHA384, ALG_SHA512, ALG_SHA3, ALG_BLAKE2B,
++	ALG_SHA2, /* sha224 to sha512, by the length */
++	ALG_CRC, ALG_CRC32B, ALG_BSD, ALG_SYSV,
++};
++static const char alg_names[] ALIGN1 =
++	"md5\0" "sha1\0" "sha224\0" "sha256\0" "sha384\0" "sha512\0" "sha3\0" "blake2b\0"
++	"sha2\0" "crc\0" "crc32b\0" "bsd\0" "sysv\0";
++static const char applet_names[] ALIGN1 =
++	"md5sum\0" "sha1sum\0" "sha224sum\0" "sha256sum\0" "sha384sum\0" "sha512sum\0" "sha3sum\0" "b2sum\0";
++static const char tag_names[] ALIGN1 =
++	"MD5\0" "SHA1\0" "SHA224\0" "SHA256\0" "SHA384\0" "SHA512\0" "SHA3\0" "BLAKE2b\0";
++static const uint8_t alg_bytes[] ALIGN1 = { 16, 20, 28, 32, 48, 64, 28, 64 };
++
+ #define BUFSZ (CONFIG_FEATURE_COPYBUF_KB < 4 ? 4096 : CONFIG_FEATURE_COPYBUF_KB * 1024)
+ 
+-#if !ENABLE_SHA3SUM
+-# define hash_file(b,f,w) hash_file(b,f)
+-#endif
+-static uint8_t *hash_file(unsigned char *in_buf, const char *filename, unsigned sha3_width)
++struct globals {
++	unsigned opts;
++	int alg;        /* -1: cksum -c without -a, any */
++	unsigned bytes; /* of the hash */
++	char *in_buf;
++	unsigned char hash[128];
++	uint32_t crc;   /* crc, crc32b, bsd, sysv */
++	off_t size;
++	exitcode_t exit_code;
++};
++#define G (*ptr_to_globals)
++
++enum {
++	OPT_check    = 1 << 0,
++	OPT_warn     = 1 << 1,
++	OPT_binary   = 1 << 2,
++	OPT_text     = 1 << 3,
++	OPT_zero     = 1 << 4,
++	OPT_status   = 1 << 5,
++	OPT_a        = 1 << 6,
++	OPT_length   = 1 << 7,
++	OPT_quiet    = 1 << 8,
++	OPT_strict   = 1 << 9,
++	OPT_ignore   = 1 << 10,
++	OPT_tag      = 1 << 11,
++	OPT_untagged = 1 << 12,
++	OPT_raw      = 1 << 13,
++	OPT_base64   = 1 << 14,
++	OPT_debug    = 1 << 15,
++};
++
++static void crc_file(int fd)
+ {
+-	int src_fd, hash_len, count;
++	uint32_t *table;
++	uint32_t crc = G.alg == ALG_CRC32B ? 0xffffffff : 0;
++	int n;
++
++	G.size = 0;
++	table = (G.alg == ALG_CRC || G.alg == ALG_CRC32B) ? crc32_filltable(NULL, G.alg == ALG_CRC) : NULL;
++	while ((n = safe_read(fd, G.in_buf, BUFSZ)) > 0) {
++		unsigned char *p = (unsigned char *)G.in_buf, *end = p + n;
++		G.size += n;
++		switch (G.alg) {
++		case ALG_CRC:
++			crc = crc32_block_endian1(crc, p, n, table);
++			break;
++		case ALG_CRC32B:
++			crc = crc32_block_endian0(crc, p, n, table);
++			break;
++		case ALG_BSD:
++			while (p < end) {
++				crc = (crc >> 1) + ((crc & 1) << 15);
++				crc = (crc + *p++) & 0xffff;
++			}
++			break;
++		case ALG_SYSV:
++			while (p < end)
++				crc += *p++;
++			break;
++		}
++	}
++	if (n < 0)
++		return;
++	if (G.alg == ALG_CRC) {
++		uoff_t t;
++		n = 0;
++		for (t = G.size; t; t >>= 8)
++			G.in_buf[n++] = (uint8_t)t;
++		crc = ~crc32_block_endian1(crc, G.in_buf, n, table);
++	} else if (G.alg == ALG_CRC32B) {
++		crc = ~crc;
++	} else if (G.alg == ALG_SYSV) {
++		crc = (crc & 0xffff) + (crc >> 16);
++		crc = (crc & 0xffff) + (crc >> 16);
++	}
++	free(table);
++	G.crc = crc;
++}
++
++/* The checksum of a file into G: 1, or 0 (after a message) */
++static int hash_file(const char *filename)
++{
++	static const uint32_t sha224_iv[8] = {
++		0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4
++	};
++	static const uint64_t sha384_iv[8] = {
++		0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
++		0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL
++	};
+ 	union _ctx_ {
+ 		sha3_ctx_t sha3;
+ 		sha512_ctx_t sha512;
+ 		sha256_ctx_t sha256;
+ 		sha1_ctx_t sha1;
+ 		md5_ctx_t md5;
++		blake2b_ctx_t blake2b;
+ 	} context;
+-	uint8_t *hash_value;
+-	void FAST_FUNC (*update)(void*, const void*, size_t);
+-	unsigned FAST_FUNC (*final)(void*, void*);
+-	char hash_algo;
++	void FAST_FUNC (*update)(void*, const void*, size_t) = NULL;
++	unsigned FAST_FUNC (*final)(void*, void*) = NULL;
++	int fd, count;
+ 
+-	src_fd = open_or_warn_stdin(filename);
+-	if (src_fd < 0) {
+-		return NULL;
++	if ((G.opts & OPT_check) && (G.opts & OPT_ignore)
++	 && NOT_LONE_DASH(filename) && access(filename, F_OK) != 0 && errno == ENOENT
++	) {
++		return -1;
+ 	}
++	fd = open_or_warn_stdin(filename);
++	if (fd < 0)
++		return 0;
+ 
+-	hash_algo = applet_name[3];
+-
+-	/* figure specific hash algorithms */
+-	if (ENABLE_MD5SUM && hash_algo == HASH_MD5) {
++	switch (G.alg) {
++	case ALG_MD5:
+ 		md5_begin(&context.md5);
+ 		update = (void*)md5_hash;
+ 		final = (void*)md5_end;
+-		hash_len = 16;
+-	}
+-	else if (ENABLE_SHA1SUM && hash_algo == HASH_SHA1) {
++		break;
++	case ALG_SHA1:
+ 		sha1_begin(&context.sha1);
+ 		update = (void*)sha1_hash;
+ 		final = (void*)sha1_end;
+-		hash_len = 20;
+-	}
+-	else if (ENABLE_SHA256SUM && hash_algo == HASH_SHA256) {
++		break;
++	case ALG_SHA224:
++	case ALG_SHA256:
+ 		sha256_begin(&context.sha256);
++		if (G.alg == ALG_SHA224)
++			memcpy(context.sha256.hash, sha224_iv, sizeof(sha224_iv));
+ 		update = (void*)sha256_hash;
+ 		final = (void*)sha256_end;
+-		hash_len = 32;
+-	}
+-	else if (ENABLE_SHA512SUM && hash_algo == HASH_SHA512) {
++		break;
++	case ALG_SHA384:
++	case ALG_SHA512:
+ 		sha512_begin(&context.sha512);
++		if (G.alg == ALG_SHA384)
++			memcpy(context.sha512.hash, sha384_iv, sizeof(sha384_iv));
+ 		update = (void*)sha512_hash;
+ 		final = (void*)sha512_end;
+-		hash_len = 64;
+-	}
+-#if ENABLE_SHA3SUM
+-	else if (ENABLE_SHA3SUM && hash_algo == HASH_SHA3) {
++		break;
++	case ALG_SHA3:
+ 		sha3_begin(&context.sha3);
++		context.sha3.input_block_bytes = 1600/8 - G.bytes * 2;
+ 		update = (void*)sha3_hash;
+ 		final = (void*)sha3_end;
+-		/*
+-		 * Should support 224, 256, 384, 512.
+-		 * We allow any value which does not blow the algorithm up.
+-		 */
+-		if (sha3_width >= 1600/2 /* input block can't be <= 0 */
+-		 || sha3_width == 0      /* hash len can't be 0 */
+-		 || (sha3_width & 0x1f)  /* should be multiple of 32 */
+-		/* (because input uses up to 8 byte wide word XORs. 32/4=8) */
+-		) {
+-			bb_error_msg_and_die("bad -a%u", sha3_width);
++		break;
++	case ALG_BLAKE2B:
++		blake2b_begin(&context.blake2b, G.bytes);
++		update = blake2b_hash;
++		final = blake2b_end;
++		break;
++	}
++	errno = 0;
++	if (!update) {
++		crc_file(fd);
++		count = errno ? -1 : 0;
++	} else {
++		while ((count = safe_read(fd, G.in_buf, BUFSZ)) > 0)
++			update(&context, G.in_buf, count);
++		if (count == 0) {
++			final(&context, G.in_buf);
++			memcpy(G.hash, G.in_buf, G.bytes);
+ 		}
+-		sha3_width /= 4;
+-		context.sha3.input_block_bytes = 1600/8 - sha3_width;
+-		hash_len = sha3_width/2;
+ 	}
+-#endif
+-	else {
+-		xfunc_die(); /* can't reach this */
++	if (count < 0)
++		bb_perror_msg("can't read '%s'", filename);
++	if (fd != STDIN_FILENO)
++		close(fd);
++	return count == 0;
++}
++
++/* A name with a newline or a backslash in it: "\\n", "\\\\", and a "\" before the line */
++static void print_escaped(const char *name, int escape)
++{
++	for (; *name; name++) {
++		if (escape && (*name == '\\' || *name == '\n' || *name == '\r')) {
++			putchar('\\');
++			putchar(*name == '\n' ? 'n' : *name == '\r' ? 'r' : '\\');
++		} else {
++			putchar(*name);
++		}
+ 	}
++}
+ 
+-	{
+-		while ((count = safe_read(src_fd, in_buf, BUFSZ)) > 0) {
+-			update(&context, in_buf, count);
++static int needs_escape(const char *name)
++{
++	return !(G.opts & OPT_zero) && strpbrk(name, "\\\n\r") != NULL;
++}
++
++static void print_hash(void)
++{
++	if (G.opts & OPT_base64) {
++		char buf[(128 + 2) / 3 * 4 + 1];
++		bb_uuencode(buf, G.hash, G.bytes, bb_uuenc_tbl_base64);
++		fputs_stdout(buf);
++	} else {
++		char buf[128 * 2 + 1];
++		*bin2hex(buf, (char*)G.hash, G.bytes) = '\0';
++		fputs_stdout(buf);
++	}
++}
++
++static void print_sum(const char *name, int name_given)
++{
++	char end = (G.opts & OPT_zero) ? '\0' : '\n';
++	int escape;
++
++	if (G.opts & OPT_raw) {
++		if (G.alg >= ALG_CRC) {
++			uint32_t v = htonl(G.crc);
++			if (G.alg >= ALG_BSD)
++				fwrite((char*)&v + 2, 1, 2, stdout);
++			else
++				fwrite(&v, 1, 4, stdout);
++		} else {
++			fwrite(G.hash, 1, G.bytes, stdout);
++		}
++		return;
++	}
++	if (G.alg >= ALG_CRC) {
++		if (G.alg == ALG_BSD)
++			printf("%05u %5"OFF_FMT"u", (unsigned)G.crc, (G.size + 1023) / 1024);
++		else if (G.alg == ALG_SYSV)
++			printf("%u %"OFF_FMT"u", (unsigned)G.crc, (G.size + 511) / 512);
++		else
++			printf("%u %"OFF_FMT"u", (unsigned)G.crc, G.size);
++				if (name_given)
++			printf(" %s", name);
++		putchar(end);
++		return;
++	}
++	escape = needs_escape(name);
++	if (escape)
++		putchar('\\');
++	if (G.opts & OPT_tag) {
++		fputs_stdout(nth_string(tag_names, G.alg));
++		if (G.alg == ALG_SHA3 || (G.alg == ALG_BLAKE2B && G.bytes != 64))
++			printf("-%u", G.bytes * 8);
++		fputs_stdout(" (");
++		print_escaped(name, escape);
++		fputs_stdout(") = ");
++		print_hash();
++	} else {
++		print_hash();
++		fputs_stdout((G.opts & OPT_binary) ? " *" : "  ");
++		print_escaped(name, escape);
++	}
++	putchar(end);
++}
++
++/* ---- -c */
++
++static int hash_from_text(const char *text, unsigned len, unsigned char *hash, unsigned bytes)
++{
++	if (len == bytes * 2) {
++		char hex[128 * 2 + 1];
++		memcpy(hex, text, len);
++		hex[len] = '\0';
++		if (hex2bin((char*)hash, hex, bytes) != NULL && strspn(hex, "0123456789abcdefABCDEF") == len)
++			return 1;
++	}
++	if (len == (bytes + 2) / 3 * 4) { /* base64 */
++		char buf[(128 + 2) / 3 * 4 + 1];
++		const char *src = buf;
++		memcpy(buf, text, len);
++		buf[len] = '\0';
++		if (decode_base64(buf, &src) - buf == (int)bytes) {
++			memcpy(hash, buf, bytes);
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/* The algorithm of a tag "NAME" or "NAME-BITS"; sets G.alg and G.bytes */
++static int set_tag(const char *tag, unsigned len)
++{
++	char name[16], *dash;
++	int alg;
++	unsigned bits = 0;
++
++	if (len >= sizeof(name))
++		return 0;
++	memcpy(name, tag, len);
++	name[len] = '\0';
++	dash = strchr(name, '-');
++	if (dash) {
++		*dash = '\0';
++		bits = bb_strtou(dash + 1, NULL, 10);
++		if (errno || !bits || bits > 512 || bits % 8)
++			return 0;
++	}
++	alg = index_in_strings(tag_names, name);
++	if (alg < 0 || (bits && alg != ALG_SHA3 && alg != ALG_BLAKE2B))
++		return 0;
++	if (G.alg >= 0 && alg != G.alg)
++		return 0;
++	G.alg = alg;
++	G.bytes = bits ? bits / 8 : alg_bytes[alg];
++	return 1;
++}
++
++/* A line of -c: its file name (or NULL), G.alg and G.bytes for it, WANTED its hash */
++static char *parse_line(char *line, unsigned char *wanted)
++{
++	char *name, *p;
++	unsigned len;
++	int escaped = 0;
++
++	while (*line == ' ' || *line == '\t')
++		line++;
++	if (*line == '\\') {
++		escaped = 1;
++		line++;
++	}
++	p = strstr(line, " (");
++	name = p ? strstr(p, ") = ") : NULL;
++	if (name && strcspn(line, " ") == (unsigned)(p - line) && set_tag(line, p - line)) {
++		char *next;
++		while ((next = strstr(name + 1, ") = ")) != NULL)
++			name = next;
++		if (!hash_from_text(name + 4, strlen(name + 4), wanted, G.bytes))
++			return NULL;
++		*name = '\0';
++		name = p + 2;
++	} else {
++		if (G.alg < 0)
++			return NULL;
++		len = strcspn(line, " \t");
++		if (!line[len])
++			return NULL;
++		if (G.alg == ALG_BLAKE2B && !(G.opts & OPT_length)) {
++			if (len < 2 || len > 128 || len % 2)
++				return NULL;
++			G.bytes = len / 2;
+ 		}
+-		hash_value = NULL;
+-		if (count < 0)
+-			bb_perror_msg("can't read '%s'", filename);
+-		else /* count == 0 */ {
+-			final(&context, in_buf);
+-			hash_value = hash_bin_to_hex(in_buf, hash_len);
++		if (!hash_from_text(line, len, wanted, G.bytes))
++			return NULL;
++		name = line + len + 1;
++		/* "HASH FILE" with one space is good too */
++		if (*name == ' ' || *name == '*')
++			name++;
++	}
++	if (!*name)
++		return NULL;
++	if (escaped) {
++		char *from = name, *to = name;
++		while (*from) {
++			if (*from == '\\') {
++				from++;
++				if (*from == 'n')
++					*to++ = '\n';
++				else if (*from == 'r')
++					*to++ = '\r';
++				else if (*from == '\\')
++					*to++ = '\\';
++				else
++					return NULL;
++				from++;
++			} else {
++				*to++ = *from++;
++			}
+ 		}
++		*to = '\0';
+ 	}
++	return name;
++}
++
++static void warn_count(unsigned n, const char *one, const char *many)
++{
++	if (n)
++		bb_error_msg("WARNING: %u %s", n, n == 1 ? one : many);
++}
++
++static void check_list(const char *list)
++{
++	FILE *stream = fopen_or_warn_stdin(list);
++	int alg = G.alg;
++	unsigned bytes = G.bytes;
++	unsigned good = 0, malformed = 0, unread = 0, wrong = 0, verified = 0, line_no = 0;
++	char *line;
+ 
+-	if (src_fd != STDIN_FILENO) {
+-		close(src_fd);
++	if (!stream) {
++		G.exit_code = EXIT_FAILURE;
++		return;
+ 	}
++	if (stream == stdin)
++		list = bb_msg_standard_input;
++	while ((line = ((G.opts & OPT_zero) ? xmalloc_fgetline_str(stream, "\0") : xmalloc_fgetline(stream))) != NULL) {
++		unsigned char wanted[128];
++		char *name;
++		int hashed;
++		size_t len = strlen(line);
+ 
+-	return hash_value;
++		if (len && line[len - 1] == '\r')
++			line[len - 1] = '\0';
++		line_no++;
++		if (line[0] == '#')
++			goto next;
++		G.alg = alg;
++		G.bytes = bytes;
++		name = parse_line(line, wanted);
++		if (!name) {
++			malformed++;
++			if (G.opts & OPT_warn)
++				bb_error_msg("%s: %u: improperly formatted checksum line", list, line_no);
++			goto next;
++		}
++		good++;
++		hashed = hash_file(name);
++		if (hashed < 0)
++			goto next; /* --ignore-missing */
++		if (hashed == 0) {
++			unread++;
++		} else if (memcmp(G.hash, wanted, G.bytes) != 0) {
++			wrong++;
++		} else {
++			verified++;
++		}
++		if (!(G.opts & OPT_status) && !(hashed && (G.opts & OPT_quiet) && memcmp(G.hash, wanted, G.bytes) == 0)) {
++			int escape = needs_escape(name);
++			if (escape)
++				putchar('\\');
++			print_escaped(name, escape);
++			puts(!hashed ? ": FAILED open or read" : memcmp(G.hash, wanted, G.bytes) != 0 ? ": FAILED" : ": OK");
++		}
++ next:
++		free(line);
++	}
++	G.alg = alg;
++	G.bytes = bytes;
++	fflush_all();
++	if (!good) {
++		bb_error_msg("%s: no properly formatted checksum lines found", list);
++	} else if (!(G.opts & OPT_status)) {
++		warn_count(malformed, "line is improperly formatted", "lines are improperly formatted");
++		warn_count(unread, "listed file could not be read", "listed files could not be read");
++		warn_count(wrong, "computed checksum did NOT match", "computed checksums did NOT match");
++		if ((G.opts & OPT_ignore) && !verified)
++			bb_error_msg("%s: no file was verified", list);
++	}
++	if (!good || unread || wrong || (malformed && (G.opts & OPT_strict)) || !verified)
++		G.exit_code = EXIT_FAILURE;
++	fclose_if_not_stdin(stream);
+ }
+ 
+ int md5_sha1_sum_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ int md5_sha1_sum_main(int argc UNUSED_PARAM, char **argv)
+ {
+-	unsigned char *in_buf;
+-	int return_value = EXIT_SUCCESS;
+-	unsigned flags;
+-#if ENABLE_SHA3SUM
+-	unsigned sha3_width = 224;
++	char *str_a = NULL, *str_l = NULL;
++	int is_cksum = applet_name[0] == 'c';
++	int name_given;
++#if ENABLE_LONG_OPTS
++	static const char longopts[] ALIGN1 =
++		"check\0"          No_argument       "c"
++		"warn\0"           No_argument       "w"
++		"binary\0"         No_argument       "b"
++		"text\0"           No_argument       "t"
++		"zero\0"           No_argument       "z"
++		"status\0"         No_argument       "s"
++		"algorithm\0"      Required_argument "a"
++		"length\0"         Required_argument "l"
++		"quiet\0"          No_argument       "\xff"
++		"strict\0"         No_argument       "\xfe"
++		"ignore-missing\0" No_argument       "\xfd"
++		"tag\0"            No_argument       "\xfc"
++		"untagged\0"       No_argument       "\xfb"
++		"raw\0"            No_argument       "\xfa"
++		"base64\0"         No_argument       "\xf9"
++		"debug\0"          No_argument       "\xf8";
+ #endif
++	SET_PTR_TO_GLOBALS(xzalloc(sizeof(G)));
++	G.opts = getopt32long(argv, "^" "cwbtzsa:l:" "\0" "b-t:t-b", longopts, &str_a, &str_l);
++	argv += optind;
+ 
+-	if (ENABLE_FEATURE_MD5_SHA1_SUM_CHECK) {
+-		/* -b "binary", -t "text" are ignored (shaNNNsum compat) */
+-		/* -s and -w require -c */
+-#if ENABLE_SHA3SUM
+-		if (applet_name[3] == HASH_SHA3)
+-			flags = getopt32(argv, "^" "scwbta:+" "\0" "s?c:w?c", &sha3_width);
+-		else
+-#endif
+-			flags = getopt32(argv, "^" "scwbt" "\0" "s?c:w?c");
++	if (is_cksum) {
++		G.alg = str_a ? index_in_strings(alg_names, str_a) : ALG_CRC;
++		if (G.alg < 0)
++			bb_error_msg_and_die("invalid argument '%s' for '--algorithm'", str_a);
++		if (!str_a && (G.opts & OPT_check))
++			G.alg = -1;
++		if (!(G.opts & OPT_untagged))
++			G.opts |= OPT_tag;
++		if (G.alg >= ALG_CRC && (G.opts & OPT_check))
++			bb_simple_error_msg_and_die("--check is not supported with --algorithm={bsd,sysv,crc,crc32b}");
+ 	} else {
+-#if ENABLE_SHA3SUM
+-		if (applet_name[3] == HASH_SHA3)
+-			getopt32(argv, "a:+", &sha3_width);
+-		else
+-#endif
+-			getopt32(argv, "");
++		G.alg = index_in_strings(applet_names, applet_name);
++		if ((str_a && G.alg != ALG_SHA3) || (str_l && G.alg != ALG_BLAKE2B)
++		 || (G.opts & (OPT_untagged | OPT_raw | OPT_base64 | OPT_debug))
++		) {
++			bb_show_usage();
++		}
+ 	}
+-	argv += optind;
+-	//argc -= optind;
+-	if (!*argv)
++	if (G.alg >= 0 && G.alg <= ALG_SHA2) {
++		unsigned bits = 0;
++		const char *str = is_cksum ? str_l : str_a ? str_a : str_l;
++		if (str)
++			bits = xatou(str);
++		if (G.alg == ALG_SHA2) {
++			if (bits != 224 && bits != 256 && bits != 384 && bits != 512)
++				bb_simple_error_msg_and_die("--algorithm=sha2 requires specifying --length 224, 256, 384, or 512");
++			G.alg = bits == 224 ? ALG_SHA224 : bits == 256 ? ALG_SHA256 : bits == 384 ? ALG_SHA384 : ALG_SHA512;
++		}
++		G.bytes = alg_bytes[G.alg];
++		if (bits && G.alg == ALG_SHA3) {
++			if (bits != 224 && bits != 256 && bits != 384 && bits != 512)
++				bb_error_msg_and_die("invalid length: %u (224, 256, 384 or 512)", bits);
++			G.bytes = bits / 8;
++		}
++		if (bits && G.alg == ALG_BLAKE2B) {
++			if (bits > 512 || bits % 8)
++				bb_error_msg_and_die("invalid length: '%s'", str);
++			G.bytes = bits / 8;
++		}
++	}
++	if (!(G.opts & OPT_check) && (G.opts & (OPT_warn | OPT_status | OPT_quiet | OPT_strict | OPT_ignore))) {
++		bb_simple_error_msg("this option is meaningful only when verifying checksums");
++		bb_show_usage();
++	}
++
++	name_given = argv[0] != NULL;
++	if (!name_given)
+ 		*--argv = (char*)"-";
++	if ((G.opts & OPT_raw) && argv[1])
++		bb_simple_error_msg_and_die("the --raw option is not supported with multiple files");
+ 
+ 	/* The buffer is not alloc/freed for each input file:
+ 	 * for big values of COPYBUF_KB, this helps to keep its pages
+ 	 * pre-faulted and possibly even fully cached on local CPU.
+ 	 */
+-	in_buf = xmalloc(BUFSZ);
++	G.in_buf = xmalloc(BUFSZ);
+ 
+ 	do {
+-		if (ENABLE_FEATURE_MD5_SHA1_SUM_CHECK && (flags & FLAG_CHECK)) {
+-			FILE *pre_computed_stream;
+-			char *line;
+-			int count_total = 0;
+-			int count_failed = 0;
+-
+-			pre_computed_stream = xfopen_stdin(*argv);
+-
+-			while ((line = xmalloc_fgetline(pre_computed_stream)) != NULL) {
+-				uint8_t *hash_value;
+-				char *filename_ptr;
+-
+-				count_total++;
+-				filename_ptr = strchr(line, ' ');
+-				if (!filename_ptr) {
+-					if (flags & FLAG_WARN) {
+-						bb_simple_error_msg("invalid format");
+-					}
+-					count_failed++;
+-					return_value = EXIT_FAILURE;
+-					free(line);
+-					continue;
+-				}
+-				*filename_ptr++ = '\0';
+-				/* coreutils 9.1 allows "HASH FILENAME" format,
+-				 * with only one space. Skip the 'correct'
+-				 * "  " or " *" delimiter if it is there:
+-				 */
+-				if (*filename_ptr == ' ' || *filename_ptr == '*')
+-					filename_ptr++;
+-
+-				hash_value = hash_file(in_buf, filename_ptr, sha3_width);
+-
+-				if (hash_value && (strcasecmp((char*)hash_value, line) == 0)) {
+-					if (!(flags & FLAG_SILENT))
+-						printf("%s: OK\n", filename_ptr);
+-				} else {
+-					if (!(flags & FLAG_SILENT))
+-						printf("%s: FAILED\n", filename_ptr);
+-					count_failed++;
+-					return_value = EXIT_FAILURE;
+-				}
+-				/* possible free(NULL) */
+-				free(hash_value);
+-				free(line);
+-			}
+-			if (count_failed && !(flags & FLAG_SILENT)) {
+-				bb_error_msg("WARNING: %d of %d computed checksums did NOT match",
+-						count_failed, count_total);
+-			}
+-			if (count_total == 0) {
+-				return_value = EXIT_FAILURE;
+-				/*
+-				 * md5sum from GNU coreutils 8.25 says:
+-				 * md5sum: <FILE>: no properly formatted MD5 checksum lines found
+-				 */
+-				bb_error_msg("%s: no checksum lines found", *argv);
+-			}
+-			fclose_if_not_stdin(pre_computed_stream);
++		if (G.opts & OPT_check) {
++			check_list(*argv);
++		} else if (hash_file(*argv) > 0) {
++			print_sum(*argv, name_given);
+ 		} else {
+-			uint8_t *hash_value = hash_file(in_buf, *argv, sha3_width);
+-			if (hash_value == NULL) {
+-				return_value = EXIT_FAILURE;
+-			} else {
+-				printf("%s  %s\n", hash_value, *argv);
+-				free(hash_value);
+-			}
++			G.exit_code = EXIT_FAILURE;
+ 		}
+ 	} while (*++argv);
+ 
+-	return return_value;
++	fflush_stdout_and_exit(G.exit_code);
+ }
