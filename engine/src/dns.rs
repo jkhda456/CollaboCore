@@ -301,6 +301,13 @@ pub fn truncated(query: &Message, answer: &Message) -> Vec<u8> {
     reply_with(query, answer.rcode(), TC | (answer.flags & AA), &[])
 }
 
+/// The same for an answer that does not read as a message because its server cut it off in the
+/// middle of a record (systemd-resolved does), when it says so (TC). None for any other.
+pub fn cut_short(query: &Message, answer: &[u8]) -> Option<Vec<u8>> {
+    let flags = u16::from_be_bytes([*answer.get(2)?, *answer.get(3)?]);
+    (flags & TC != 0 && query.answered_by(answer)).then(|| reply_with(query, (flags & 0xf) as u8, TC | (flags & AA), &[]))
+}
+
 fn reply_with(query: &Message, rcode: u8, flags: u16, answers: &[(u16, u32, Vec<u8>)]) -> Vec<u8> {
     let edns = query.edns();
     let mut out = Vec::with_capacity(query.question_end + 11 + answers.len() * 32);
@@ -808,6 +815,23 @@ mod tests {
         let cut = Message::parse(&cut).unwrap();
         assert!(cut.truncated());
         assert!(cut.records.is_empty());
+    }
+
+    #[test]
+    fn an_answer_cut_in_the_middle_of_a_record() {
+        let bytes = query("", 48, Some(1232));
+        let message = Message::parse(&bytes).unwrap();
+        let mut whole = reply(&message, 0, &[(48, 60, vec![1; 264]), (46, 60, vec![2; 286])]);
+        whole.truncate(400);
+        assert!(Message::parse(&whole).is_err());
+        assert!(cut_short(&message, &whole).is_none(), "broken, and not said to be cut");
+        whole[2] |= (TC >> 8) as u8;
+        let cut = cut_short(&message, &whole).unwrap();
+        let cut = Message::parse(&cut).unwrap();
+        assert!(cut.truncated() && cut.rcode() == 0);
+        assert!(cut.records.iter().all(|record| record.kind == OPT));
+        whole[0] ^= 1;
+        assert!(cut_short(&message, &whole).is_none(), "another question's");
     }
 
     #[test]

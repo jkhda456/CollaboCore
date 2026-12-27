@@ -47,6 +47,9 @@ file -z t.tar.gz t.tar.bz2 t.tar.xz t.tar.lzma t.tar.zst
 cat t.tar.xz | file -z -
 file /nonexistent; echo "rc=$?"
 file -E /nonexistent; echo "rc=$?"
+printf '%s\n' '0 regex (ab)\\1 backref-magic' > m
+echo abab > b1; echo ab1 > b2
+file -m m b1 b2
 ''')
 version = re.search(r"^file-(\d+\.\d+)$", out, re.M)
 check("file --version", version, out)
@@ -75,6 +78,7 @@ for name, what in [("gz", "gzip compressed data"), ("bz2", "bzip2 compressed dat
     check(f"-z looks into .{name}", re.search(rf"^t\.tar\.{name}:\s+POSIX tar archive \(GNU\) \({what}", out, re.M), out)
 check("-z on a pipe", re.search(r"^/dev/stdin: POSIX tar archive \(GNU\) \(XZ compressed data", out, re.M), out)
 check("a missing file: a message, status 0", "/nonexistent: cannot open `/nonexistent' (No such file or directory)\nrc=0" in out, out)
+check("a back reference in a magic regex", re.search(r"^b1: +backref-magic", out, re.M) and not re.search(r"^b2: +backref-magic", out, re.M), out)
 check("-E: status 1", re.search(r"^rc=1$", out, re.M), out)
 
 print(f"{'FAIL' if fails else 'PASS'}: file ({len(fails)} failed)")

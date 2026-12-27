@@ -922,6 +922,9 @@ const PING_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_DNS_QUESTIONS: usize = 64;
 /// How long the gateway's resolver waits for each of this computer's DNS servers.
 const DNS_SERVER_WAIT: Duration = Duration::from_secs(2);
+/// How long it waits in all, at least, before it says SERVFAIL (which a client takes for the
+/// answer): systemd-resolved asks again 5 s after a lost packet, and then has the answer.
+const DNS_FORWARD_WAIT: Duration = Duration::from_millis(6500);
 /// How long a server the guest chose has to answer (dig waits 5 s before it asks again).
 const DNS_REMOTE_WAIT: Duration = Duration::from_secs(5);
 /// How much longer than this computer's resolver its DNS server may take for its answer to an
@@ -1430,7 +1433,8 @@ impl Stack {
 
     /// The gateway's question to this computer's DNS servers (or the VPN's), each in turn,
     /// `rounds` times round over UDP; the first that answers (one that fails, SERVFAIL or
-    /// REFUSED, leaves it to the next, as a C library's resolver does).
+    /// REFUSED, leaves it to the next, as a C library's resolver does). With more than one round
+    /// the last try lasts until DNS_FORWARD_WAIT.
     fn forward(&self, bytes: &[u8], tcp: bool, rounds: usize) -> std::io::Result<Vec<u8>> {
         let servers = self.egress.dns_servers()?;
         if servers.is_empty() {
@@ -1438,9 +1442,15 @@ impl Stack {
         }
         let mut failed = None;
         let mut last_error = None;
-        for _ in 0..if tcp { 1 } else { rounds } {
-            for server in &servers {
-                match self.egress.dns_exchange(*server, bytes, tcp, Instant::now() + DNS_SERVER_WAIT) {
+        let patient = (rounds > 1).then(|| Instant::now() + DNS_FORWARD_WAIT);
+        let rounds = if tcp { 1 } else { rounds };
+        for round in 1..=rounds {
+            for (index, server) in servers.iter().enumerate() {
+                let mut deadline = Instant::now() + DNS_SERVER_WAIT;
+                if round == rounds && index + 1 == servers.len() && failed.is_none() {
+                    deadline = patient.map_or(deadline, |patient| patient.max(deadline));
+                }
+                match self.egress.dns_exchange(*server, bytes, tcp, deadline) {
                     Ok(answer) if matches!(answer[3] & 0xf, dns::SERVFAIL | dns::REFUSED) => failed = Some(answer),
                     Ok(answer) => return Ok(answer),
                     Err(error) => last_error = Some(std::io::Error::new(error.kind(), format!("the DNS server {server}: {error}"))),
@@ -1461,6 +1471,10 @@ impl Stack {
     fn screen(&self, query: &dns::Message, answer: Vec<u8>, trusted: bool) -> (Vec<u8>, Vec<String>, bool, Option<String>) {
         let question = query.one_question();
         let Ok(message) = dns::Message::parse(&answer) else {
+            // Cut off by its server: the guest asks again over TCP.
+            if let Some(cut) = dns::cut_short(query, &answer) {
+                return (cut, Vec::new(), false, None);
+            }
             return (dns::reply(query, dns::SERVFAIL, &[]), Vec::new(), false, Some("an answer that does not read as DNS".into()));
         };
         let mut refused: Vec<usize> = Vec::new();

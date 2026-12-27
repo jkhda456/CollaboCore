@@ -38,6 +38,8 @@ c array-indices;     b=([3]=x [7]=y); echo "${!b[@]}"
 c assoc;             declare -A m=([k1]=v1 [k2]=v2); for k in $(printf '%s\n' "${!m[@]}" | sort); do echo -n "$k=${m[$k]} "; done; echo
 c array-in-subshell; a=(x y); (a+=(z); echo ${#a[@]}); echo ${#a[@]}
 c regex;             [[ "foo123bar" =~ ([0-9]+) ]] && echo "${BASH_REMATCH[1]}"
+c regex-backref;     r='^(.)\1$'; for x in aa a1 ab; do [[ $x =~ $r ]] && echo "$x yes" || echo "$x no"; done
+c regex-backref-word; r='(^| )([a-z]+) \2( |$)'; [[ "this is is it" =~ $r ]] && echo "${BASH_REMATCH[2]}"
 c dbl-bracket;       [[ -n x && ( a < b ) ]] && echo yes
 c pattern-match;     [[ file.txt == *.txt ]] && echo txt
 c arith;             echo $(( (7 + 3) * 2 ** 3 % 11 ))
