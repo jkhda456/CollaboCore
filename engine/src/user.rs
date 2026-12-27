@@ -31,6 +31,9 @@ pub struct UserContext {
     /// The ranges of this memory that are pages of the kernel's (shared_map.rs); `None` without
     /// a backing. Dropped with the memory.
     pub shared: Option<std::sync::Arc<crate::shared_map::Aliases>>,
+    /// Its part of the machine's memory limit (program_memory.rs); `None` without one. After
+    /// `memory`, so that it is given back once the memory is gone.
+    pub charge: Option<std::sync::Arc<crate::program_memory::Charge>>,
 }
 
 /// Per-thread userspace state.
@@ -53,7 +56,7 @@ pub struct User {
     /// The program's own code is running (not the kernel's): an epoch tick here is an interrupt
     /// from user mode ([`on_epoch`]). Set where the host enters the program, cleared where the
     /// program calls into the kernel, each restored on the way back.
-    in_user: bool,
+    pub in_user: bool,
     /// The kernel's `user_interrupt`, once looked up (`Some(None)`: a kernel without it).
     interrupt: Option<Option<TypedFunc<(), ()>>>,
 }
@@ -234,6 +237,10 @@ pub fn compile_end(caller: &mut Caller<'_, HostState>, rlimit_pages: u32) -> Res
         crate::host_notice(format!("[collabo-core] the guest program needs a shared memory with a maximum (shared={shared}, max={maximum})"));
         return Ok(ENOEXEC);
     }
+    if state.shared.program_memory.is_some() && crate::program_memory::own_memory(&bytes) {
+        crate::host_notice("[collabo-core] the guest program has a memory or a table of its own that --memory does not allow".into());
+        return Ok(ENOEXEC);
+    }
     // The same program is spawned over and over (every shell command is busybox again), and
     // compiling it costs about a second, so keep what has been compiled (a large program also on
     // disk, for later machines: program_cache.rs).
@@ -264,6 +271,7 @@ pub fn compile_end(caller: &mut Caller<'_, HostState>, rlimit_pages: u32) -> Res
     if maximum < minimum {
         return Ok(ENOMEM);
     }
+    let Ok(charge) = crate::program_memory::exec(&mut *caller, minimum)? else { return Ok(ENOMEM) };
     let memory = match SharedMemory::new(&engine, wasmtime::MemoryType::shared(minimum as u32, maximum as u32)) {
         Ok(memory) => memory,
         Err(error) => {
@@ -273,7 +281,7 @@ pub fn compile_end(caller: &mut Caller<'_, HostState>, rlimit_pages: u32) -> Res
     };
     let shared = caller.data().shared.shared_backing.as_ref().map(crate::shared_map::Aliases::new);
     caller.data_mut().user.pending_context =
-        Some(UserContext { module, memory, maximum_pages: maximum, dylink: crate::dylink::Process::new(), shared });
+        Some(UserContext { module, memory, maximum_pages: maximum, dylink: crate::dylink::Process::new(), shared, charge });
     Ok(0)
 }
 
@@ -414,7 +422,7 @@ pub fn instantiate(mut store: impl AsContextMut<Data = HostState>, kernel: &Inst
 /// What a call into the kernel failed with, as the program's caller should see it: a trap of the
 /// program's own signal handler (UserTrapped) or an exec (HaltUser) passes through; anything
 /// else failed in the kernel.
-fn kernel_error(error: anyhow::Error) -> anyhow::Error {
+pub fn kernel_error(error: anyhow::Error) -> anyhow::Error {
     if error.chain().any(|cause| cause.is::<HaltUser>() || cause.is::<UserTrapped>()) {
         error
     } else {
@@ -644,9 +652,14 @@ pub fn call_siginfo_handler(mut store: impl AsContextMut<Data = HostState>, tram
 /// A private copy of a program's memory, for `fork()`. The parent is inside a host call, so
 /// its memory is not changing under us. Pages it shares with other processes (shared_map.rs)
 /// are copied too: the child has its own copy of them, not the pages.
-pub fn copy_context(engine: &wasmtime::Engine, context: &UserContext) -> Result<UserContext> {
+pub fn copy_context(engine: &wasmtime::Engine, context: &UserContext, limit: Option<&std::sync::Arc<crate::program_memory::Limit>>) -> Result<UserContext> {
     let source = context.memory.data();
     let pages = (source.len() / 65536) as u32;
+    // (the kernel has taken the pages for it already: program_memory.rs)
+    let charge = match limit {
+        Some(limit) => Some(crate::program_memory::Charge::new(limit, u64::from(pages)).context("past the memory limit")?),
+        None => None,
+    };
     let copy = SharedMemory::new(engine, wasmtime::MemoryType::shared(pages, context.maximum_pages as u32))?;
     let destination = copy.data();
     for (index, cell) in source.iter().enumerate() {
@@ -659,5 +672,6 @@ pub fn copy_context(engine: &wasmtime::Engine, context: &UserContext) -> Result<
         dylink: context.dylink.fork(),
         // the child has the shared ranges' bytes, as a copy: none mapped (as the kernel's mm)
         shared: context.shared.as_ref().map(|aliases| crate::shared_map::Aliases::new(aliases.backing())),
+        charge,
     })
 }

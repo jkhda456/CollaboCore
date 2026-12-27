@@ -6,6 +6,7 @@
 #                                  Everything outside 192.0.2.0/24 is answered by the host.
 #   collabo.mount=TAG:/path[:ro]   mount the host's virtiofs share TAG at /path (repeatable):
 #                                  a local disk folder (desktop) or the zip workspace (browser)
+#   collabo.disk=SERIAL:/path:FS:ro|rw   mount the disk image whose block device has that serial
 #   collabo.work=TAG               old spelling of collabo.mount=TAG:/work
 #   collabo.agent=1                start collabo-agentd, through which the host runs commands
 #   collabo.sshagent=1             the host lends its ssh-agent: SSH_AUTH_SOCK (collabo-sshagent)
@@ -23,11 +24,13 @@ fi
 stty iutf8 2>/dev/null
 
 MOUNTS=
+DISKS=
 for a in $(cat /proc/cmdline); do
 	case $a in
 	collabo.ip=*) IP=${a#*=} ;;
 	collabo.gw=*) GW=${a#*=} ;;
 	collabo.mount=*) MOUNTS="$MOUNTS ${a#*=}" ;;
+	collabo.disk=*) DISKS="$DISKS ${a#*=}" ;;
 	collabo.work=*) MOUNTS="$MOUNTS ${a#*=}:/work" ;;
 	collabo.agent=1) AGENT=1 ;;
 	collabo.sshagent=1) SSHAGENT=1 ;;
@@ -63,6 +66,42 @@ for m in $MOUNTS; do
 		say "mount: $path ($opts) is a folder shared by the host"
 	else
 		echo "mount: mounting $tag on $path failed"
+	fi
+done
+
+# The block device with a serial (engine/src/disk/). They are registered asynchronously too.
+disk() {
+	n=0
+	while [ $n -lt 100 ]; do
+		for s in /sys/block/vd*/serial; do
+			if [ -f "$s" ] && [ "$(cat "$s")" = "$1" ]; then
+				s=${s%/serial}
+				echo "/dev/${s##*/}"
+				return
+			fi
+		done
+		sleep 0.1
+		n=$((n + 1))
+	done
+	return 1
+}
+for m in $DISKS; do
+	serial=${m%%:*}
+	rest=${m#*:}
+	path=${rest%%:*}
+	rest=${rest#*:}
+	fs=${rest%%:*}
+	opts=${rest##*:}
+	mkdir -p "$path"
+	if ! dev=$(disk "$serial"); then
+		echo "mount: the disk image for $path did not appear"
+	elif mount -t "$fs" -o "$opts" "$dev" "$path" 2>/dev/null; then
+		say "mount: $path ($opts) is a disk image ($fs)"
+	# an ext4 not unmounted last time, read-only: as its journal is not applied
+	elif [ "$fs:$opts" = ext4:ro ] && mount -t ext4 -o ro,noload "$dev" "$path"; then
+		echo "mount: $path (ro) was not unmounted cleanly; the last writes to it may be missing"
+	else
+		echo "mount: mounting the disk image ($fs) on $path failed (see dmesg)"
 	fi
 done
 

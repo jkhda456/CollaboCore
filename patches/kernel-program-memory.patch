@@ -1,0 +1,27 @@
+The kernel's import for programs' memory taken from its RAM (collaboCore's
+kernel/patches/wasm-zz-program-memory.patch): kernel.discard_memory. The native engine gives the
+host's memory behind those pages back (engine/src/shared_map.rs); a browser cannot, and the kernel
+only calls it under the engine's --memory. Without it the kernel does not instantiate (a missing
+import).
+
+diff --git a/packages/kernel/src/wasm.ts b/packages/kernel/src/wasm.ts
+--- a/packages/kernel/src/wasm.ts
++++ b/packages/kernel/src/wasm.ts
+@@ -133,6 +133,8 @@
+     terminate_machine(reason: MachineTerminationReason): void;
+     boot_console_write(msg: number, len: number): void;
+     boot_console_close(): void;
++    /** The kernel has no use for these bytes of its memory: only under a memory limit. */
++    discard_memory(addr: number, len: number): void;
+     return_address(_level: number): number;
+     /** Unix time in nanoseconds, monotonically advancing during this session. */
+     get_now_nsec(): bigint;
+@@ -258,6 +260,8 @@
+       return 0;
+     },
+ 
++    // A WebAssembly.Memory cannot give pages back, and this host never sets collabo.memory.
++    discard_memory: () => {},
+     get_now_nsec: () => {
+       /*
+         The more straightforward way to do this is

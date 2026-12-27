@@ -74,6 +74,8 @@ pub struct Shared {
     pub memory: SharedMemory,
     /// The guest's RAM as a host file, for memory shared between processes (shared_map.rs).
     pub shared_backing: Option<Arc<crate::shared_map::Backing>>,
+    /// The machine's memory limit, for its programs (BootOptions::memory).
+    pub program_memory: Option<Arc<crate::program_memory::Limit>>,
     /// Programs are interrupted on a tick (BootOptions::preempt).
     preempt: bool,
     requests: Mutex<Sender<Request>>,
@@ -155,6 +157,8 @@ pub struct HostState {
     pub kernel_instance: Option<Instance>,
     /// The userspace program this thread is running, if any.
     pub user: crate::user::User,
+    /// With a memory limit, what this thread's instances may have (program_memory.rs).
+    limits: wasmtime::StoreLimits,
 }
 
 /// Copies out a range of a guest memory, or `None` if it is out of bounds. The guest may be
@@ -249,6 +253,12 @@ fn link_kernel(linker: &mut Linker<HostState>) -> Result<()> {
             caller.data().shared.send(Request::RunOnMain { function: function as u32, arg: arg as u32 });
         },
     )?;
+    // Pages whose bytes the kernel has no use for (kept for programs' memory: program_memory.rs).
+    linker.func_wrap("kernel", "discard_memory", |caller: Caller<'_, HostState>, address: i32, length: i32| {
+        let shared = &caller.data().shared;
+        crate::shared_map::discard(&shared.memory, shared.shared_backing.as_ref(), address as u32, length as u32);
+    })?;
+
     // A new kernel thread. `user_memory` says what the child does with this thread's program
     // memory: nothing (a kernel thread), share it (clone), or get a copy of it (fork).
     const USER_MEMORY_NONE: i32 = 0;
@@ -269,7 +279,7 @@ fn link_kernel(linker: &mut Linker<HostState>) -> Result<()> {
                     if user_memory == USER_MEMORY_COPY {
                         // Synchronous, as the kernel's ABI requires: the child's memory exists
                         // before this call returns.
-                        match crate::user::copy_context(&state.shared.engine, &context) {
+                        match crate::user::copy_context(&state.shared.engine, &context, state.shared.program_memory.as_ref()) {
                             Ok(copy) => Some(copy),
                             Err(_) => return Ok(-12), // out of memory
                         }
@@ -475,6 +485,7 @@ fn run_cpu(shared: Arc<Shared>, function: u32, arg: u32, user: Option<crate::use
             initramfs: Vec::new(),
             kernel_instance: None,
             user: Default::default(),
+            limits: crate::program_memory::tables(),
         },
     ), preempt);
     store.data_mut().user.context = user.clone();
@@ -532,6 +543,9 @@ pub struct BootOptions {
     /// Memory shared between processes (shared_map.rs): the guest's RAM is a host memfd, whose
     /// pages the kernel can map into processes. `--no-shared-memory` turns it off.
     pub share_memory: bool,
+    /// The most memory the guest gets, its RAM and its programs' memory together, in bytes
+    /// (program_memory.rs). `None`: 4 GiB of RAM, and what its programs allocate beside it.
+    pub memory: Option<u64>,
 }
 
 /// Native stack a guest thread's WebAssembly may use (wasmtime's `max_wasm_stack`).
@@ -561,9 +575,13 @@ pub fn engine_config(preempt: bool) -> Config {
     config
 }
 
-/// A new store's tick (with preemption): every store gets it, the kernel's code passes through
-/// it unchanged.
+/// A new store's tick (with preemption) and memory limit (with one): every store gets them, the
+/// kernel's code passes through both unchanged.
 fn with_ticks(mut store: Store<HostState>, preempt: bool) -> Store<HostState> {
+    if store.data().shared.program_memory.is_some() {
+        store.limiter(|state| &mut state.limits);
+        store.shared_memory_growing(crate::program_memory::growing);
+    }
     if preempt {
         store.epoch_deadline_callback(crate::user::on_epoch);
         store.set_epoch_deadline(1);
@@ -589,19 +607,29 @@ impl Machine {
         let module = crate::program_cache::load_or_compile(&engine, &options.kernel).context("compiling the kernel")?;
 
         let (memory_type, kernel_pages) = crate::module_info::memory_import(&options.kernel)?;
+        let ram_pages = match options.memory {
+            Some(bytes) => (bytes / PAGE_SIZE).min(KERNEL_MEMORY_MAXIMUM_PAGES),
+            None => KERNEL_MEMORY_MAXIMUM_PAGES,
+        };
+        if options.memory.is_some() && !module.exports().any(|export| export.name() == "program_memory_grow") {
+            bail!("this kernel cannot hold programs to a memory limit (--memory): it has no program_memory_grow");
+        }
         let initcpio_address = kernel_pages * PAGE_SIZE;
         let initcpio_pages = (options.initcpio.len() as u64).div_ceil(PAGE_SIZE);
         let initial_pages = kernel_pages + initcpio_pages;
+        if initial_pages >= ram_pages {
+            bail!("the first image does not fit in {} MiB of memory", ram_pages * PAGE_SIZE >> 20);
+        }
         if !memory_type.is_shared {
             bail!("the kernel must import a shared memory");
         }
         // backed (shared_map.rs) before anything is written to it: the host's object takes the
         // memory's place, not its bytes
         let (memory, shared_backing) =
-            crate::shared_map::kernel_memory(options.share_memory, KERNEL_MEMORY_MAXIMUM_PAGES * PAGE_SIZE, || {
+            crate::shared_map::kernel_memory(options.share_memory, ram_pages * PAGE_SIZE, || {
                 SharedMemory::new(
                     &engine,
-                    wasmtime::MemoryType::shared(initial_pages as u32, KERNEL_MEMORY_MAXIMUM_PAGES as u32),
+                    wasmtime::MemoryType::shared(initial_pages as u32, ram_pages as u32),
                 )
                 .context("allocating the guest's memory")
             })?;
@@ -622,7 +650,7 @@ impl Machine {
             &options,
             &sections,
             initcpio_address,
-            KERNEL_MEMORY_MAXIMUM_PAGES * PAGE_SIZE,
+            ram_pages * PAGE_SIZE,
             &device_descriptions,
         );
 
@@ -641,6 +669,7 @@ impl Machine {
             programs: Mutex::new(HashMap::new()),
             memory,
             shared_backing,
+            program_memory: options.memory.map(crate::program_memory::Limit::new),
             preempt: options.preempt,
             requests: Mutex::new(sender),
             boot_console: Mutex::new(options.boot_console),
@@ -661,6 +690,7 @@ impl Machine {
                 initramfs,
                 kernel_instance: None,
                 user: Default::default(),
+                limits: crate::program_memory::tables(),
             },
         ), options.preempt);
         let linker = make_linker(&shared, &store)?;
@@ -792,12 +822,14 @@ fn build_devicetree(
         let args = if options.args.is_empty() { String::new() } else { format!(" {}", options.args.join(" ")) };
         // collabo.wasmstack: how deep guest programs may recurse (bytes of native wasm stack).
         // collabo.version: this engine's version, for the guest's `version` command.
+        // collabo.memory: programs' memory is taken from RAM (program_memory.rs).
         // collabo.execlog: the kernel reports every exec (kernel.exec_log).
         let exec_log = if options.exec_log.is_some() { " collabo.execlog=1" } else { "" };
+        let memory = if options.memory.is_some() { " collabo.memory=1" } else { "" };
         let version = env!("CARGO_PKG_VERSION");
         chosen.prop(
             "bootargs",
-            Value::Str(format!("console=hvc0 collabo.wasmstack={MAX_WASM_STACK} collabo.version={version}{exec_log}{args}")),
+            Value::Str(format!("console=hvc0 collabo.wasmstack={MAX_WASM_STACK} collabo.version={version}{memory}{exec_log}{args}")),
         );
         chosen.prop("ncpus", Value::U32(options.cpus));
         if !options.initcpio.is_empty() {

@@ -27,6 +27,7 @@ use wasmtime::SharedMemory;
 
 use crate::fs::*;
 use crate::virtio::{Device, Queue};
+use crate::zip_image::{self, Inflated, Zipped};
 
 /// The virtio-fs tag the guest mounts the images by.
 pub const TAG: &str = "collabo-images";
@@ -73,7 +74,7 @@ pub fn arrange(initramfs: Vec<u8>, layers: Vec<Layer>) -> Result<(Vec<u8>, Optio
     let wanted = std::env::var_os("COLLABO_IMAGE_SHARE").is_none_or(|value| value != "off");
     if wanted {
         match Tree::build(&layers)? {
-            Ok(tree) => return Ok((initramfs, Some(ImageDevice { tree }))),
+            Ok(tree) => return Ok((initramfs, Some(ImageDevice { tree, tag: TAG.into(), inflated: Inflated::default() }))),
             Err(why) => eprintln!("[collabo-core] the boot images are unpacked into the guest's memory: {why}"),
         }
     }
@@ -166,6 +167,8 @@ impl Source {
 enum Content {
     Directory(BTreeMap<String, u64>),
     File { source: usize, offset: u64 },
+    /// A file of a zip archive (zip_image.rs), the only source of its tree.
+    Zipped(Zipped),
     Symlink(String),
     /// A device node, fifo or socket.
     Special,
@@ -390,6 +393,38 @@ impl Tree {
         Ok(())
     }
 
+    /// Adds a zip archive's entries: of two with one name the later one, as unzip does it.
+    fn add_zip(&mut self, entries: Vec<zip_image::Entry>) -> std::result::Result<(), String> {
+        for entry in entries {
+            let path: Vec<&str> = entry.name.split('/').filter(|part| !matches!(*part, "" | ".")).collect();
+            if path.contains(&"..") {
+                return Err(format!("{}: a name with ..", entry.name));
+            }
+            let Some((name, parents)) = path.split_last() else { continue };
+            let Some(parent) = self.directory_at(parents, entry.mtime) else {
+                return Err(format!("{}: in something that is not a folder", entry.name));
+            };
+            let existing = self.children_mut(parent).get(*name).copied().filter(|id| self.nodes[*id as usize - 1].mode & S_IFMT == S_IFDIR);
+            let directory = entry.mode & S_IFMT == S_IFDIR;
+            if let Some(id) = existing {
+                if !directory {
+                    return Err(format!("{}: a file and a folder with one name", entry.name));
+                }
+                let node = &mut self.nodes[id as usize - 1];
+                (node.mode, node.mtime) = (entry.mode, entry.mtime);
+                continue;
+            }
+            let (size, content) = match entry.link {
+                _ if directory => (0, Content::Directory(BTreeMap::new())),
+                Some(target) => (target.len() as u64, Content::Symlink(target)),
+                None => (entry.size, Content::Zipped(entry.data)),
+            };
+            let id = self.push(Node { mode: entry.mode, uid: 0, gid: 0, rdev: 0, mtime: entry.mtime, size, nlink: 1, parent, content });
+            self.children_mut(parent).insert(name.to_string(), id);
+        }
+        Ok(())
+    }
+
     /// Directories: 2 and one for each subdirectory; files: one for each name.
     fn count_links(&mut self) {
         let mut counts = vec![0u32; self.nodes.len()];
@@ -497,12 +532,25 @@ pub(crate) fn entries(mut archive: impl Read + Seek, end: u64) -> std::result::R
     }
 }
 
-/// The virtio-fs device the guest mounts the images from.
+/// The virtio-fs device the guest mounts the images from; or a zip archive's (`--mount`).
 pub struct ImageDevice {
     tree: Tree,
+    tag: String,
+    /// What was inflated of a zip's files.
+    inflated: Inflated,
 }
 
 impl ImageDevice {
+    /// A zip archive of this computer's as a read-only folder of the guest's, mounted by `tag`.
+    pub fn zip(path: &std::path::Path, tag: &str) -> Result<ImageDevice> {
+        let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let entries = zip_image::entries(&mut file).map_err(|why| anyhow::anyhow!("{}: {why}", path.display()))?;
+        let mut tree = Tree { sources: vec![Source::File(file)], nodes: vec![Node::directory(1, 0o755, 0)] };
+        tree.add_zip(entries).map_err(|why| anyhow::anyhow!("{}: {why}", path.display()))?;
+        tree.count_links();
+        Ok(ImageDevice { tree, tag: tag.into(), inflated: Inflated::default() })
+    }
+
     fn write_entry(&self, out: &mut Writer, id: u64) -> FsResult<()> {
         out.u64(id).u64(1).u64(VALIDITY).u64(VALIDITY).u32(0).u32(0);
         write_attr(out, &self.tree.attributes(id)?);
@@ -516,7 +564,7 @@ impl Device for ImageDevice {
     }
 
     fn config(&self) -> Vec<u8> {
-        config(TAG)
+        config(&self.tag)
     }
 
     fn notify(&mut self, _queue_index: u16, queue: &mut Queue, memory: &SharedMemory) -> Result<Vec<u32>> {
@@ -560,8 +608,22 @@ impl Server for ImageDevice {
                 let offset = body.u64()?;
                 let size = body.u32()? as usize;
                 let node = self.tree.node(nodeid)?;
-                let Content::File { source, offset: start } = node.content else { return Err(FsError(EBADF)) };
                 let want = (size.min(room) as u64).min(node.size.saturating_sub(offset)) as usize;
+                let (source, start) = match &node.content {
+                    Content::File { source, offset } => (*source, *offset),
+                    Content::Zipped(zipped) => {
+                        let Source::File(file) = &self.tree.sources[0] else { return Err(FsError(EIO)) };
+                        match self.inflated.read(file, nodeid, zipped, node.size, offset, want) {
+                            Ok(bytes) => out.bytes(&bytes),
+                            Err(why) => {
+                                crate::host_notice(format!("[collabo-core] {}: a file of the zip cannot be read: {why}", self.tag));
+                                return Err(FsError(EIO));
+                            }
+                        };
+                        return Ok(Some(out));
+                    }
+                    _ => return Err(FsError(EBADF)),
+                };
                 let mut buffer = vec![0u8; want];
                 let mut read = 0;
                 while read < want {
@@ -764,7 +826,7 @@ mod tests {
     #[test]
     fn answers_lookups_reads_and_listings() {
         let tree = Tree::build(&[Layer::Bytes(archive(&[("usr/bin/tool", 0o100755, b"0123456789")]))]).unwrap().unwrap();
-        let mut device = ImageDevice { tree };
+        let mut device = ImageDevice { tree, tag: TAG.into(), inflated: Inflated::default() };
         let bin = lookup(&device.tree, "usr/bin").unwrap();
         let request = |name: &str| {
             let mut bytes = name.as_bytes().to_vec();

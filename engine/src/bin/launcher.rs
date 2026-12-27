@@ -49,6 +49,8 @@ mod compiled_image;
 mod confedit;
 #[path = "launcher/fetch.rs"]
 mod fetch;
+#[path = "../mount_spec.rs"]
+mod mount_spec;
 #[path = "../platform.rs"]
 mod platform;
 #[path = "launcher/switch.rs"]
@@ -66,7 +68,7 @@ use std::process::Command;
 
 /// Engine options that take a value, by the name launcher.conf uses.
 const VALUE_KEYS: &[&str] = &[
-    "kernel", "initramfs", "python-image", "tools-image", "addon-dir", "cpus", "mount", "cwd",
+    "kernel", "initramfs", "python-image", "tools-image", "addon-dir", "cpus", "memory", "disk-write-total", "disk-write-rate", "network-total", "network-download-rate", "network-upload-rate", "mount", "cwd",
     "arg", "allow", "deny", "network-presets", "private-networks", "secret", "allow-header", "addon", "addon-config", "mcpb", "mcpb-config", "gui-config", "log-network", "log-exec", "log-file",
     "log-exec-kinds", "log-max-size", "log-rotate", "serial", "vpn", "vpn-dns", "vpn-user",
     "vpn-password", "vpn-psk",
@@ -223,9 +225,13 @@ fn parse_conf(text: &str, base: &Path, env: &dyn Fn(&str) -> Option<String>) -> 
                 }
             }
             "mount" => {
-                let (host, rest) = split_mount(&value).ok_or_else(|| at(format!("expected HOST:GUEST[:ro]: {value}")))?;
+                let (host, rest) = split_mount(&value).ok_or_else(|| at(format!("expected HOST:GUEST[:OPTIONS]: {value}")))?;
                 let host = resolve(host, base);
-                conf.mount_dirs.push(host.clone());
+                // an image is a file: no folder to make for it
+                let options = mount_spec::split(&value).map_or(Ok(Default::default()), |spec| spec.parsed_options()).map_err(at)?;
+                if mount_spec::image(&host, &options).map_err(at)?.is_none() {
+                    conf.mount_dirs.push(host.clone());
+                }
                 conf.args.extend(["--mount".into(), format!("{}:{rest}", host.display())]);
             }
             // A log's - is stderr, not a file here.
@@ -281,12 +287,10 @@ fn expand(value: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<String, S
     Ok(out)
 }
 
-/// `HOST:GUEST[:ro]` → (HOST, `GUEST[:ro]`); as the engine reads it, from the right, so a
-/// Windows drive letter stays with the host path.
+/// `HOST:GUEST[:OPTIONS]` → (HOST, `GUEST[:OPTIONS]`), as the engine reads it.
 fn split_mount(spec: &str) -> Option<(&str, &str)> {
-    let body = spec.strip_suffix(":ro").unwrap_or(spec);
-    let cut = body.rfind(':').filter(|cut| *cut > 0)?;
-    Some((&spec[..cut], &spec[cut + 1..]))
+    let host = mount_spec::split(spec)?.host;
+    Some((host, &spec[host.len() + 1..]))
 }
 
 fn resolve(path: &str, base: &Path) -> PathBuf {
@@ -843,6 +847,7 @@ mod tests {
     fn mounts_keep_a_windows_drive_letter() {
         assert_eq!(split_mount(r"C:\data:/data:ro"), Some((r"C:\data", "/data:ro")));
         assert_eq!(split_mount("work:/work"), Some(("work", "/work")));
+        assert_eq!(split_mount(r"C:\d.img:/d:ext4,ro"), Some((r"C:\d.img", "/d:ext4,ro")));
     }
 
     /// Every option the engine takes (engine/src/main.rs) has its launcher.conf key.

@@ -272,6 +272,16 @@ void main() {
       expect(text.toString(), contains('from-console-42'));
     });
 
+    test('limits go to the runtime only when they are set', () {
+      expect(const CollaboConfig().toJson().keys.where((key) => key == 'memory' || key.startsWith('disk')), isEmpty);
+      final disk = const CollaboConfig(diskWriteTotal: 5 << 30, diskWriteRate: 1 << 20).toJson();
+      expect((disk['diskWriteTotal'], disk['diskWriteRate']), (5368709120, 1048576));
+      expect(const NetworkPolicy().toJson().keys, isNot(anyOf(contains('dataTotal'), contains('downloadRate'), contains('uploadRate'))));
+      final network = const NetworkPolicy(dataTotal: 1 << 30, downloadRate: 1 << 20, uploadRate: 20480).toJson();
+      expect((network['dataTotal'], network['downloadRate'], network['uploadRate']), (1073741824, 1048576, 20480));
+      expect(const CollaboConfig(memory: 2 << 30).toJson()['memory'], 2147483648);
+    });
+
     test('sharedMemory goes to the runtime only when it is off', () {
       expect(const CollaboConfig().toJson().containsKey('sharedMemory'), isFalse);
       expect(const CollaboConfig(sharedMemory: false).toJson()['sharedMemory'], isFalse);

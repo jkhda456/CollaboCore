@@ -7,6 +7,7 @@ mod agent;
 mod compiled_image;
 mod console;
 mod devicetree;
+mod disk;
 mod dns;
 mod dylink;
 mod egress;
@@ -26,16 +27,21 @@ mod share_dir;
 mod shared_map;
 mod sshagent;
 mod module_info;
+mod mount_spec;
+mod mounts;
 mod net;
 mod platform;
 mod precompile;
 mod presets;
 mod program_cache;
+mod limits;
+mod program_memory;
 mod user;
 mod virtio;
 mod vpn;
 mod vsock;
 mod zip;
+mod zip_image;
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -77,13 +83,28 @@ Images:
 
 Machine:
   --cpus N                  virtual CPUs (default 2)
+  --memory SIZE             the most memory the guest gets, 256M to 4G: its RAM (files in /tmp,
+                            the page cache) and its programs' memory together; a program that
+                            asks for more is refused. The engine itself takes some 100-200 MB
+                            beside it. By default 4 GiB of RAM, and programs' memory beside it
+  --disk-write-total SIZE   the most the guest writes to its shared folders (--mount) in this run,
+                            all together, writing over old data included: then they are full
+                            (ENOSPC). Image files are not counted, they have a size
+  --disk-write-rate SIZE    the most it writes there per second (from 1M; 20M: 20 MB/s)
   --no-preempt              no tick interrupting a program in its own code: up to ~15% faster
                             interpreters (Python, shells), but a loop without syscalls then
                             keeps its CPU and cannot be stopped, not even by SIGKILL
   --no-shared-memory        the guest's RAM stays the host's anonymous memory: no memory shared
                             between guest processes (tmpfs/memfd maps fall back to copies).
                             On Windows programs then start faster (about 4 ms each)
-  --mount HOST:GUEST[:ro]   share a host folder at an absolute guest path (repeatable)
+  --mount HOST:GUEST[:OPTIONS]
+                            share a host folder at an absolute guest path (repeatable; :ro:
+                            read-only), or mount an image file there: a .zip or .squashfs
+                            (read-only), or the ext4 in a .qcow2 or .vhdx. OPTIONS, separated
+                            by commas, say what the extension does not: ro, zip, squashfs,
+                            erofs, ext4 (d.img:/data:ext4), qcow2, vhdx, raw, a disk and its
+                            filesystem (qcow2+ext4), pN for partition N; size=8G makes the
+                            file, an empty ext4, when it is not there (d.qcow2:/data:size=8G)
   --allow-outside-links     symbolic links the guest makes in a shared folder that lead out of it
                             (/etc/passwd, ../../x) become real links of the host's, which its
                             programs may follow. By default they are links to the guest only,
@@ -105,6 +126,11 @@ Network (the guest's sockets and its request API go through the same policy):
   --network-presets FILE    more presets, or others by the same names (repeatable): [name],
                             then one rule per line (app/network-presets.conf is an example)
   --no-network              no outbound connections at all
+  --network-total SIZE      the most data the guest moves through the network in this run, both
+                            ways together (1M or more): then its connections end, and no new
+                            ones are made. Connections to this computer count too
+  --network-download-rate SIZE, --network-upload-rate SIZE
+                            the most it gets, and sends, per second (bytes; 10K or more)
   --allow-loopback          let the guest reach this computer's own services
   --private-networks allow|deny|only
                             the private networks' addresses (10/8, 172.16/12, 192.168/16,
@@ -226,7 +252,7 @@ Examples (in a runtime folder):
 /// The options that take a value, so `--help` can be told from an option's value.
 const TAKES_VALUE: &[&str] = &[
     "--python-image", "--tools-image", "--addon-dir", "--addon", "--addon-config", "--mcpb", "--mcpb-config", "--gui-config", "--kernel",
-    "--initramfs", "--cpus", "--mount", "--allow", "--deny", "--network-presets", "--private-networks", "--secret", "--allow-header", "--cwd", "--arg",
+    "--initramfs", "--cpus", "--memory", "--disk-write-total", "--disk-write-rate", "--network-total", "--network-download-rate", "--network-upload-rate", "--mount", "--allow", "--deny", "--network-presets", "--private-networks", "--secret", "--allow-header", "--cwd", "--arg",
     "--log-network", "--log-exec", "--log-file", "--log-exec-kinds", "--log-max-size", "--log-rotate", "--serial",
     "--vpn", "--vpn-dns", "--vpn-user", "--vpn-password", "--vpn-psk",
 ];
@@ -315,26 +341,6 @@ fn wants_help(argv: &[String]) -> bool {
 
 /// `HOST:GUEST[:ro]`. The host path may contain ':' (a Windows drive letter), so the guest
 /// path and the read-only marker are taken from the right.
-fn parse_mount(spec: &str, index: usize) -> Result<fs::Share> {
-    let (body, read_only) = match spec.strip_suffix(":ro") {
-        Some(body) => (body, true),
-        None => (spec, false),
-    };
-    let cut = body.rfind(':').filter(|cut| *cut > 0).context("--mount expects HOST:GUEST[:ro]")?;
-    let guest_path = body[cut + 1..].to_string();
-    if !guest_path.starts_with('/') {
-        anyhow::bail!("the guest path of --mount must be absolute: {guest_path}");
-    }
-    Ok(fs::Share {
-        // The tag only has to be unique and free of spaces: the guest mounts by it.
-        tag: format!("mount{index}"),
-        host_path: body[..cut].into(),
-        guest_path,
-        read_only,
-        outside_links: false,
-    })
-}
-
 /// A shared folder as a person knows it: absolute, links resolved, without Windows' `\\\\?\\`.
 fn host_path(path: &std::path::Path) -> String {
     let full = path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).display().to_string();
@@ -685,6 +691,7 @@ fn main() -> Result<()> {
     let mut kernel_path = None;
     let mut initramfs_paths: Vec<String> = Vec::new();
     let mut cpus = 2u32;
+    let mut memory = None;
     let mut args: Vec<String> = Vec::new();
     let mut command: Vec<String> = Vec::new();
     let mut cwd = None;
@@ -698,7 +705,7 @@ fn main() -> Result<()> {
     let mut mcpb_files: Vec<String> = Vec::new();
     let mut mcpb_configs: Vec<String> = Vec::new();
     let mut gui_settings = serde_json::Map::new();
-    let mut mounts: Vec<fs::Share> = Vec::new();
+    let mut mounts: Vec<mounts::Mount> = Vec::new();
     let mut policy = http::Policy::default();
     let mut allow: Vec<String> = Vec::new();
     let mut deny: Vec<String> = Vec::new();
@@ -714,6 +721,8 @@ fn main() -> Result<()> {
     let mut preempt = true;
     let mut share_memory = true;
     let mut outside_links = false;
+    let (mut disk_write_total, mut disk_write_rate) = (None, None);
+    let (mut network_total, mut download_rate, mut upload_rate) = (None, None, None);
     let mut serial_devices: Vec<String> = Vec::new();
     let mut vpn_file: Option<String> = None;
     let mut vpn_dns: Vec<std::net::IpAddr> = Vec::new();
@@ -767,9 +776,27 @@ fn main() -> Result<()> {
             "--kernel" => kernel_path = argv.next(),
             "--initramfs" => initramfs_paths.extend(argv.next()),
             "--cpus" => cpus = argv.next().context("--cpus needs a number")?.parse()?,
+            "--memory" => {
+                let size = argv.next().context("--memory needs a size (256M to 4G)")?;
+                memory = Some(log::parse_size(&size).and_then(program_memory::check).context("--memory")?);
+            }
+            option @ ("--disk-write-total" | "--disk-write-rate") => {
+                let size = argv.next().with_context(|| format!("{option} needs a size (1M or more)"))?;
+                let bytes = log::parse_size(&size).and_then(limits::check).with_context(|| option.to_string())?;
+                *(if option == "--disk-write-rate" { &mut disk_write_rate } else { &mut disk_write_total }) = Some(bytes);
+            }
+            "--network-total" => {
+                let size = argv.next().context("--network-total needs a size (1M or more)")?;
+                network_total = Some(log::parse_size(&size).and_then(limits::check).context("--network-total")?);
+            }
+            option @ ("--network-download-rate" | "--network-upload-rate") => {
+                let size = argv.next().with_context(|| format!("{option} needs a size (10K or more)"))?;
+                let bytes = log::parse_size(&size).and_then(limits::check_network_rate).with_context(|| option.to_string())?;
+                *(if option == "--network-upload-rate" { &mut upload_rate } else { &mut download_rate }) = Some(bytes);
+            }
             "--mount" => {
-                let spec = argv.next().context("--mount needs HOST:GUEST[:ro]")?;
-                mounts.push(parse_mount(&spec, mounts.len())?);
+                let spec = argv.next().context("--mount needs HOST:GUEST[:OPTIONS]")?;
+                mounts.push(mounts::Mount::parse(&spec, mounts.len())?);
             }
             // As the app's lists are: trimmed, lower case, and refused when written wrong (below,
             // once every --network-presets is known).
@@ -965,6 +992,7 @@ fn main() -> Result<()> {
 
     let vsock = vsock::Vsock::new(3);
     let policy = std::sync::Arc::new(std::sync::RwLock::new(policy));
+    let net_limits = limits::NetLimits::new(network_total, download_rate, upload_rate);
     http::serve(
         &vsock,
         http::DEFAULT_PORT,
@@ -984,6 +1012,7 @@ fn main() -> Result<()> {
         }),
         None,
         egress.clone(),
+        net_limits.clone(),
     )?;
     // Host serial ports the command line shares (c-sh's serial: targets). No app to ask here:
     // only what --serial names, or any serial device for '*'.
@@ -1036,6 +1065,8 @@ fn main() -> Result<()> {
     let console = console::Console::new(columns, rows, console_writer());
     let mut devices: Vec<Box<dyn virtio::Device>> = vec![Box::new(console), vsock.device()];
 
+    let disk_writes = limits::DiskWrites::new(disk_write_total, disk_write_rate);
+
     // The guest's own sockets, through a NIC whose gateway is this process.
     if network {
         let stack = net::Stack::new(
@@ -1046,15 +1077,16 @@ fn main() -> Result<()> {
             None,
             None,
             egress.clone(),
+            net_limits,
         );
         devices.push(stack.device());
         args.extend(net::Stack::kernel_arguments());
     }
-    for share in mounts {
+    for mut mount in mounts {
         // The guest's /etc/rc mounts what the kernel command line names.
-        let option = if share.read_only { ":ro" } else { "" };
-        args.push(format!("collabo.mount={}:{}{option}", share.tag, share.guest_path));
-        devices.push(Box::new(fs::FsDevice::new(fs::Share { outside_links, ..share })?));
+        let (argument, device) = mount.device(outside_links, disk_writes.as_ref())?;
+        args.push(argument);
+        devices.push(device);
     }
     // /init lays the images over the initramfs.
     if let Some(images) = images {
@@ -1072,12 +1104,14 @@ fn main() -> Result<()> {
         exec_log,
         preempt,
         share_memory,
+        memory,
     })
     .context("booting the kernel")?;
 
     // Whatever is typed here goes to the guest's console (or it is the MCP client's).
     let input = machine.console_input();
     if !mcp {
+        let leaving = vsock.clone();
         std::thread::spawn(move || {
             let mut stdin = host_tty::input();
             let mut buffer = [0u8; 1024];
@@ -1093,6 +1127,7 @@ fn main() -> Result<()> {
                     match (raw, escaped, byte) {
                         (true, false, 0x1d) => escaped = true,
                         (true, true, b'q' | b'Q' | b'.') => {
+                            disk::settle(&leaving);
                             eprint!("\r\n[collabo-core] left the guest\r\n");
                             exit(0);
                         }
@@ -1120,10 +1155,11 @@ fn main() -> Result<()> {
             eprintln!("collabo-core: --mcp: waiting for an MCP client's messages on stdin (Ctrl-C ends it)");
         }
         let server = mcp::Server::new(vsock.clone(), about, run_log.clone());
-        let (stopper, left, serving) = (machine.stopper(), left.clone(), server.clone());
+        let (stopper, left, serving, vsock) = (machine.stopper(), left.clone(), server.clone(), vsock.clone());
         std::thread::spawn(move || {
             serving.serve(std::io::stdin().lock());
             left.store(true, std::sync::atomic::Ordering::SeqCst);
+            disk::settle(&vsock);
             stopper.stop();
         });
         server
@@ -1149,6 +1185,7 @@ fn main() -> Result<()> {
                 }
             }
             *result.lock().unwrap() = Some(outcome);
+            disk::settle(&vsock);
             stopper.stop();
         });
     }
@@ -1239,25 +1276,6 @@ mod tests {
             let takes_value = line.contains("argv.next()") || line.ends_with("=> {");
             assert_eq!(TAKES_VALUE.contains(&option.as_str()), takes_value, "{option} and TAKES_VALUE");
         }
-    }
-
-    #[test]
-    fn mounts_take_unix_and_windows_paths() {
-        let unix = parse_mount("/home/me/proj:/work", 0).unwrap();
-        assert_eq!(unix.host_path.to_string_lossy(), "/home/me/proj");
-        assert_eq!(unix.guest_path, "/work");
-        assert!(!unix.read_only);
-        assert_eq!(unix.tag, "mount0");
-
-        // A Windows host path carries a drive letter, so the guest path is taken from the right.
-        let windows = parse_mount(r"C:\Users\me\docs:/docs:ro", 1).unwrap();
-        assert_eq!(windows.host_path.to_string_lossy(), r"C:\Users\me\docs");
-        assert_eq!(windows.guest_path, "/docs");
-        assert!(windows.read_only);
-        assert_eq!(windows.tag, "mount1");
-
-        assert!(parse_mount("/only-a-host-path", 0).is_err());
-        assert!(parse_mount("/host:relative", 0).is_err());
     }
 
     #[test]

@@ -1,0 +1,130 @@
+wasmtime 37.0.3: Store::shared_memory_growing, a hook before memory.grow on a shared memory.
+
+A ResourceLimiter is not asked about shared memories ("Without a limiter being passed in"), and it
+could only answer from the store's data. collaboCore's guest programs grow shared memories with
+the instruction itself, and under a memory limit the guest's kernel has to make room for the pages
+first (engine/src/program_memory.rs), which means running the store's WebAssembly before the
+growth: so the hook gets the store, as an epoch callback does, and runs before any lock is taken.
+
+Applied by engine/patch-crates.sh to the published package, in engine/crates (Cargo.toml's
+[patch.crates-io]).
+
+--- a/src/runtime/memory.rs
++++ b/src/runtime/memory.rs
+@@ -833,6 +833,17 @@
+         })
+     }
+ 
++    /// The embedder's handle to a store's shared memory.
++    #[cfg(feature = "threads")]
++    pub(crate) fn from_vm(vm: crate::runtime::vm::SharedMemory, engine: &Engine) -> Self {
++        let page_size_log2 = vm.ty().page_size_log2;
++        Self {
++            vm,
++            engine: engine.clone(),
++            page_size_log2,
++        }
++    }
++
+     /// Return the type of the shared memory.
+     pub fn ty(&self) -> MemoryType {
+         MemoryType::from_wasmtime_memory(&self.vm.ty())
+--- a/src/runtime/store.rs
++++ b/src/runtime/store.rs
+@@ -230,6 +230,11 @@
+     }
+ }
+ 
++/// What [`Store::shared_memory_growing`] takes.
++#[cfg(feature = "threads")]
++pub type SharedMemoryGrowing<T> =
++    fn(StoreContextMut<'_, T>, &crate::SharedMemory, u64) -> Result<bool>;
++
+ /// Internal contents of a `Store<T>` that live on the heap.
+ ///
+ /// The members of this struct are those that need to be generic over `T`, the
+@@ -244,6 +249,8 @@
+     #[cfg(target_has_atomic = "64")]
+     epoch_deadline_behavior:
+         Option<Box<dyn FnMut(StoreContextMut<T>) -> Result<UpdateDeadline> + Send + Sync>>,
++    #[cfg(feature = "threads")]
++    shared_memory_growing: Option<SharedMemoryGrowing<T>>,
+     // for comments about `ManuallyDrop`, see `Store::into_data`
+     data: ManuallyDrop<T>,
+ }
+@@ -703,6 +710,8 @@
+             call_hook: None,
+             #[cfg(target_has_atomic = "64")]
+             epoch_deadline_behavior: None,
++            #[cfg(feature = "threads")]
++            shared_memory_growing: None,
+             data: ManuallyDrop::new(data),
+         });
+ 
+@@ -1088,6 +1097,18 @@
+         self.inner.epoch_deadline_callback(Box::new(callback));
+     }
+ 
++    /// Calls `growing` whenever WebAssembly in this store executes
++    /// `memory.grow` on a shared memory, before the memory grows: with the
++    /// memory and the pages asked for (never 0). `false` makes the instruction
++    /// fail (-1), an error traps. (A [`ResourceLimiter`](crate::ResourceLimiter)
++    /// is not asked about shared memories.) No lock is held during the call, and
++    /// it may run WebAssembly in this store, whose own `memory.grow`s call it
++    /// again: hence a plain function.
++    #[cfg(feature = "threads")]
++    pub fn shared_memory_growing(&mut self, growing: SharedMemoryGrowing<T>) {
++        self.inner.shared_memory_growing = Some(growing);
++    }
++
+     /// Set an exception as the currently pending exception, and
+     /// return an error that propagates the throw.
+     ///
+@@ -2531,6 +2552,15 @@
+         )
+     }
+ 
++    #[cfg(feature = "threads")]
++    fn shared_memory_growing(&mut self, memory: &vm::SharedMemory, delta: u64) -> Result<bool> {
++        let Some(growing) = self.shared_memory_growing else {
++            return Ok(true);
++        };
++        let memory = crate::SharedMemory::from_vm(memory.clone(), self.engine());
++        growing((&mut *self).as_context_mut(), &memory, delta)
++    }
++
+     #[cfg(target_has_atomic = "64")]
+     fn new_epoch_updated_deadline(&mut self) -> Result<UpdateDeadline> {
+         // Temporarily take the configured behavior to avoid mutably borrowing
+--- a/src/runtime/vm.rs
++++ b/src/runtime/vm.rs
+@@ -215,6 +215,11 @@
+         &mut self,
+     ) -> (Option<StoreResourceLimiter<'_>>, &mut StoreOpaque);
+ 
++    /// Asked before `memory.grow` grows a shared memory by `delta` pages:
++    /// whether it may.
++    #[cfg(feature = "threads")]
++    fn shared_memory_growing(&mut self, memory: &SharedMemory, delta: u64) -> Result<bool>;
++
+     /// Callback invoked whenever an instance observes a new epoch
+     /// number. Cannot fail; cooperative epoch-based yielding is
+     /// completely semantically transparent. Returns the new deadline.
+--- a/src/runtime/vm/libcalls.rs
++++ b/src/runtime/vm/libcalls.rs
+@@ -219,6 +219,15 @@
+     memory_index: u32,
+ ) -> Result<Option<AllocationSize>> {
+     let memory_index = DefinedMemoryIndex::from_u32(memory_index);
++    #[cfg(feature = "threads")]
++    if delta > 0 {
++        let memory = store.instance(instance).get_defined_memory(memory_index);
++        if let Some(memory) = memory.as_shared_memory().cloned() {
++            if !store.shared_memory_growing(&memory, delta)? {
++                return Ok(None);
++            }
++        }
++    }
+     let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+     let limiter = limiter.as_mut();
+     block_on!(store, async |store| {

@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::limits::{NetLimits, USED_UP};
 use crate::egress::Egress;
 use crate::presets::Presets;
 use crate::vsock::{Vsock, VsockStream};
@@ -791,7 +792,7 @@ const IDLE_READ: Duration = Duration::from_secs(1800);
 /// The last of the connector chain: each wait for input lasts this long at most (or the phase's
 /// own deadline, when nearer). A read that waits that long fails as a timeout.
 #[derive(Debug)]
-struct Idle(Duration);
+struct Idle(Duration, Option<Arc<NetLimits>>);
 
 impl<In: ureq::unversioned::transport::Transport + 'static> ureq::unversioned::transport::Connector<In> for Idle {
     type Out = IdleTransport;
@@ -801,12 +802,29 @@ impl<In: ureq::unversioned::transport::Transport + 'static> ureq::unversioned::t
         _: &ureq::unversioned::transport::ConnectionDetails,
         chained: Option<In>,
     ) -> std::result::Result<Option<IdleTransport>, ureq::Error> {
-        Ok(chained.map(|inner| IdleTransport(Box::new(inner), self.0)))
+        Ok(chained.map(|inner| IdleTransport(Box::new(inner), self.0, self.1.clone())))
     }
 }
 
+/// (And, outermost as it is, where the guest's network limits see what goes by.)
 #[derive(Debug)]
-struct IdleTransport(Box<dyn ureq::unversioned::transport::Transport>, Duration);
+struct IdleTransport(Box<dyn ureq::unversioned::transport::Transport>, Duration, Option<Arc<NetLimits>>);
+
+/// The network limit is used up: the exchange ends.
+#[derive(Debug)]
+struct UsedUp;
+
+impl std::fmt::Display for UsedUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(USED_UP)
+    }
+}
+
+impl std::error::Error for UsedUp {}
+
+/// The longest one write of a request waits for the server, with an upload rate: ureq's limits
+/// for sending a whole request would count the waiting for the rate.
+const IDLE_WRITE: Duration = Duration::from_secs(120);
 
 impl ureq::unversioned::transport::Transport for IdleTransport {
     fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
@@ -814,11 +832,22 @@ impl ureq::unversioned::transport::Transport for IdleTransport {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: ureq::unversioned::transport::NextTimeout) -> std::result::Result<(), ureq::Error> {
-        self.0.transmit_output(amount, timeout)
+        let Some(limits) = &self.2 else { return self.0.transmit_output(amount, timeout) };
+        if !limits.uploading(amount) {
+            return Err(ureq::Error::Other(Box::new(UsedUp)));
+        }
+        self.0.transmit_output(amount, idle_capped(timeout, IDLE_WRITE))
     }
 
     fn await_input(&mut self, timeout: ureq::unversioned::transport::NextTimeout) -> std::result::Result<bool, ureq::Error> {
-        self.0.await_input(idle_capped(timeout, self.1))
+        let Some(limits) = &self.2 else { return self.0.await_input(idle_capped(timeout, self.1)) };
+        let before = self.0.buffers().input().len();
+        let more = self.0.await_input(idle_capped(timeout, self.1))?;
+        let came = self.0.buffers().input().len().saturating_sub(before);
+        match came == 0 || limits.downloaded(came) {
+            true => Ok(more),
+            false => Err(ureq::Error::Other(Box::new(UsedUp))),
+        }
     }
 
     fn is_open(&mut self) -> bool {
@@ -847,7 +876,7 @@ struct Agents {
     unverified: ureq::Agent,
 }
 
-fn agent(roots: ureq::tls::RootCerts, verify: bool, policy: Arc<RwLock<Policy>>, egress: &Egress) -> ureq::Agent {
+fn agent(roots: ureq::tls::RootCerts, verify: bool, policy: Arc<RwLock<Policy>>, egress: &Egress, limits: Option<Arc<NetLimits>>) -> ureq::Agent {
     use ureq::unversioned::transport::Connector;
     let resolver = PolicyResolver { policy, inner: Default::default(), egress: egress.clone() };
     let mut config = ureq::Agent::config_builder()
@@ -864,10 +893,13 @@ fn agent(roots: ureq::tls::RootCerts, verify: bool, policy: Arc<RwLock<Policy>>,
             .max_redirects(0)
             // 404 is an answer, not a failure: the guest gets the status like a browser does.
             .http_status_as_error(false);
+    if limits.is_some() {
+        config = config.timeout_send_request(None).timeout_send_body(None);
+    }
     match egress {
         Egress::Host => ureq::Agent::with_parts(
             config.build(),
-            ureq::unversioned::transport::DefaultConnector::default().chain(Idle(IDLE_READ)),
+            ureq::unversioned::transport::DefaultConnector::default().chain(Idle(IDLE_READ, limits)),
             resolver,
         ),
         // Through the tunnel: the connection is opened there, then TLS as ureq does it. This
@@ -878,7 +910,7 @@ fn agent(roots: ureq::tls::RootCerts, verify: bool, policy: Arc<RwLock<Policy>>,
                 config.build(),
                 ().chain(crate::egress::VpnConnector(egress.clone()))
                     .chain(ureq::unversioned::transport::RustlsConnector::default())
-                    .chain(Idle(IDLE_READ)),
+                    .chain(Idle(IDLE_READ, limits)),
                 resolver,
             )
         }
@@ -886,19 +918,19 @@ fn agent(roots: ureq::tls::RootCerts, verify: bool, policy: Arc<RwLock<Policy>>,
 }
 
 /// Serves the guest's HTTP API on `port`, one thread per request.
-pub fn serve(vsock: &Vsock, port: u32, policy: Arc<RwLock<Policy>>, observer: Option<Observer>, asker: Option<Asker>, egress: Egress) -> Result<()> {
+pub fn serve(vsock: &Vsock, port: u32, policy: Arc<RwLock<Policy>>, observer: Option<Observer>, asker: Option<Asker>, egress: Egress, limits: Option<Arc<NetLimits>>) -> Result<()> {
     let roots = root_certificates()?;
     let agents = Agents {
-        verified: agent(roots.clone(), true, policy.clone(), &egress),
-        unverified: agent(roots, false, policy.clone(), &egress),
+        verified: agent(roots.clone(), true, policy.clone(), &egress, limits.clone()),
+        unverified: agent(roots, false, policy.clone(), &egress, limits.clone()),
     };
     vsock.listen(port, move |stream| {
-        let (policy, agents, observer, asker) = (policy.clone(), agents.clone(), observer.clone(), asker.clone());
+        let (policy, agents, observer, asker, limits) = (policy.clone(), agents.clone(), observer.clone(), asker.clone(), limits.clone());
         std::thread::spawn(move || {
             // A copy: the request keeps the policy it started with, and a question to the user
             // must not hold the lock policy.update needs.
             let policy = policy.read().unwrap().clone();
-            if let Err(error) = handle(&stream, &policy, &agents, observer.as_ref(), asker.as_ref()) {
+            if let Err(error) = handle(&stream, &policy, &agents, observer.as_ref(), asker.as_ref(), limits.as_deref()) {
                 eprintln!("collabo-core: http bridge: {error:#}");
             }
         });
@@ -1023,7 +1055,7 @@ fn origin(url: &str) -> String {
 }
 
 /// Serves one connection. Every failure is reported to the guest in the protocol's own words.
-fn handle(stream: &VsockStream, policy: &Policy, agents: &Agents, observer: Option<&Observer>, asker: Option<&Asker>) -> Result<()> {
+fn handle(stream: &VsockStream, policy: &Policy, agents: &Agents, observer: Option<&Observer>, asker: Option<&Asker>, limits: Option<&NetLimits>) -> Result<()> {
     let mut head_sent = false;
     let mut blocked = false;
     let mut unverified = false;
@@ -1034,6 +1066,9 @@ fn handle(stream: &VsockStream, policy: &Policy, agents: &Agents, observer: Opti
         seen = Some((request.method.clone(), request.url.clone()));
         unverified = request.https && (policy.skip_tls_verify || !request.verify_tls);
         let body = read_body(stream, rest, request.content_length)?;
+        if limits.is_some_and(|limits| limits.used_up()) {
+            return fail("quota", USED_UP);
+        }
 
         // A hop the lists refuse, or the app (`ask`) does not allow.
         let refusal = |host: &str, https: bool| -> Option<String> {
@@ -1129,6 +1164,7 @@ fn handle(stream: &VsockStream, policy: &Policy, agents: &Agents, observer: Opti
                         blocked = true;
                         return fail("denied", reason);
                     }
+                    Err(ureq::Error::Other(error)) if error.is::<UsedUp>() => return fail("quota", USED_UP),
                     Err(error) => return fail("network", policy.redact(&error.to_string())),
                 }
             };
@@ -1190,6 +1226,9 @@ fn handle(stream: &VsockStream, policy: &Policy, agents: &Agents, observer: Opti
                     Ok(read) => read,
                     Err(error) if matches!(error.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()), Some(ureq::Error::Timeout(_))) => {
                         return fail("timeout", format!("the server sent nothing for {} minutes", IDLE_READ.as_secs() / 60))
+                    }
+                    Err(error) if matches!(error.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()), Some(ureq::Error::Other(inner)) if inner.is::<UsedUp>()) => {
+                        return fail("quota", USED_UP)
                     }
                     Err(error) => return fail("network", format!("response body interrupted: {error}")),
                 };
@@ -1287,7 +1326,7 @@ mod tests {
     fn idle_agent(idle: Duration) -> ureq::Agent {
         ureq::Agent::with_parts(
             ureq::Agent::config_builder().http_status_as_error(false).build(),
-            ureq::unversioned::transport::Connector::chain(ureq::unversioned::transport::DefaultConnector::default(), Idle(idle)),
+            ureq::unversioned::transport::Connector::chain(ureq::unversioned::transport::DefaultConnector::default(), Idle(idle, None)),
             ureq::unversioned::resolver::DefaultResolver::default(),
         )
     }
@@ -1351,7 +1390,7 @@ mod tests {
         // the outermost transport says it is TLS.
         let (url, ca) = tls_server();
         let policy = Arc::new(RwLock::new(Policy { allow_loopback: true, ..Policy::default() }));
-        let mut response = agent(ureq::tls::RootCerts::new_with_certs(&[ca]), true, policy, &Egress::Host).get(&url).call().unwrap();
+        let mut response = agent(ureq::tls::RootCerts::new_with_certs(&[ca]), true, policy, &Egress::Host, None).get(&url).call().unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.body_mut().read_to_string().unwrap(), "secure");
     }

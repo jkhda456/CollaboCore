@@ -10,17 +10,20 @@
 //! down those names, and no step of it follows a link (share_dir.rs). So a folder that was moved
 //! takes everything under it along, and a link put where something else was leads nowhere,
 //! whoever put it there: this guest, another mount of the same folder, a program of the host.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{bail, Result};
 use wasmtime::SharedMemory;
 
 pub(crate) use crate::share_dir::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
-use crate::share_dir::{Dir, Kind, Open, SetTime, Stat, ITSELF};
-use crate::virtio::{write_bytes, Device, Queue};
+use crate::limits::DiskWrites;
+use crate::share_dir::{Dir, Kind, Open, SetTime, Stat, Version, ITSELF};
+use crate::virtio::{write_bytes, Chain, Device, Queue};
 
 const IN_HEADER_SIZE: usize = 40;
 pub(crate) const OUT_HEADER_SIZE: usize = 16;
@@ -62,6 +65,7 @@ pub(crate) const OP_BATCH_FORGET: u32 = 42;
 
 const INIT_ASYNC_READ: u32 = 1;
 const INIT_BIG_WRITES: u32 = 1 << 5;
+const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 const INIT_AUTO_INVAL_DATA: u32 = 1 << 12;
 const INIT_MAX_PAGES: u32 = 1 << 22;
 const INIT_EXT: u32 = 1 << 30;
@@ -299,12 +303,16 @@ struct NodeRecord {
     lookups: u64,
     handles: u32,
     children: u32,
+    /// The file all that the guest holds of this node in its page cache is of, as of the last OPEN.
+    cached: Option<Version>,
 }
 
 struct HandleRecord {
     node: u64,
     directory: bool,
     file: Option<File>,
+    /// Which file it is, not only by its name (which another may have by now).
+    file_id: Option<(u64, u64)>,
     /// A directory's names as its first READDIR read them, which the later ones continue: see
     /// OP_READDIR.
     listing: Option<Vec<String>>,
@@ -315,12 +323,12 @@ pub struct Share {
     /// The name the guest mounts: `mount -t virtiofs TAG /path`.
     pub tag: String,
     pub host_path: PathBuf,
-    /// Where the guest mounts it.
-    pub guest_path: String,
     pub read_only: bool,
     /// Whether the guest may leave links on the host that lead out of the folder. Otherwise it
     /// keeps them, but as marked files (share_dir.rs), which no program of the host follows.
     pub outside_links: bool,
+    /// What may be written, all shares together.
+    pub limit: Option<Arc<DiskWrites>>,
 }
 
 /// Whether a link to `target`, in a folder `depth` folders below the share's, leads to something
@@ -357,6 +365,8 @@ pub struct FsDevice {
     handles: HashMap<u64, HandleRecord>,
     next_node: u64,
     next_handle: u64,
+    /// Writes that came too soon for the limit (limits.rs), with their time and queue, in order.
+    held: VecDeque<(Instant, u16, Chain)>,
 }
 
 /// Whether a link in `dir`, or below it, leads out of the share once `dir`, now `was` folders
@@ -408,8 +418,9 @@ impl FsDevice {
             handles: HashMap::new(),
             next_node: 2,
             next_handle: 1,
+            held: VecDeque::new(),
         };
-        device.nodes.insert(1, NodeRecord { name: String::new(), parent: 1, gone: false, lookups: 1, handles: 0, children: 0 });
+        device.nodes.insert(1, NodeRecord { name: String::new(), parent: 1, gone: false, lookups: 1, handles: 0, children: 0, cached: None });
         Ok(device)
     }
 
@@ -476,7 +487,7 @@ impl FsDevice {
         let id = self.next_node;
         self.next_node += 1;
         self.ids.insert(key, id);
-        self.nodes.insert(id, NodeRecord { name: name.to_string(), parent, gone: false, lookups: 0, handles: 0, children: 0 });
+        self.nodes.insert(id, NodeRecord { name: name.to_string(), parent, gone: false, lookups: 0, handles: 0, children: 0, cached: None });
         if let Some(record) = self.nodes.get_mut(&parent) {
             record.children += 1;
         }
@@ -528,11 +539,26 @@ impl FsDevice {
     fn add_handle(&mut self, node: u64, directory: bool, file: Option<File>) -> u64 {
         let fh = self.next_handle;
         self.next_handle += 1;
-        self.handles.insert(fh, HandleRecord { node, directory, file, listing: None });
+        let file_id = file.as_ref().and_then(Version::of).map(|version| version.id);
+        self.handles.insert(fh, HandleRecord { node, directory, file, file_id, listing: None });
         if let Some(record) = self.nodes.get_mut(&node) {
             record.handles += 1;
         }
         fh
+    }
+
+    /// The open flags for `file`, just opened at the node: whether what the guest has of it in its page
+    /// cache is still the file's (without FOPEN_KEEP_CACHE it drops that and reads all again). It is
+    /// when the file is the one of the last OPEN and has not changed since, however it was read
+    /// meanwhile. (The guest's own writes count as changes: they are the host's to order.)
+    fn open_flags(&mut self, node: u64, file: &File) -> u32 {
+        let now = Version::of(file).filter(Version::settled);
+        // A handle of the file that had this name before goes on filling the same page cache.
+        let mixed = self.handles.values().any(|open| open.node == node && open.file_id != now.map(|version| version.id));
+        let Some(record) = self.nodes.get_mut(&node) else { return 0 };
+        let keep = now.is_some() && record.cached == now && !mixed;
+        record.cached = now.filter(|_| !mixed);
+        if keep { FOPEN_KEEP_CACHE } else { 0 }
     }
 
     fn remove_handle(&mut self, fh: u64) {
@@ -740,14 +766,19 @@ impl FsDevice {
                     self.writable()?;
                 }
                 if valid & SETATTR_SIZE != 0 {
+                    let limit = self.share.limit.clone();
+                    let set_len = |file: &File| match grow(limit.as_deref(), file, size) {
+                        true => Ok(file.set_len(size)?),
+                        false => Err(FsError(ENOSPC)),
+                    };
                     // Truncating through the handle keeps an open file's position valid.
                     if valid & SETATTR_FH != 0 {
-                        self.handle(fh, false)?.file.as_ref().ok_or(FsError(EBADF))?.set_len(size)?;
+                        set_len(self.handle(fh, false)?.file.as_ref().ok_or(FsError(EBADF))?)?;
                     } else if let Some(file) = self.left_open(nodeid) {
-                        file.set_len(size)?;
+                        set_len(file)?;
                     } else {
                         let (dir, name) = self.place(nodeid)?;
-                        dir.open(name, &Open { write: true, ..Default::default() })?.set_len(size)?;
+                        set_len(&dir.open(name, &Open { write: true, ..Default::default() })?)?;
                     }
                 }
                 #[cfg(unix)]
@@ -854,8 +885,9 @@ impl FsDevice {
                 let how = self.how(flags)?;
                 let (dir, name) = self.place(nodeid)?;
                 let file = dir.open(name, &how)?;
+                let flags = self.open_flags(nodeid, &file);
                 let fh = self.add_handle(nodeid, false, Some(file));
-                out.u64(fh).u32(0).i32(-1);
+                out.u64(fh).u32(flags).i32(-1);
             }
             OP_OPENDIR => {
                 self.dir(nodeid)?;
@@ -903,9 +935,20 @@ impl FsDevice {
                 let offset = body.u64()?;
                 let size = body.u32()? as usize;
                 body.skip(4 + 8 + 4 + 4)?; // write_flags, lock_owner, flags, padding
-                let data = body.take(size)?.to_vec();
+                let mut data = body.take(size)?.to_vec();
+                let limit = self.share.limit.clone();
                 let record = self.handles.get_mut(&fh).filter(|record| !record.directory).ok_or(FsError(EBADF))?;
                 let file = record.file.as_mut().ok_or(FsError(EBADF))?;
+                if let Some(limit) = limit.filter(|_| size > 0) {
+                    if !grow(Some(&limit), file, offset) {
+                        return Err(FsError(ENOSPC));
+                    }
+                    // What still fits is written, as on a full disk.
+                    data.truncate(limit.count(size as u64) as usize);
+                    if data.is_empty() {
+                        return Err(FsError(ENOSPC));
+                    }
+                }
                 file.seek(SeekFrom::Start(offset))?;
                 file.write_all(&data)?;
                 out.u32(data.len() as u32).u32(0);
@@ -982,10 +1025,15 @@ impl FsDevice {
             OP_STATFS => {
                 // The host filesystem's real numbers need a platform call; report a large,
                 // fixed size instead, and let a real write fail with the host's own error.
+                // (With a limit on what may be written: that, and what is left of it.)
                 const BLOCKS: u64 = 1 << 24; // 64 GiB of 4 KiB blocks
-                out.u64(BLOCKS)
-                    .u64(BLOCKS / 2)
-                    .u64(BLOCKS / 2)
+                let (blocks, free) = match self.share.limit.as_ref().and_then(|limit| limit.space()) {
+                    Some((total, left)) => (total / 4096, left / 4096),
+                    None => (BLOCKS, BLOCKS / 2),
+                };
+                out.u64(blocks)
+                    .u64(free)
+                    .u64(free)
                     .u64(1 << 20)
                     .u64(1 << 20)
                     .u32(4096)
@@ -1065,6 +1113,35 @@ fn sync(file: &std::fs::File, data_only: bool) -> std::io::Result<()> {
     }
 }
 
+/// Counts the hole that a file gets when it is made to reach `end`, where the host's file system
+/// may give it real space (NTFS does; elsewhere a hole is none). False: there is no room for it.
+fn grow(limit: Option<&DiskWrites>, file: &File, end: u64) -> bool {
+    let Some(limit) = limit.filter(|_| cfg!(windows)) else { return true };
+    let hole = file.metadata().map_or(0, |metadata| end.saturating_sub(metadata.len()));
+    if hole == 0 {
+        return true;
+    }
+    limit.space().is_none_or(|(_, left)| hole <= left) && limit.count(hole) == hole
+}
+
+/// The bytes a request has for a file: 0 for all but WRITE.
+fn written_by(chain: &Chain, memory: &SharedMemory) -> u64 {
+    const WRITE_IN_SIZE: u64 = 40;
+    let request = || chain.buffers.iter().filter(|buffer| !buffer.writable);
+    // (the header's second word; the guest's driver has it in the first buffer)
+    let opcode = request()
+        .next()
+        .filter(|header| header.length >= 8)
+        .and_then(|header| crate::machine::guest_bytes(memory, header.address as u32, 8))
+        .map(|header| u32::from_le_bytes(header[4..].try_into().unwrap()));
+    match opcode {
+        Some(OP_WRITE) => {
+            request().map(|buffer| buffer.length as u64).sum::<u64>().saturating_sub(IN_HEADER_SIZE as u64 + WRITE_IN_SIZE)
+        }
+        _ => 0,
+    }
+}
+
 impl Device for FsDevice {
     fn device_id(&self) -> u32 {
         26
@@ -1074,8 +1151,45 @@ impl Device for FsDevice {
         config(&self.share.tag)
     }
 
-    fn notify(&mut self, _queue_index: u16, queue: &mut Queue, memory: &SharedMemory) -> Result<Vec<u32>> {
-        serve(self, queue, memory)
+    fn notify(&mut self, queue_index: u16, queue: &mut Queue, memory: &SharedMemory) -> Result<Vec<u32>> {
+        let Some(limit) = self.share.limit.clone().filter(|_| !self.share.read_only) else {
+            return serve(self, queue, memory);
+        };
+        let mut irqs = Vec::new();
+        while let Some(chain) = queue.pop()? {
+            // Counted by what the request holds, not by what it says.
+            let wait = match written_by(&chain, memory) {
+                0 => None,
+                bytes => limit.wait(bytes),
+            };
+            match wait {
+                Some(time) => self.held.push_back((time, queue_index, chain)),
+                None => irqs.push(finish(self, queue, chain, memory)?),
+            }
+        }
+        Ok(irqs)
+    }
+
+    /// The writes whose time has come.
+    fn poll(&mut self, queues: &mut [Option<Queue>], memory: &SharedMemory) -> Result<Vec<u32>> {
+        let mut irqs = Vec::new();
+        while self.held.front().is_some_and(|(time, ..)| *time <= Instant::now()) {
+            let Some((_, queue_index, chain)) = self.held.pop_front() else { break };
+            if let Some(Some(queue)) = queues.get_mut(queue_index as usize) {
+                irqs.push(finish(self, queue, chain, memory)?);
+            }
+        }
+        Ok(irqs)
+    }
+
+    fn attach_waker(&mut self, waker: crate::machine::Waker) {
+        if let Some(limit) = &self.share.limit {
+            limit.attach_waker(waker);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.held.clear();
     }
 }
 
@@ -1105,36 +1219,41 @@ pub(crate) fn config(tag: &str) -> Vec<u8> {
 pub(crate) fn serve(server: &mut impl Server, queue: &mut Queue, memory: &SharedMemory) -> Result<Vec<u32>> {
     let mut irqs = Vec::new();
     while let Some(chain) = queue.pop()? {
-        let mut request = Vec::new();
-        let mut capacity = 0usize;
-        let mut targets = Vec::new();
-        for buffer in &chain.buffers {
-            if buffer.writable {
-                capacity += buffer.length as usize;
-                targets.push((buffer.address, buffer.length as usize));
-            } else {
-                match crate::machine::guest_bytes(memory, buffer.address as u32, buffer.length) {
-                    Some(bytes) => request.extend_from_slice(&bytes),
-                    None => bail!("virtio-fs request buffer outside guest memory"),
-                }
-            }
-        }
-
-        let (unique, response) = answer(server, &request, capacity);
-        let written = match capacity >= OUT_HEADER_SIZE {
-            true => {
-                let mut bytes = Vec::with_capacity(OUT_HEADER_SIZE + response.1.len());
-                bytes.extend_from_slice(&((OUT_HEADER_SIZE + response.1.len()) as u32).to_le_bytes());
-                bytes.extend_from_slice(&response.0.to_le_bytes());
-                bytes.extend_from_slice(&unique.to_le_bytes());
-                bytes.extend_from_slice(&response.1);
-                scatter(memory, &targets, &bytes)?
-            }
-            false => 0,
-        };
-        irqs.push(queue.release(chain, written as u32)?);
+        irqs.push(finish(server, queue, chain, memory)?);
     }
     Ok(irqs)
+}
+
+/// Answers one request. Returns the IRQ to raise.
+fn finish(server: &mut impl Server, queue: &mut Queue, chain: Chain, memory: &SharedMemory) -> Result<u32> {
+    let mut request = Vec::new();
+    let mut capacity = 0usize;
+    let mut targets = Vec::new();
+    for buffer in &chain.buffers {
+        if buffer.writable {
+            capacity += buffer.length as usize;
+            targets.push((buffer.address, buffer.length as usize));
+        } else {
+            match crate::machine::guest_bytes(memory, buffer.address as u32, buffer.length) {
+                Some(bytes) => request.extend_from_slice(&bytes),
+                None => bail!("virtio-fs request buffer outside guest memory"),
+            }
+        }
+    }
+
+    let (unique, response) = answer(server, &request, capacity);
+    let written = match capacity >= OUT_HEADER_SIZE {
+        true => {
+            let mut bytes = Vec::with_capacity(OUT_HEADER_SIZE + response.1.len());
+            bytes.extend_from_slice(&((OUT_HEADER_SIZE + response.1.len()) as u32).to_le_bytes());
+            bytes.extend_from_slice(&response.0.to_le_bytes());
+            bytes.extend_from_slice(&unique.to_le_bytes());
+            bytes.extend_from_slice(&response.1);
+            scatter(memory, &targets, &bytes)?
+        }
+        false => 0,
+    };
+    queue.release(chain, written as u32)
 }
 
 /// Parses one request and produces `(unique, (error, payload))`.
@@ -1213,7 +1332,7 @@ mod tests {
     impl Guest {
         /// (With links as the guest asks for them, for the tests to have links that lead out.)
         fn new(path: &std::path::Path, read_only: bool) -> Guest {
-            let share = Share { tag: "t".into(), host_path: path.into(), guest_path: "/work".into(), read_only, outside_links: true };
+            let share = Share { tag: "t".into(), host_path: path.into(), read_only, outside_links: true, limit: None };
             Guest(FsDevice::new(share).unwrap())
         }
 
@@ -1332,6 +1451,47 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(outside.join("victim")).unwrap().permissions().mode() & 0o111, 0);
         }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// OPEN lets the guest keep what it has of a file only while the file is the same and unchanged.
+    #[test]
+    fn the_page_cache_is_kept_while_the_file_is_the_same() {
+        let base = std::env::temp_dir().join(format!("collabo-fs-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (file, other) = (base.join("file"), base.join("other"));
+        std::fs::write(&file, "one").unwrap();
+        std::fs::write(&other, "two").unwrap();
+        let times = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let mut guest = Guest::new(&base, false);
+        let node = guest.lookup(1, "file").unwrap();
+        // (the handle, and whether the cache stays)
+        let open = |guest: &mut Guest| {
+            let out = guest.ask(OP_OPEN, node, &numbers(&[0, 0])).unwrap();
+            (u64::from_le_bytes(out[..8].try_into().unwrap()), out[8] & 2 != 0)
+        };
+        assert!([open(&mut guest).1, open(&mut guest).1] == [false; 2], "just written: a change could still go unseen");
+        let settle = || std::thread::sleep(std::time::Duration::from_millis(3100));
+        settle();
+        let (old, first) = open(&mut guest);
+        assert!(!first);
+        assert!([open(&mut guest).1, open(&mut guest).1] == [true; 2]);
+        // changed in place, its size and mtime as they were
+        std::fs::write(&file, "ONE").unwrap();
+        File::options().write(true).open(&file).unwrap().set_modified(times).unwrap();
+        assert!(!open(&mut guest).1);
+        settle();
+        assert!([open(&mut guest).1, open(&mut guest).1] == [false, true]);
+        // another file under the name, while a handle of the one before still reads into the cache
+        std::fs::rename(&other, &file).unwrap();
+        settle();
+        assert!([open(&mut guest).1, open(&mut guest).1] == [false; 2]);
+        for fh in 1..=guest.0.next_handle {
+            guest.ask(OP_RELEASE, node, &fh.to_le_bytes()).ok();
+        }
+        assert!(guest.0.handles.is_empty() && old != 0);
+        assert!([open(&mut guest).1, open(&mut guest).1] == [false, true]);
         std::fs::remove_dir_all(base).unwrap();
     }
 

@@ -67,6 +67,7 @@ use crate::dns;
 use crate::egress::{Egress, Stream};
 use crate::http::{Asker, Policy};
 use crate::intercept::Interceptor;
+use crate::limits::{NetLimits, USED_UP};
 use crate::machine::Waker;
 use crate::virtio::{write_bytes, Device, Queue};
 
@@ -911,6 +912,8 @@ pub struct Stack {
     dns_asking: Mutex<HashSet<String>>,
     /// Where allowed traffic goes out: this computer, or the VPN.
     egress: Egress,
+    /// How much of it, and how fast (limits.rs).
+    limits: Option<Arc<NetLimits>>,
 }
 
 const MAX_PINGS: usize = 32;
@@ -940,6 +943,7 @@ impl Stack {
         asker: Option<Asker>,
         interceptor: Option<Arc<Interceptor>>,
         egress: Egress,
+        limits: Option<Arc<NetLimits>>,
     ) -> Arc<Stack> {
         let stack = Arc::new(Stack {
             policy,
@@ -957,7 +961,16 @@ impl Stack {
             dns_questions: AtomicUsize::new(0),
             dns_asking: Mutex::new(HashSet::new()),
             egress,
+            limits,
         });
+        if let Some(limits) = &stack.limits {
+            let weak = Arc::downgrade(&stack);
+            limits.at_the_end(move || {
+                if let Some(stack) = weak.upgrade() {
+                    stack.end_all(USED_UP);
+                }
+            });
+        }
         let (weak, timer) = (Arc::downgrade(&stack), stack.timer.clone());
         std::thread::Builder::new()
             .name("net-timers".into())
@@ -968,6 +981,32 @@ impl Stack {
             })
             .expect("a thread for the network's timers");
         stack
+    }
+
+    /// Resets every connection.
+    fn end_all(&self, reason: &str) {
+        let mut closed = Vec::new();
+        {
+            let mut connections = self.connections.lock().unwrap();
+            let mut frames = Vec::new();
+            for key in connections.keys().copied().collect::<Vec<_>>() {
+                let Some(connection) = connections.get_mut(&key) else { continue };
+                let sequence = connection.send_next;
+                frames.push(connection.segment(sequence, RST | ACK, &[]));
+                closed.push((connection.id, connection.guest_target.to_string(), connection.port));
+                self.forget(&mut connections, &key);
+            }
+            self.queue(frames);
+        }
+        self.wake();
+        for (id, ip, port) in closed {
+            self.report(Event::Connect { id, ip, port, phase: "closed", blocked: false, reason: Some(reason.into()) });
+        }
+    }
+
+    /// Whether the guest has moved all the data it may.
+    fn used_up(&self) -> bool {
+        self.limits.as_ref().is_some_and(|limits| limits.used_up())
     }
 
     /// The device to give the machine.
@@ -1140,6 +1179,7 @@ impl Stack {
     fn ping(&self, destination: Ipv4Addr, request: &[u8]) {
         let ip = destination.to_string();
         let refused = match self.decide(destination, destination, None) {
+            _ if self.used_up() => Some(USED_UP.into()),
             Decision::Allow => None,
             Decision::Refuse(reason) => Some(reason),
             Decision::Ask(what) => match self.asker.as_ref().is_some_and(|ask| ask("net", &what)) {
@@ -1154,6 +1194,9 @@ impl Stack {
         // sequence number back (this computer's socket uses others).
         match self.egress.ping(destination, &request[8..], PING_TIMEOUT) {
             Ok(Some(rtt)) => {
+                if self.limits.as_ref().is_some_and(|limits| !limits.count(2 * request.len())) {
+                    return;
+                }
                 self.send(echo_reply(destination, request));
                 self.report(Event::Ping { ip, rtt: Some(rtt), blocked: false, reason: None });
             }
@@ -1227,6 +1270,16 @@ impl Stack {
     /// the question goes nowhere), then every address in the answer: one it refuses is taken
     /// out, and an A or AAAA answer left with none is NXDOMAIN.
     fn answer_dns(self: &Arc<Stack>, bytes: &[u8], server: Ipv4Addr, tcp: bool) -> Option<Vec<u8>> {
+        let Some(limits) = &self.limits else { return self.answer_question(bytes, server, tcp) };
+        if limits.used_up() {
+            let query = dns::Message::parse(bytes).ok().filter(|query| !query.is_response())?;
+            return Some(dns::reply(&query, dns::REFUSED, &[]));
+        }
+        let answer = self.answer_question(bytes, server, tcp);
+        limits.count(bytes.len() + answer.as_ref().map_or(0, Vec::len)).then_some(answer)?
+    }
+
+    fn answer_question(self: &Arc<Stack>, bytes: &[u8], server: Ipv4Addr, tcp: bool) -> Option<Vec<u8>> {
         let query = dns::Message::parse(bytes).ok()?;
         if query.is_response() {
             return None;
@@ -1598,6 +1651,9 @@ impl Stack {
         if destination == GATEWAY && port == dns::PORT {
             return self.open_dns(key, id, sequence, window, options, guest_port);
         }
+        if self.used_up() {
+            return self.refuse(id, destination, port, guest_port, sequence, USED_UP.into());
+        }
         let target = if destination == GATEWAY { Ipv4Addr::LOCALHOST } else { destination };
         let asking = match self.decide(destination, target, Some(port)) {
             Decision::Allow => None,
@@ -1691,15 +1747,19 @@ impl Stack {
                     let stack = owner.clone();
                     std::thread::spawn(move || {
                         let Ok(mut socket) = writer else { return };
+                        let chunk = stack.limits.as_ref().map_or(WRITE_CHUNK, |limits| limits.pieces().1.min(WRITE_CHUNK));
                         // The guest's segments are small: what has piled up goes in one write.
                         let mut joined = Vec::with_capacity(WRITE_CHUNK);
                         while let Ok(first) = receiver.recv() {
                             let mut pieces = vec![first];
                             let mut length = pieces[0].bytes.len();
-                            while length < WRITE_CHUNK {
+                            while length < chunk {
                                 let Ok(piece) = receiver.try_recv() else { break };
                                 length += piece.bytes.len();
                                 pieces.push(piece);
+                            }
+                            if stack.limits.as_ref().is_some_and(|limits| !limits.uploading(length)) {
+                                break;
                             }
                             let written = match pieces.len() {
                                 1 => socket.write_all(&pieces[0].bytes),
@@ -1752,12 +1812,17 @@ impl Stack {
     fn read_from_host(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), mut socket: Stream) {
         let stack = self.clone();
         std::thread::spawn(move || {
+            let chunk = stack.limits.as_ref().map_or(READ_CHUNK, |limits| limits.pieces().0.min(READ_CHUNK));
             while let Some(room) = stack.wait_for_room(key) {
                 // A buffer per read: a reader waiting for room (there may be hundreds) keeps none.
-                let mut buffer = vec![0u8; room.min(READ_CHUNK)];
+                let mut buffer = vec![0u8; room.min(chunk)];
                 match socket.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(read) => {
+                        // Too fast: what came waits here, and what comes after it in the socket.
+                        if stack.limits.as_ref().is_some_and(|limits| !limits.downloaded(read)) {
+                            break;
+                        }
                         let mut connections = stack.connections.lock().unwrap();
                         let Some(connection) = connections.get_mut(&key) else { break };
                         connection.hold(&buffer[..read]);

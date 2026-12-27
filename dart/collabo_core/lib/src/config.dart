@@ -3,6 +3,9 @@
 class CollaboConfig {
   const CollaboConfig({
     this.cpus,
+    this.memory,
+    this.diskWriteTotal,
+    this.diskWriteRate,
     this.sharedMemory = true,
     this.allowOutsideLinks = false,
     this.python = true,
@@ -23,6 +26,17 @@ class CollaboConfig {
 
   /// Virtual CPUs; one host thread each. Default: min(4, host CPUs).
   final int? cpus;
+
+  /// The most memory the sandbox's RAM (files in /tmp, its file cache) and programs take together,
+  /// in bytes, from 256 MiB to 4 GiB. A program past it is refused (malloc fails). null: no limit.
+  /// The engine's own 100 to 200 MB come on top.
+  final int? memory;
+
+  /// The most bytes the sandbox writes to its mounted folders in one run, all of them together
+  /// (writing over old data counts, removing files gives nothing back), and per second. Past the
+  /// total the folders are full to it. At least 1 MiB; null: no limit. Image files are not counted.
+  final int? diskWriteTotal;
+  final int? diskWriteRate;
 
   /// Memory shared between the sandbox's processes (shared maps of tmpfs files and memfds,
   /// `shm_open`, SysV shared memory). false: such a map is a copy of each process's own. On
@@ -88,6 +102,9 @@ class CollaboConfig {
 
   Map<String, Object?> toJson() => {
         if (cpus != null) 'cpus': cpus,
+        if (memory != null) 'memory': memory,
+        if (diskWriteTotal != null) 'diskWriteTotal': diskWriteTotal,
+        if (diskWriteRate != null) 'diskWriteRate': diskWriteRate,
         if (!sharedMemory) 'sharedMemory': false,
         if (allowOutsideLinks) 'allowOutsideLinks': true,
         'python': python,
@@ -276,9 +293,11 @@ class GuiSettings {
       };
 }
 
-/// A local folder shared with the sandbox (virtio-fs). Changes are live in both directions.
+/// A local folder shared with the sandbox (virtio-fs), whose changes are live in both directions;
+/// or an image file mounted there: a zip or squashfs (read-only), or a disk with ext4 in it
+/// (qcow2, VHDX, raw), which one sandbox at a time may write to.
 class Mount {
-  const Mount({required this.hostPath, required this.guestPath, this.readOnly = false});
+  const Mount({required this.hostPath, required this.guestPath, this.readOnly = false, this.format});
 
   /// A folder on this computer (absolute, or relative to the app's working directory).
   final String hostPath;
@@ -288,7 +307,18 @@ class Mount {
   final String guestPath;
   final bool readOnly;
 
-  Map<String, Object?> toJson() => {'hostPath': hostPath, 'guestPath': guestPath, 'readOnly': readOnly};
+  /// What an image file is, where its extension (.zip, .squashfs, .erofs, .ext4, .qcow2, .vhdx)
+  /// does not say it: `ext4`, `qcow2+ext4`, `p2` for a disk's second partition (with commas
+  /// between: `vhdx,p2`). `size=8G` makes the file, an empty ext4 of that size, when it is not
+  /// there.
+  final String? format;
+
+  Map<String, Object?> toJson() => {
+        'hostPath': hostPath,
+        'guestPath': guestPath,
+        'readOnly': readOnly,
+        if (format != null) 'format': format,
+      };
 }
 
 /// The sandbox's network rules. Patterns: `example.com` (exactly), `*.example.com`
@@ -318,7 +348,18 @@ class NetworkPolicy {
     this.skipTlsVerify = false,
     this.privateNetworks = PrivateNetworks.allow,
     this.vpn,
+    this.dataTotal,
+    this.downloadRate,
+    this.uploadRate,
   });
+
+  /// The most bytes the sandbox moves through the network in one run, both ways together (at least
+  /// 1 MiB): then its connections end and no new ones are made. And the most it gets and sends per
+  /// second (at least 10 KiB). Connections to this computer count too. null: no limit. Set at the
+  /// start; an update does not change them.
+  final int? dataTotal;
+  final int? downloadRate;
+  final int? uploadRate;
 
   /// Who the sandbox may reach. An address rule here lets those addresses in (and
   /// exempts them from [privateNetworks]); a name still needs a pattern: a block alone does
@@ -380,6 +421,9 @@ class NetworkPolicy {
   final VpnConfig? vpn;
 
   Map<String, Object?> toJson() => {
+        if (dataTotal != null) 'dataTotal': dataTotal,
+        if (downloadRate != null) 'downloadRate': downloadRate,
+        if (uploadRate != null) 'uploadRate': uploadRate,
         'allow': allow,
         'deny': deny,
         if (presetFiles.isNotEmpty) 'presetFiles': presetFiles,

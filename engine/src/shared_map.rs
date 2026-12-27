@@ -143,6 +143,34 @@ pub fn kernel_memory(
     }
 }
 
+/// `kernel.discard_memory`: the guest has no use for the bytes in this range of its RAM and does
+/// not count on them. Where the host can, it takes the memory behind them back, and they read as
+/// zeros; else they stay as they are.
+pub fn discard(kernel: &SharedMemory, backing: Option<&Arc<Backing>>, at: u32, len: u32) {
+    let (start, length) = (at as u64, len as u64);
+    if length == 0 || start % PAGE != 0 || length % PAGE != 0 || start + length > kernel.data().len() as u64 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(backing) = backing {
+        use std::os::fd::AsRawFd;
+        let how = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+        unsafe { libc::fallocate(backing.object.as_raw_fd(), how, start as libc::off_t, length as libc::off_t) };
+        return;
+    }
+    // (macOS keeps the pages of a shared memory object as long as it is there)
+    #[cfg(unix)]
+    if backing.is_none() {
+        #[cfg(target_os = "linux")]
+        const HOW: libc::c_int = libc::MADV_DONTNEED;
+        #[cfg(not(target_os = "linux"))]
+        const HOW: libc::c_int = libc::MADV_FREE;
+        unsafe { libc::madvise(kernel.data().as_ptr().add(start as usize) as *mut libc::c_void, length as usize, HOW) };
+    }
+    #[cfg(not(unix))]
+    let _ = backing;
+}
+
 fn notice(error: &anyhow::Error) {
     crate::host_notice(format!("[collabo-core] no memory shared between guest processes: {error:#}"));
 }
@@ -972,6 +1000,25 @@ mod tests {
         assert_eq!(backing.ranges.load(Ordering::SeqCst), 1);
         drop((two_aliases, one_aliases));
         assert_eq!(backing.ranges.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn discarded_ram_reads_as_zeros_and_is_the_hosts_again() {
+        let engine = engine();
+        let (kernel, backing) = kernel(&engine);
+        let at = |page: u64| word(&kernel, page * PAGE);
+        for page in 0..4 {
+            at(page).store(7, Ordering::SeqCst);
+        }
+        discard(&kernel, Some(&backing), PAGE as u32, 2 * PAGE as u32);
+        // wrong ranges change nothing: off a page, past the end, nothing
+        discard(&kernel, Some(&backing), 8, PAGE as u32);
+        discard(&kernel, Some(&backing), 0, kernel.data().len() as u32 + PAGE as u32);
+        discard(&kernel, Some(&backing), 0, 0);
+        let now: Vec<u32> = (0..4).map(|page| at(page).load(Ordering::SeqCst)).collect();
+        assert_eq!(now, if cfg!(target_os = "linux") { [7, 0, 0, 7] } else { [7, 7, 7, 7] });
+        at(1).store(9, Ordering::SeqCst);
+        assert_eq!(at(1).load(Ordering::SeqCst), 9);
     }
 
     #[test]

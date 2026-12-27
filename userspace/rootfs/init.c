@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mntent.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -46,6 +47,24 @@ static int children_left(void)
 	return !(waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
 }
 
+// Leaves the disk images (collabo.disk=, /etc/rc) unmounted, with nothing left in their journals:
+// the last mounted first, as one may be mounted inside another.
+static void unmount_disks(void)
+{
+	char paths[32][PATH_MAX];
+	int count = 0;
+	FILE *mounts = setmntent("/proc/mounts", "r");
+	if (!mounts)
+		return;
+	for (struct mntent *m; count < 32 && (m = getmntent(mounts));)
+		if (!strncmp(m->mnt_fsname, "/dev/vd", 7) && strlen(m->mnt_dir) < PATH_MAX)
+			strcpy(paths[count++], m->mnt_dir);
+	endmntent(mounts);
+	while (count--)
+		if (umount(paths[count]) < 0)
+			fprintf(stderr, "init: unmounting %s: %s\n", paths[count], strerror(errno));
+}
+
 static void shut_down(int sig)
 {
 	const char *what = sig == SIGTERM ? "reboot" : sig == SIGUSR1 ? "halt" : "power off";
@@ -61,6 +80,7 @@ static void shut_down(int sig)
 		usleep(50 * 1000);
 	// Writes to the shared folders still in the page cache reach the host now.
 	sync();
+	unmount_disks();
 	reboot(sig == SIGTERM ? RB_AUTOBOOT : sig == SIGUSR1 ? RB_HALT_SYSTEM : RB_POWER_OFF);
 	fprintf(stderr, "init: reboot: %s\n", strerror(errno));
 	for (;;)

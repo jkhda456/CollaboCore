@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{Kind, Open, SetTime, Stat, LONGEST_TARGET, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+use super::{Kind, Open, SetTime, Stat, Version, LONGEST_TARGET, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 
 /// A folder, open.
 #[derive(Clone)]
@@ -350,6 +350,22 @@ fn chmod_by_proc(dir: i32, name: &CStr, mode: libc::mode_t) -> Result<()> {
     let path = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     // SAFETY: a NUL-terminated path; the descriptor it names is open until the end.
     done(unsafe { libc::chmod(path.as_ptr(), mode) })
+}
+
+pub fn version(file: &File) -> Option<Version> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().ok()?;
+    let ns = |s: i64, ns: i64| i128::from(s) * 1_000_000_000 + i128::from(ns);
+    Some(Version {
+        id: (metadata.dev(), metadata.ino()),
+        size: metadata.len(),
+        modified: ns(metadata.mtime(), metadata.mtime_nsec()),
+        changed: ns(metadata.ctime(), metadata.ctime_nsec()),
+    })
+}
+
+pub fn now() -> i128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_nanos() as i128)
 }
 
 #[cfg(all(test, target_os = "linux"))]

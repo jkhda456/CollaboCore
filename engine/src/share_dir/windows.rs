@@ -36,7 +36,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
-use super::{Kind, Open, SetTime, Stat, ITSELF, LONGEST_TARGET};
+use super::{Kind, Open, SetTime, Stat, Version, ITSELF, LONGEST_TARGET};
 
 /// A folder, open. (A `File`, for std to close it and to read its metadata.)
 #[derive(Clone)]
@@ -483,4 +483,31 @@ fn delete(file: &File) -> Result<()> {
         }
         result => result,
     }
+}
+
+pub fn version(file: &File) -> Option<Version> {
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO};
+    let handle = file.as_raw_handle() as HANDLE;
+    // SAFETY: both are plain numbers, which the calls fill for the handle of `file`.
+    unsafe {
+        let mut basic: FILE_BASIC_INFO = std::mem::zeroed();
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandleEx(handle, FileBasicInfo, (&raw mut basic).cast(), size_of::<FILE_BASIC_INFO>() as u32) == 0
+            || GetFileInformationByHandle(handle, &mut info) == 0
+        {
+            return None;
+        }
+        Some(Version {
+            id: (u64::from(info.dwVolumeSerialNumber), u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)),
+            size: u64::from(info.nFileSizeHigh) << 32 | u64::from(info.nFileSizeLow),
+            modified: i128::from(basic.LastWriteTime) * 100,
+            changed: i128::from(basic.ChangeTime) * 100,
+        })
+    }
+}
+
+/// Now as file times have it: ns since 1601.
+pub fn now() -> i128 {
+    const TO_1970: i128 = 11_644_473_600;
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_nanos() as i128 + TO_1970 * 1_000_000_000)
 }

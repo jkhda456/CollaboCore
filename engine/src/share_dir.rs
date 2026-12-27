@@ -48,6 +48,29 @@ pub struct Stat {
     may_be_marked: bool,
 }
 
+/// Which file an open file is and when it last changed, in ns since 1970 (Windows: 1601). `changed` is
+/// what no program sets: the inode's ctime, NTFS's ChangeTime.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Version {
+    pub id: (u64, u64),
+    pub size: u64,
+    pub modified: i128,
+    pub changed: i128,
+}
+
+impl Version {
+    /// None where the file system does not tell.
+    pub fn of(file: &std::fs::File) -> Option<Version> {
+        imp::version(file).filter(|version| version.changed != 0)
+    }
+
+    /// Whether a later change is sure to give another `changed`: clocks are coarse (FAT's: 2 s), and
+    /// one ahead of ours (a server's) tells nothing.
+    pub fn settled(&self) -> bool {
+        imp::now() - self.changed > 3_000_000_000
+    }
+}
+
 /// What a folder's entry is, as far as looking for links goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {

@@ -12,12 +12,17 @@
 //! sshAgent, serial, vpn ({status: "connecting"/"up"/"down", detail}), exit.
 //!
 //! start.config: cpus, preempt (false: no tick interrupting programs, machine.rs), sharedMemory
-//! (false: no memory shared between guest processes, shared_map.rs), allowOutsideLinks (true: links
+//! (false: no memory shared between guest processes, shared_map.rs), memory (the most the guest's
+//! RAM and programs take together, bytes or "1G"; none: no limit, program_memory.rs), diskWriteTotal,
+//! diskWriteRate (the most the guest writes to its mounted folders, in this run and per second, as
+//! memory is written, from 1M; limits.rs), allowOutsideLinks (true: links
 //! the guest makes in a mount that lead out of it are real links of the host's, fs.rs), python, tools,
 //! gui {settings of the display in tools.cpio}, addons {name:
-//! settings} (addons.rs), mounts, network {allow,
+//! settings} (addons.rs), mounts [{hostPath, guestPath, readOnly, format: for an image file, as
+//! --mount's options have it, "ext4", "qcow2+ext4,p1"; its extension may do}] (mounts.rs), network {allow,
 //! deny, allowHostLoopback, secrets, extraAllowedHeaders, ask, skipTlsVerify, privateNetworks
-//! ("allow"/"deny"/"only"), presetFiles ([paths]: more of what "preset:NAME" in allow and deny
+//! ("allow"/"deny"/"only"), dataTotal, downloadRate, uploadRate (the most data it moves, in this run
+//! and per second; limits.rs), presetFiles ([paths]: more of what "preset:NAME" in allow and deny
 //! may name, presets.rs), vpn (a configuration file's path, or {file | config: its text, dns:
 //! [IP...]}: the guest's network through that tunnel from the start, vpn.rs)}, hostExec, hostFunctions, permissionTimeoutMs, sshAgent ("off",
 //! "ask", "allow"), sshAgentSocket, serial {mode: "off"/"ask"/"allow", devices: [path globs or
@@ -37,7 +42,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 
-use crate::{addons, agent, console, egress, fs, hostfn, http, image_fs, intercept, machine, net, serial, sshagent, virtio, vpn, vsock, zip};
+use crate::mounts::Mount;
+use crate::{addons, agent, console, egress, hostfn, http, image_fs, intercept, machine, net, serial, sshagent, virtio, vpn, vsock, zip};
 use crate::presets::Presets;
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -90,12 +96,6 @@ pub struct Images {
     pub tools: Option<PathBuf>,
     /// Where the add-on images are (`<name>.cpio` + `<name>.json`), added only when asked for.
     pub addon_dir: Option<PathBuf>,
-}
-
-struct Mount {
-    host_path: PathBuf,
-    guest_path: String,
-    read_only: bool,
 }
 
 /// A failure the app should see with a kind it can match on.
@@ -205,6 +205,7 @@ impl Server {
         // The app went away, or asked to stop: do not leave a guest running without an owner.
         if let Some(running) = server.running.read().unwrap().as_ref() {
             running.host_functions.close();
+            crate::disk::settle(&running.vsock);
             running.stopper.stop();
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -224,6 +225,7 @@ impl Server {
             "exportZip" => self.export_zip(params),
             "stop" => {
                 if let Some(running) = self.running.read().unwrap().as_ref() {
+                    crate::disk::settle(&running.vsock);
                     running.stopper.stop();
                 }
                 Ok(json!({}))
@@ -247,6 +249,30 @@ impl Server {
         let cpus = config.get("cpus").and_then(Value::as_u64).unwrap_or(2).clamp(1, 32) as u32;
         let preempt = config.get("preempt").and_then(Value::as_bool).unwrap_or(true);
         let share_memory = config.get("sharedMemory").and_then(Value::as_bool).unwrap_or(true);
+        // A limit: bytes, or a text with K, M or G. Err: not one that `check` takes.
+        let network_config = config.get("network").cloned().unwrap_or(Value::Null);
+        let size_in = |config: &Value, name: &str, check: fn(u64) -> Result<u64>| match config.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(size)) => crate::log::parse_size(size).and_then(check).map(Some).map_err(|_| ()),
+            Some(size) => size.as_u64().ok_or(()).and_then(|bytes| check(bytes).map(Some).map_err(|_| ())),
+        };
+        let size = |name: &str, check: fn(u64) -> Result<u64>| size_in(&config, name, check);
+        let Ok(memory) = size("memory", crate::program_memory::check) else {
+            return failed("bad-request", "memory: a size from 256M to 4G (bytes, or a text with K, M or G)");
+        };
+        let (Ok(disk_total), Ok(disk_rate)) =
+            (size("diskWriteTotal", crate::limits::check), size("diskWriteRate", crate::limits::check))
+        else {
+            return failed("bad-request", "diskWriteTotal, diskWriteRate: a size from 1M (bytes, or a text with K, M or G)");
+        };
+        let disk_writes = crate::limits::DiskWrites::new(disk_total, disk_rate);
+        let net_rate = |name: &str| size_in(&network_config, name, crate::limits::check_network_rate);
+        let (Ok(net_total), Ok(download), Ok(upload)) =
+            (size_in(&network_config, "dataTotal", crate::limits::check), net_rate("downloadRate"), net_rate("uploadRate"))
+        else {
+            return failed("bad-request", "network: dataTotal is a size from 1M, downloadRate and uploadRate from 10K (bytes, or a text with K, M or G)");
+        };
+        let net_limits = crate::limits::NetLimits::new(net_total, download, upload);
         let outside_links = config.get("allowOutsideLinks").and_then(Value::as_bool).unwrap_or(false);
         let python = config.get("python").and_then(Value::as_bool).unwrap_or(true);
         let tools = config.get("tools").and_then(Value::as_bool).unwrap_or(true);
@@ -280,9 +306,17 @@ impl Server {
                 return failed("bad-request", format!("mounts[{index}] needs hostPath and guestPath"));
             }
             let host_path = std::path::PathBuf::from(host_path);
-            if !host_path.is_dir() {
-                return failed("bad-request", format!("mounts[{index}]: {} is not a directory", host_path.display()));
-            }
+            // `format`: as --mount's options have it ("ext4", "qcow2+ext4,p1"), for an image file
+            let options = match entry.get("format") {
+                None | Some(Value::Null) => Ok(crate::mount_spec::Options::default()),
+                Some(Value::String(format)) => crate::mount_spec::Options::parse(format),
+                Some(_) => Err("format: a string".to_string()),
+            };
+            let mut options = match options {
+                Ok(options) => options,
+                Err(why) => return failed("bad-request", format!("mounts[{index}]: {why}")),
+            };
+            options.read_only |= entry.get("readOnly").and_then(Value::as_bool).unwrap_or(false);
             if !safe_guest_path(&guest_path) {
                 return failed(
                     "bad-request",
@@ -295,11 +329,14 @@ impl Server {
             if mounts.iter().any(|mount| mount.guest_path == guest_path) {
                 return failed("bad-request", format!("two mounts at {guest_path}"));
             }
-            mounts.push(Mount {
-                host_path,
-                guest_path,
-                read_only: entry.get("readOnly").and_then(Value::as_bool).unwrap_or(false),
-            });
+            let mount = match Mount::new(&host_path, &guest_path, &options, index) {
+                Ok(mount) => mount,
+                Err(why) => return failed("bad-request", format!("mounts[{index}]: {why}")),
+            };
+            if mount.is_folder() && !host_path.is_dir() {
+                return failed("bad-request", format!("mounts[{index}]: {} is not a directory", host_path.display()));
+            }
+            mounts.push(mount);
         }
 
         let addons = match addons::resolve(self.images.addon_dir.as_deref(), config.get("addons")) {
@@ -481,6 +518,7 @@ impl Server {
             })),
             Some(asker.clone()),
             egress.clone(),
+            net_limits.clone(),
         )?;
 
 
@@ -585,6 +623,7 @@ impl Server {
                 Some(asker.clone()),
                 interceptor.clone(),
                 egress.clone(),
+                net_limits.clone(),
             )
         });
         if quiet {
@@ -609,17 +648,10 @@ impl Server {
             devices.push(stack.device());
             args.extend(net::Stack::kernel_arguments());
         }
-        for (index, mount) in mounts.iter().enumerate() {
-            let tag = format!("mount{index}");
-            let option = if mount.read_only { ":ro" } else { "" };
-            args.push(format!("collabo.mount={tag}:{}{option}", mount.guest_path));
-            devices.push(Box::new(fs::FsDevice::new(fs::Share {
-                tag,
-                host_path: mount.host_path.clone(),
-                guest_path: mount.guest_path.clone(),
-                read_only: mount.read_only,
-                outside_links,
-            })?));
+        for mount in &mut mounts {
+            let (argument, device) = mount.device(outside_links, disk_writes.as_ref())?;
+            args.push(argument);
+            devices.push(device);
         }
 
         // The first initramfs (the one with /init) is unpacked into the guest's memory; the
@@ -675,6 +707,7 @@ impl Server {
             exec_log: None,
             preempt,
             share_memory,
+            memory,
         })
         .context("booting the kernel")?;
 
@@ -955,6 +988,9 @@ impl Server {
             let mounted: Vec<&str> = running.mounts.iter().map(|mount| mount.guest_path.as_str()).collect();
             return failed("bad-request", format!("{guest_path} is not a mounted folder ({})", mounted.join(", ")));
         };
+        if !mount.is_folder() {
+            return failed("bad-request", format!("{guest_path} is an image's: only a shared folder can be exported"));
+        }
         let Some(out_file) = params.get("outFile").and_then(Value::as_str) else {
             return failed("bad-request", "outFile is required");
         };

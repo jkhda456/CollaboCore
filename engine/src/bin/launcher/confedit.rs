@@ -149,10 +149,9 @@ pub fn set_addon_config(text: &str, name: &str, key: &str, value: Option<&str>) 
     (joined(&lines), done)
 }
 
-/// The guest folder a `mount` value shares (`:ro` off).
+/// The guest folder a `mount` value shares (its options off).
 pub(crate) fn guest_of(value: &str) -> Option<&str> {
-    let (_, rest) = crate::split_mount(value)?;
-    Some(rest.strip_suffix(":ro").unwrap_or(rest))
+    crate::mount_spec::split(value).map(|spec| spec.guest)
 }
 
 /// The host folder shared at `guest` (`mount = HOST:GUEST[:ro]`), or no mount there (None).
