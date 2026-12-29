@@ -351,6 +351,7 @@ pub fn parse(text: &str, settings: &Settings) -> Result<Config, String> {
                 });
             }
             "askpass" => match arg(1) {
+                Some(file) if file == "[[INLINE]]" => askpass = inline.get("askpass").and_then(|text| text.lines().next()).map(str::to_string),
                 Some(file) => {
                     let path = settings.resolve(file);
                     let text = std::fs::read_to_string(&path).map_err(|e| at(format!("askpass {}: {e}", path.display())))?;

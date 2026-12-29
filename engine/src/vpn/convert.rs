@@ -21,8 +21,8 @@ use super::Settings;
 
 /// Windows' IKEv2 proposals (what its client offers, RRAS's DH group 2 included) after
 /// strongSwan's defaults.
-const WINDOWS_IKE: &str = "default,aes256-sha256-modp2048,aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp1024";
-const WINDOWS_ESP: &str = "default,aes256-sha1,aes128-sha1,3des-sha1";
+pub(super) const WINDOWS_IKE: &str = "default,aes256-sha256-modp2048,aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp1024";
+pub(super) const WINDOWS_ESP: &str = "default,aes256-sha1,aes128-sha1,3des-sha1";
 
 /// The profile as the protocol's own file, if it is one of these.
 pub fn convert(text: &str, settings: &Settings) -> Result<Option<String>, String> {
@@ -56,7 +56,7 @@ pub fn convert(text: &str, settings: &Settings) -> Result<Option<String>, String
     Ok(None)
 }
 
-fn quote(value: &str) -> String {
+pub(super) fn quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 

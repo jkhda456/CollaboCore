@@ -33,9 +33,11 @@
 //!               NetworkManager, AnyConnect or Apple profile
 //!
 //! Other programs' profiles for the first three (NetworkManager's, Windows', Apple's, ChromeOS'
-//! .onc) are made into those files first (convert.rs).
+//! .onc) are made into those files first (convert.rs), and so is a VPN given field by field
+//! instead of a file (fields.rs).
 pub mod convert;
 pub mod dns;
+pub mod fields;
 pub mod ikev2;
 pub mod l2tp;
 pub mod netstack;
@@ -417,6 +419,8 @@ pub struct Settings {
     /// its folder; None: given as text, e.g. by the app).
     pub text: String,
     pub path: Option<PathBuf>,
+    /// What to call it when it came from no file (fields.rs: its server).
+    pub name: Option<String>,
     /// The user name and password for a server that asks for them (OpenVPN's auth-user-pass),
     /// when the file does not name a file that has them.
     pub username: Option<String>,
@@ -466,6 +470,7 @@ impl Settings {
             .as_ref()
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
+            .or_else(|| self.name.clone())
             .unwrap_or_else(|| "inline configuration".into())
     }
 

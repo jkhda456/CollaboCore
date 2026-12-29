@@ -72,14 +72,16 @@ const VALUE_KEYS: &[&str] = &[
     "kernel", "initramfs", "python-image", "tools-image", "addon-dir", "cpus", "memory", "disk-write-total", "disk-write-rate", "network-total", "network-download-rate", "network-upload-rate", "mount", "cwd",
     "arg", "allow", "deny", "network-presets", "private-networks", "secret", "allow-header", "addon", "addon-config", "mcpb", "mcpb-config", "gui-config", "log-network", "log-exec", "log-file",
     "log-exec-kinds", "log-max-size", "log-rotate", "serial", "vpn", "vpn-dns", "vpn-user",
-    "vpn-password", "vpn-psk",
+    "vpn-password", "vpn-psk", "vpn-type", "vpn-server", "vpn-auth", "vpn-ca", "vpn-cert", "vpn-key", "vpn-cert-password", "vpn-remote-id",
+    "vpn-local-id", "vpn-group", "vpn-private-key", "vpn-public-key", "vpn-address", "vpn-allowed-ips", "vpn-protocol", "vpn-tls-auth",
+    "vpn-tls-crypt", "vpn-tls-crypt-v2", "vpn-option",
 ];
 /// Engine options that are flags.
 const FLAG_KEYS: &[&str] =
     &["no-network", "allow-loopback", "skip-tls-verify", "log-requests", "no-raw", "no-preempt", "no-shared-memory", "allow-outside-links"];
 /// The keys whose value is a host path, relative to the runtime folder.
 const PATH_KEYS: &[&str] =
-    &["kernel", "initramfs", "python-image", "tools-image", "addon-dir", "log-network", "log-exec", "log-file", "vpn", "mcpb", "network-presets"];
+    &["kernel", "initramfs", "python-image", "tools-image", "addon-dir", "log-network", "log-exec", "log-file", "vpn", "vpn-ca", "vpn-cert", "vpn-key", "vpn-tls-auth", "vpn-tls-crypt", "vpn-tls-crypt-v2", "mcpb", "network-presets"];
 /// The add-on folder when the manifest names none, relative to the runtime folder.
 const DEFAULT_ADDON_DIR: &str = "app/images/addons";
 /// The config file beside the launcher, read when no --config names one.
@@ -215,7 +217,9 @@ fn parse_conf(text: &str, base: &Path, env: &dyn Fn(&str) -> Option<String>) -> 
         }
         let (key, value) = line.split_once('=').ok_or_else(|| at(format!("expected key = value: {line}")))?;
         let key = key.trim();
-        let value = expand(value.trim(), env).map_err(at)?;
+        // Quotes around a VPN setting keep a password's # and the spaces at its ends.
+        let value = if key.starts_with("vpn") { unquote(value.trim()) } else { value.trim() };
+        let value = expand(value, env).map_err(at)?;
         match key {
             "python" => conf.python = yes(&value).map_err(at)?,
             "tools" => conf.tools = yes(&value).map_err(at)?,
@@ -272,6 +276,12 @@ fn yes(value: &str) -> Result<bool, String> {
         "no" | "off" | "false" | "0" => Ok(false),
         _ => Err(format!("expected yes or no: {value}")),
     }
+}
+
+/// The value without the quotes around it.
+fn unquote(value: &str) -> &str {
+    let inside = |quote: char| value.strip_prefix(quote)?.strip_suffix(quote);
+    inside('"').or_else(|| inside('\'')).unwrap_or(value)
 }
 
 /// `~` at the start is the home folder; `${NAME}` is that environment variable.
@@ -433,7 +443,7 @@ fn shown(args: &[String]) -> String {
             _ => false,
         };
         let text = match arg.split_once('=') {
-            _ if matches!(out.last().map(String::as_str), Some("--vpn-password" | "--vpn-psk")) => "…".to_string(),
+            _ if matches!(out.last().map(String::as_str), Some("--vpn-password" | "--vpn-psk" | "--vpn-private-key" | "--vpn-cert-password")) => "…".to_string(),
             Some((name, _)) if secret => format!("{name}=…"),
             _ => arg.clone(),
         };
@@ -709,6 +719,25 @@ mod tests {
         assert_eq!(conf.command, ["sh", "-c", "echo # not a comment"]);
         assert!(!conf.python && conf.tools);
         assert_eq!(conf.mount_dirs, [PathBuf::from("/rt/work"), PathBuf::from("/home/me/proj")]);
+    }
+
+    #[test]
+    fn vpn_settings_one_by_one() {
+        let conf = parse_conf(
+            "vpn-type = ikev2\nvpn-server = vpn.example.com  # the office\nvpn-user = alice\nvpn-password = \"p #1 \"\nvpn-psk = '${KEY}'\nvpn-ca = vpn/ca.pem\nvpn-option = dpd_delay=10s\n",
+            Path::new("/rt"),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            conf.args,
+            [
+                "--vpn-type", "ikev2", "--vpn-server", "vpn.example.com", "--vpn-user", "alice", "--vpn-password", "p #1 ", "--vpn-psk", "sk-1", "--vpn-ca",
+                "/rt/vpn/ca.pem", "--vpn-option", "dpd_delay=10s",
+            ]
+        );
+        assert!(!shown(&conf.args).contains("sk-1") && !shown(&conf.args).contains("#1"));
+        assert_eq!(shown(&["--vpn-private-key".into(), "k".into()]), "--vpn-private-key …");
     }
 
     #[test]

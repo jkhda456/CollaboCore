@@ -448,10 +448,37 @@ class NetworkPolicy {
 ///
 ///   NetworkPolicy(vpn: VpnConfig.file('/home/me/vpn/wg0.conf'))
 ///   NetworkPolicy(vpn: VpnConfig.text(ovpnText, username: 'alice', password: secret))
+///
+/// Or without a file, the settings one by one, as macOS' and Windows' VPN settings ask for them:
+///
+///   NetworkPolicy(vpn: VpnConfig.settings('ikev2', 'vpn.example.com', username: 'alice', password: secret))
 class VpnConfig {
-  const VpnConfig.file(String this.file, {this.dns = const [], this.username, this.password}) : config = null;
+  const VpnConfig.file(String this.file, {this.dns = const [], this.username, this.password, this.psk})
+      : config = null,
+        type = null,
+        server = null,
+        settings = const {},
+        options = const [];
 
-  const VpnConfig.text(String this.config, {this.dns = const [], this.username, this.password}) : file = null;
+  const VpnConfig.text(String this.config, {this.dns = const [], this.username, this.password, this.psk})
+      : file = null,
+        type = null,
+        server = null,
+        settings = const {},
+        options = const [];
+
+  /// [type]: ikev2, l2tp, sstp, openvpn, wireguard or openconnect; [server]: HOST or HOST:PORT.
+  const VpnConfig.settings(
+    String this.type,
+    String this.server, {
+    this.dns = const [],
+    this.username,
+    this.password,
+    this.psk,
+    this.settings = const {},
+    this.options = const [],
+  })  : file = null,
+        config = null;
 
   /// The configuration file's path on this computer (an .ovpn's relative paths are relative
   /// to its folder).
@@ -461,20 +488,40 @@ class VpnConfig {
   /// echoed back: the start result shows only its length.
   final String? config;
 
+  /// Or the protocol and its server.
+  final String? type;
+  final String? server;
+
+  /// What else the type needs, by name: auth, ca, cert, key, certPassword, remoteId, localId,
+  /// group, privateKey, publicKey, address, allowedIps, protocol, tlsAuth, tlsCrypt, tlsCryptV2
+  /// (ca, cert, key, tls*: a file's path). launcher.conf explains each.
+  final Map<String, String> settings;
+
+  /// More settings in the protocol's own words (launcher.conf's vpn-option).
+  final List<String> options;
+
   /// DNS servers to ask through the tunnel instead of the configuration's own.
   final List<String> dns;
 
-  /// For an OpenVPN server that asks (auth-user-pass without a file). The password is never
+  /// For a server that asks (an .ovpn's auth-user-pass without a file). The password is never
   /// echoed back or logged.
   final String? username;
   final String? password;
 
+  /// The pre-shared key (IPsec's; WireGuard's with [VpnConfig.settings]). Never echoed back.
+  final String? psk;
+
   Map<String, Object?> toJson() => {
+        ...settings,
         if (file != null) 'file': file,
         if (config != null) 'config': config,
+        if (type != null) 'type': type,
+        if (server != null) 'server': server,
+        if (options.isNotEmpty) 'options': options,
         if (dns.isNotEmpty) 'dns': dns,
         if (username != null) 'username': username,
         if (password != null) 'password': password,
+        if (psk != null) 'psk': psk,
       };
 }
 

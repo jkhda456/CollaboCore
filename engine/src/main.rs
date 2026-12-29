@@ -187,6 +187,22 @@ still decides what may go, and nothing goes around the tunnel):
                             ${VPN_PASSWORD})
   --vpn-psk TEXT            the IPsec pre-shared key, for a profile that does not hold it
                             (Windows keeps L2TP's apart; never logged)
+ or, instead of --vpn FILE, the settings one by one, as macOS and Windows ask for them (with
+ --vpn-user, --vpn-password, --vpn-psk, --vpn-dns; launcher.conf explains each, by type):
+  --vpn-type TYPE           wireguard, openvpn, ikev2, l2tp, sstp or openconnect
+  --vpn-server HOST[:PORT]  the server
+  --vpn-auth METHOD         how this end proves itself, when the settings do not tell
+  --vpn-ca FILE             the CA the server's certificate is checked with
+  --vpn-cert FILE, --vpn-key FILE, --vpn-cert-password TEXT
+                            this end's certificate (PEM) and key, or a PKCS#12 (.p12, .pfx)
+                            and its password
+  --vpn-remote-id ID, --vpn-local-id ID, --vpn-group NAME
+                            the server's and this end's identities; the group
+  --vpn-private-key KEY, --vpn-public-key KEY, --vpn-address IP/N, --vpn-allowed-ips IP/N,...
+                            WireGuard's (--vpn-psk its preshared key)
+  --vpn-protocol udp|tcp, --vpn-tls-auth FILE, --vpn-tls-crypt FILE, --vpn-tls-crypt-v2 FILE
+                            OpenVPN's
+  --vpn-option SETTING      one more setting of the protocol's own (repeatable)
 
 Logs (none by default; FILE is appended to, each line after its UTC time; - is stderr):
   --log-network FILE        the network log: every request the guest makes ([network])
@@ -254,7 +270,9 @@ const TAKES_VALUE: &[&str] = &[
     "--python-image", "--tools-image", "--addon-dir", "--addon", "--addon-config", "--mcpb", "--mcpb-config", "--gui-config", "--kernel",
     "--initramfs", "--cpus", "--memory", "--disk-write-total", "--disk-write-rate", "--network-total", "--network-download-rate", "--network-upload-rate", "--mount", "--allow", "--deny", "--network-presets", "--private-networks", "--secret", "--allow-header", "--cwd", "--arg",
     "--log-network", "--log-exec", "--log-file", "--log-exec-kinds", "--log-max-size", "--log-rotate", "--serial",
-    "--vpn", "--vpn-dns", "--vpn-user", "--vpn-password", "--vpn-psk",
+    "--vpn", "--vpn-dns", "--vpn-user", "--vpn-password", "--vpn-psk", "--vpn-type", "--vpn-server", "--vpn-auth", "--vpn-ca", "--vpn-cert",
+    "--vpn-key", "--vpn-cert-password", "--vpn-remote-id", "--vpn-local-id", "--vpn-group", "--vpn-private-key", "--vpn-public-key",
+    "--vpn-address", "--vpn-allowed-ips", "--vpn-protocol", "--vpn-tls-auth", "--vpn-tls-crypt", "--vpn-tls-crypt-v2", "--vpn-option",
 ];
 
 /// Bytes of a URL a network log line keeps.
@@ -729,6 +747,7 @@ fn main() -> Result<()> {
     let mut vpn_user: Option<String> = None;
     let mut vpn_password: Option<String> = None;
     let mut vpn_psk: Option<String> = None;
+    let mut vpn_fields = vpn::fields::Fields::default();
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if wants_help(&argv) {
@@ -843,6 +862,10 @@ fn main() -> Result<()> {
             "--vpn-dns" => {
                 let server = argv.next().context("--vpn-dns needs an IP address")?;
                 vpn_dns.push(server.parse().with_context(|| format!("--vpn-dns {server}: not an IP address"))?);
+            }
+            option if option.strip_prefix("--vpn-").is_some_and(|name| vpn::fields::NAMES.contains(&name)) => {
+                let value = argv.next().with_context(|| format!("{option} needs a value"))?;
+                vpn_fields.set(&option["--vpn-".len()..], &value).map_err(anyhow::Error::msg)?;
             }
             "--cwd" => cwd = argv.next(),
             "--arg" => args.extend(argv.next()),
@@ -960,14 +983,24 @@ fn main() -> Result<()> {
     let run_log = command_log.filter(|_| command_kinds.run);
 
     // The VPN comes up before the guest: everything it sends goes through it from the start.
-    let egress = match vpn_file.filter(|_| network) {
-        None => egress::Egress::Host,
+    let vpn_settings = match vpn_file {
+        _ if !network => None,
+        Some(_) if !vpn_fields.is_empty() => {
+            anyhow::bail!("both a VPN configuration file (--vpn, launcher.conf vpn) and the VPN's own settings (--vpn-type, vpn-server, ...): give one of them")
+        }
         Some(file) => {
-            let mut settings = vpn::Settings::from_file(std::path::Path::new(&file))?;
-            settings.dns = vpn_dns;
-            settings.username = vpn_user;
-            settings.password = vpn_password;
-            settings.psk = vpn_psk;
+            let settings = vpn::Settings::from_file(std::path::Path::new(&file))?;
+            Some(vpn::Settings { dns: vpn_dns, username: vpn_user, password: vpn_password, psk: vpn_psk, ..settings })
+        }
+        None if vpn_fields.is_empty() => None,
+        None => {
+            let common = vpn::fields::Common { username: vpn_user, password: vpn_password, psk: vpn_psk, dns: vpn_dns };
+            Some(vpn_fields.settings(common).map_err(|error| anyhow::anyhow!("the VPN's settings: {error}"))?)
+        }
+    };
+    let egress = match vpn_settings {
+        None => egress::Egress::Host,
+        Some(settings) => {
             let log = request_log.clone();
             let label = settings.label();
             let observer: vpn::Observer = Arc::new(move |event: vpn::Event| {

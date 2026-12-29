@@ -1184,7 +1184,10 @@ fn apply_network_policy(policy: &mut http::Policy, value: Option<&Value>) -> std
 }
 
 /// The policy echoed back to the app, without the secret values.
-/// `network.vpn`: a configuration file's path, or {file | config, dns, username, password}.
+/// `network.vpn`: a configuration file's path, or {file | config, dns, username, password, psk},
+/// or, instead of file and config, the settings one by one (vpn/fields.rs): {type, server, auth,
+/// ca, cert, key, certPassword, remoteId, localId, group, privateKey, publicKey, address,
+/// allowedIps, protocol, tlsAuth, tlsCrypt, tlsCryptV2, options: [...]}.
 fn vpn_settings(value: Option<&Value>) -> std::result::Result<Option<vpn::Settings>, String> {
     let read = |path: &str| vpn::Settings::from_file(std::path::Path::new(path)).map_err(|error| format!("network.vpn: {error:#}"));
     let fields = match value {
@@ -1196,7 +1199,8 @@ fn vpn_settings(value: Option<&Value>) -> std::result::Result<Option<vpn::Settin
     let mut settings = match (fields.get("file").and_then(Value::as_str), fields.get("config").and_then(Value::as_str)) {
         (Some(path), None) => read(path)?,
         (None, Some(text)) => vpn::Settings { text: text.to_string(), ..vpn::Settings::default() },
-        _ => return Err("network.vpn needs one of file (a path) and config (the configuration's text)".into()),
+        (None, None) if fields.contains_key("type") || fields.contains_key("server") => vpn::Settings::default(),
+        _ => return Err("network.vpn needs one of file (a path), config (the configuration's text) and type (with server, ...)".into()),
     };
     if let Some(servers) = fields.get("dns") {
         let servers = servers.as_array().ok_or("network.vpn.dns must be a list of IP addresses")?;
@@ -1207,7 +1211,40 @@ fn vpn_settings(value: Option<&Value>) -> std::result::Result<Option<vpn::Settin
     }
     settings.username = fields.get("username").and_then(Value::as_str).map(str::to_string);
     settings.password = fields.get("password").and_then(Value::as_str).map(str::to_string);
-    Ok(Some(settings))
+    settings.psk = fields.get("psk").and_then(Value::as_str).map(str::to_string);
+    let given = vpn_fields(fields)?;
+    if given.is_empty() {
+        return Ok(Some(settings));
+    }
+    if fields.contains_key("file") || fields.contains_key("config") {
+        return Err("network.vpn: file or config, or the settings one by one (type, server, ...), not both".into());
+    }
+    let common = vpn::fields::Common { username: settings.username, password: settings.password, psk: settings.psk, dns: settings.dns };
+    given.settings(common).map(Some).map_err(|error| format!("network.vpn: {error}"))
+}
+
+/// The settings among `network.vpn`'s fields (remoteId is vpn-remote-id).
+fn vpn_fields(fields: &serde_json::Map<String, Value>) -> std::result::Result<vpn::fields::Fields, String> {
+    let mut given = vpn::fields::Fields::default();
+    let mut set = |name: &str, value: &Value| {
+        let text = value.as_str().ok_or_else(|| format!("network.vpn.{name} must be text"))?;
+        given.set(name, text).map_err(|error| format!("network.vpn: {error}"))
+    };
+    for name in vpn::fields::NAMES {
+        let mut key = String::new();
+        for part in name.split('-') {
+            let (first, rest) = part.split_at(1);
+            key.push_str(&if key.is_empty() { first.to_string() } else { first.to_ascii_uppercase() });
+            key.push_str(rest);
+        }
+        match fields.get(if *name == "option" { "options" } else { &key }) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(values)) if *name == "option" => values.iter().try_for_each(|value| set(name, value))?,
+            Some(_) if *name == "option" => return Err("network.vpn.options must be a list".into()),
+            Some(value) => set(name, value)?,
+        }
+    }
+    Ok(given)
 }
 
 fn redacted_network(value: Option<&Value>) -> Value {
@@ -1219,8 +1256,10 @@ fn redacted_network(value: Option<&Value>) -> Value {
                 if let Some(Value::String(text)) = vpn.get("config").cloned() {
                     vpn.insert("config".into(), json!(format!("({} bytes)", text.len())));
                 }
-                if vpn.contains_key("password") {
-                    vpn.insert("password".into(), json!("…"));
+                for secret in ["password", "psk", "privateKey", "certPassword"] {
+                    if vpn.contains_key(secret) {
+                        vpn.insert(secret.into(), json!("…"));
+                    }
                 }
             }
             if let Some(Value::Array(secrets)) = fields.get("secrets").cloned() {

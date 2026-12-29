@@ -148,6 +148,8 @@ fn from_nm(nm: &NmConnection, settings: &Settings) -> Result<Config, String> {
     if let Some(agent) = nm.vpn("useragent") {
         config.useragent = agent;
     }
+    // The login's group (openconnect's --authgroup; what fields.rs writes).
+    config.group = nm.vpn("authgroup");
     config.mtu = nm.vpn_number("mtu").map(|m| m.clamp(576, 1500) as u16);
     if nm.vpn_yes("enable_csd_trojan") {
         config.warnings.push("enable_csd_trojan: the server's host scan (CSD) is not run".into());
