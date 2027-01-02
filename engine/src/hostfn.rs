@@ -123,10 +123,7 @@ impl HostFunctions {
     /// Serves the guest on `port`, one thread per call.
     pub fn serve(&self, vsock: &Vsock, port: u32) -> Result<()> {
         let bridge = self.clone();
-        vsock.listen(port, move |stream| {
-            let bridge = bridge.clone();
-            std::thread::spawn(move || bridge.handle(&stream));
-        })
+        vsock.serve(port, 256, "host-call", move |stream| bridge.handle(&stream))
     }
 
     /// The app's answer. False when nothing was waiting for it.
@@ -344,8 +341,9 @@ fn run_host_program(argv: &[String], cwd: Option<&str>, stdin: Option<&str>, tim
         let _ = pipe.write_all(stdin.unwrap_or("").as_bytes());
     }
     // Each stream on its own thread, so a full pipe cannot deadlock the other.
+    let no_thread = |error: std::io::Error| CallError { kind: "failed".into(), message: format!("no thread for it on this computer: {error}") };
     let read = |mut pipe: Option<std::process::ChildStdout>| {
-        std::thread::spawn(move || {
+        crate::threads::patiently("host-program", None, move || {
             let mut bytes = Vec::new();
             if let Some(pipe) = pipe.as_mut() {
                 let _ = pipe.take(MAX_OUTPUT as u64).read_to_end(&mut bytes);
@@ -353,17 +351,18 @@ fn run_host_program(argv: &[String], cwd: Option<&str>, stdin: Option<&str>, tim
             bytes
         })
     };
-    let stdout = read(child.stdout.take());
+    let stdout = read(child.stdout.take()).map_err(no_thread)?;
     let stderr = {
         let mut pipe = child.stderr.take();
-        std::thread::spawn(move || {
+        crate::threads::patiently("host-program", None, move || {
             let mut bytes = Vec::new();
             if let Some(pipe) = pipe.as_mut() {
                 let _ = pipe.take(MAX_OUTPUT as u64).read_to_end(&mut bytes);
             }
             bytes
         })
-    };
+    }
+    .map_err(no_thread)?;
 
     let limit = Duration::from_millis(timeout_ms.min(10 * 60_000));
     let deadline = std::time::Instant::now() + limit;

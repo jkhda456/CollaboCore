@@ -154,16 +154,24 @@ pub(crate) fn guest_of(value: &str) -> Option<&str> {
     crate::mount_spec::split(value).map(|spec| spec.guest)
 }
 
-/// The host folder shared at `guest` (`mount = HOST:GUEST[:ro]`), or no mount there (None).
-pub fn set_mount(text: &str, guest: &str, host: Option<&str>) -> (String, Vec<String>) {
+/// The host folder (or image) mounted at `guest` (`mount = HOST:GUEST[:OPTIONS]`), or no mount
+/// there (None). `options`: its options; None leaves those the line has.
+pub fn set_mount(text: &str, guest: &str, host: Option<&str>, options: Option<&str>) -> (String, Vec<String>) {
     let mut lines = lines(text);
     let mut done = Vec::new();
     let found: Vec<(usize, String)> =
         set_lines(&lines, "mount").filter(|(_, v)| guest_of(v) == Some(guest)).map(|(i, v)| (i, v.to_string())).collect();
+    let given = match options {
+        Some(options) if !options.is_empty() => format!("{guest}:{options}"),
+        _ => guest.to_string(),
+    };
     match host {
         Some(host) => {
             if let Some((first, old)) = found.first() {
-                let rest = crate::split_mount(old).map_or(guest, |(_, rest)| rest);
+                let rest = match options {
+                    None => crate::split_mount(old).map_or(guest, |(_, rest)| rest),
+                    Some(_) => &given,
+                };
                 let value = format!("{host}:{rest}");
                 if *old != value {
                     lines[*first].text = with_value(&lines[*first].text, &value);
@@ -174,7 +182,7 @@ pub fn set_mount(text: &str, guest: &str, host: Option<&str>) -> (String, Vec<St
                     done.push(format!("line {}: commented out another mount at {guest}", i + 1));
                 }
             } else {
-                let value = format!("{host}:{guest}");
+                let value = format!("{host}:{given}");
                 let example = lines.iter().position(|line| commented(&line.text).and_then(setting) == Some(("mount", value.as_str())));
                 if let Some(i) = example {
                     lines[i].text = format!("mount = {value}");
@@ -270,17 +278,27 @@ mod tests {
 
     #[test]
     fn the_work_mount_changes_its_host_folder() {
-        let (text, _) = set_mount(DEFAULT, "/work", Some("~/projects"));
+        let (text, _) = set_mount(DEFAULT, "/work", Some("~/projects"), None);
         assert_eq!(changed(DEFAULT, &text), [("mount = work:/work".into(), "mount = ~/projects:/work".into())]);
-        let (ro, _) = set_mount("mount = a:/work:ro\n", "/work", Some(r"C:\src"));
+        let (ro, _) = set_mount("mount = a:/work:ro\n", "/work", Some(r"C:\src"), None);
         assert_eq!(ro, "mount = C:\\src:/work:ro\n");
-        let (none, _) = set_mount(DEFAULT, "/work", None);
+        let (none, _) = set_mount(DEFAULT, "/work", None, None);
         assert_eq!(changed(DEFAULT, &none), [("mount = work:/work".into(), "# mount = work:/work".into())]);
-        assert_eq!(set_mount(&none, "/work", Some("work")).0, DEFAULT);
-        let (added, _) = set_mount(&none, "/work", Some("src"));
+        assert_eq!(set_mount(&none, "/work", Some("work"), None).0, DEFAULT);
+        let (added, _) = set_mount(&none, "/work", Some("src"), None);
         let lines: Vec<&str> = added.lines().collect();
         let at = lines.iter().position(|l| *l == "mount = src:/work").unwrap();
         assert_eq!(lines[at + 1], "");
         assert!(lines[at - 1].starts_with("# arg = quiet"), "{}", lines[at - 1]);
+    }
+
+    #[test]
+    fn the_home_mounts_options_change_with_it() {
+        let (disk, _) = set_mount(DEFAULT, "/root", Some("home.qcow2"), Some("size=20G"));
+        let example = "mount = home.qcow2:/root:size=20G";
+        assert_eq!(changed(DEFAULT, &disk), [(format!("# {example}"), example.to_string())]);
+        let (folder, _) = set_mount(&disk, "/root", Some("home"), Some(""));
+        assert_eq!(changed(&disk, &folder), [(example.to_string(), "mount = home:/root".into())]);
+        assert_eq!(set_mount(&disk, "/root", None, None).0, DEFAULT);
     }
 }

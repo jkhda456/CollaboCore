@@ -85,7 +85,24 @@
  #if ENABLE_HUSH_MODE_X
  	OPT_O_XTRACE,
  #endif
-@@ -1030,7 +1054,7 @@
+@@ -872,6 +896,8 @@
+ 	pid_t root_pid;
+ 	pid_t root_ppid;
+ 	pid_t last_bg_pid;
++	/* How the background commands ended, for "wait PID" */
++	struct bg_status *bg_list;
+ #if ENABLE_HUSH_RANDOM_SUPPORT
+ 	random_t random_gen;
+ #endif
+@@ -933,7 +959,6 @@
+ 	/* These support $? */
+ 	smalluint last_exitcode;
+ 	smalluint expand_exitcode;
+-	smalluint last_bg_pid_exitcode;
+ #if ENABLE_HUSH_SET
+ 	/* are global_argv and global_argv[1..n] malloced? (note: not [0]) */
+ 	smalluint global_args_malloced;
+@@ -1030,7 +1055,7 @@
  # define GROUPINFO_INIT /* nothing */
  #endif
  	struct sigaction sa;
@@ -94,7 +111,7 @@
  #if BASH_EPOCH_VARS
  	char epoch_buf[sizeof("%llu.nnnnnn") + sizeof(long long)*3];
  #endif
-@@ -1634,6 +1658,17 @@
+@@ -1634,6 +1659,17 @@
  			return NULL;
  		if (O_CLOEXEC == 0) /* ancient libc */
  			close_on_exec_on(fd);
@@ -112,7 +129,7 @@
  	}
  
  	fp = xmalloc(sizeof(*fp));
-@@ -4248,6 +4283,19 @@
+@@ -4248,6 +4284,19 @@
  						(ctx->ctx_res_w == RES_SNTX));
  				return (ctx->ctx_res_w == RES_SNTX);
  			}
@@ -132,7 +149,7 @@
  # if defined(CMD_TEST2_SINGLEWORD_NOGLOB)
  			if (strcmp(ctx->word.data, "[[") == 0) {
  				command->cmd_type = CMD_TEST2_SINGLEWORD_NOGLOB;
-@@ -4342,7 +4390,7 @@
+@@ -4342,7 +4391,7 @@
   * as in "2>&1", that represents duplicating a file descriptor.
   * Return:
   * REDIRFD_CLOSE if >&- "close fd" construct is seen,
@@ -141,7 +158,7 @@
   * REDIRFD_TO_FILE if no & was seen,
   * or the number found.
   */
-@@ -4377,10 +4425,25 @@
+@@ -4377,10 +4426,25 @@
  	}
  	if (ok) return d;
  
@@ -171,7 +188,7 @@
  }
  
  /* Return code is 0 normal, 1 if a syntax error is detected
-@@ -4396,7 +4459,9 @@
+@@ -4396,7 +4460,9 @@
  	int dup_num;
  
  	dup_num = REDIRFD_TO_FILE;
@@ -182,7 +199,7 @@
  		/* Check for a '>&1' type redirect */
  		dup_num = parse_redir_right_fd(&ctx->as_string, input);
  		if (dup_num == REDIRFD_SYNTAX_ERR)
-@@ -4438,7 +4503,7 @@
+@@ -4438,7 +4504,7 @@
  				redir_table[style].descrip);
  
  	redir->rd_dup = dup_num;
@@ -191,7 +208,7 @@
  		/* Erik had a check here that the file descriptor in question
  		 * is legit; I postpone that to "run time"
  		 * A "-" representation of "close me" shows up as a -3 here */
-@@ -4664,6 +4729,29 @@
+@@ -4664,6 +4730,29 @@
  
  	debug_printf_parse("parse_group entered\n");
  #if ENABLE_HUSH_FUNCTIONS
@@ -221,7 +238,7 @@
  	if (ch == '(' && !ctx->word.has_quoted_part) {
  		if (ctx->word.length)
  			if (done_word(ctx))
-@@ -4675,8 +4763,10 @@
+@@ -4675,8 +4764,10 @@
  			return -1;
  		}
  		/* it is "word(..." or "word (..." */
@@ -233,7 +250,7 @@
  		while (ch == ' ' || ch == '\t');
  		if (ch != ')') {
  			syntax_error_unexpected_ch(ch);
-@@ -4684,7 +4774,7 @@
+@@ -4684,7 +4775,7 @@
  		}
  		nommu_addchr(&ctx->as_string, ch);
  		do
@@ -242,7 +259,7 @@
  		while (ch == ' ' || ch == '\t' || ch == '\n');
  		if (ch != '{' && ch != '(') {
  			syntax_error_unexpected_ch(ch);
-@@ -4722,7 +4812,7 @@
+@@ -4722,7 +4813,7 @@
  			command->cmd_type = CMD_SUBSHELL;
  	} else {
  		/* bash does not allow "{echo...", requires whitespace */
@@ -251,7 +268,7 @@
  		if (ch != ' ' && ch != '\t' && ch != '\n'
  		 && ch != '('	/* but "{(..." is allowed (without whitespace) */
  		) {
-@@ -4980,6 +5070,305 @@
+@@ -4980,6 +5071,305 @@
  	debug_printf_parse("%s return '%s' ch:'%c'\n", __func__, dest->data, ch);
  	return ch;
  }
@@ -557,7 +574,7 @@
  #endif /* ENABLE_HUSH_TICK || ENABLE_FEATURE_SH_MATH || ENABLE_HUSH_DOLLAR_OPS */
  
  #if BASH_DOLLAR_SQUOTE
-@@ -5311,7 +5700,7 @@
+@@ -5311,7 +5701,7 @@
  		o_addchr(dest, quote_mask | '`');
  		if (!BB_MMU)
  			pos = dest->length;
@@ -566,7 +583,7 @@
  			return 0; /* error */
  		if (as_string) {
  			o_addstr(as_string, dest->data + pos);
-@@ -5502,6 +5891,13 @@
+@@ -5502,6 +5892,13 @@
  			if (done_word(&ctx)) {
  				goto parse_error_exitcode1;
  			}
@@ -580,7 +597,7 @@
  			o_free_and_set_NULL(&ctx.word);
  			done_pipe(&ctx, PIPE_SEQ);
  
-@@ -5614,6 +6010,19 @@
+@@ -5614,6 +6011,19 @@
  		} else
  #endif
  		/* Are { and } special here? */
@@ -600,7 +617,7 @@
  		if (ctx.command->argv /* word [word]{... - non-special */
  		 || ctx.word.length       /* word{... - non-special */
  		 || ctx.word.has_quoted_part     /* ""{... - non-special */
-@@ -5665,6 +6074,12 @@
+@@ -5665,6 +6075,12 @@
  			if (done_word(&ctx)) {
  				goto parse_error_exitcode1;
  			}
@@ -613,7 +630,7 @@
  			if (ch == '\n') {
  				/* Is this a case when newline is simply ignored?
  				 * Some examples:
-@@ -5824,10 +6239,17 @@
+@@ -5824,10 +6240,17 @@
  			redir_style = REDIRECT_INPUT;
  			if (next == '<') {
  				redir_style = REDIRECT_HEREDOC;
@@ -633,7 +650,7 @@
  			} else if (next == '>') {
  				redir_style = REDIRECT_IO;
  				ch = i_getch(input);
-@@ -5968,6 +6390,22 @@
+@@ -5968,6 +6391,22 @@
  			if (done_word(&ctx)) {
  				goto parse_error_exitcode1;
  			}
@@ -656,7 +673,7 @@
  			if (next == '&') {
  				ch = i_getch(input);
  				nommu_addchr(&ctx.as_string, ch);
-@@ -5988,6 +6426,11 @@
+@@ -5988,6 +6427,11 @@
  				ch = i_getch(input);
  				nommu_addchr(&ctx.as_string, ch);
  				done_pipe(&ctx, PIPE_OR);
@@ -668,7 +685,7 @@
  			} else {
  				/* we could pick up a file descriptor choice here
  				 * with redirect_opt_num(), but bash doesn't do it.
-@@ -6609,7 +7052,13 @@
+@@ -6609,7 +7053,13 @@
  static int append_str_maybe_ifs_split(o_string *output, int n,
  		int first_ch, const char *val)
  {
@@ -683,7 +700,7 @@
  		debug_printf_expand("unquoted '%s', output->o_escape:%d\n", val,
  				!!(output->o_expflags & EXP_FLAG_ESC_GLOB_CHARS));
  		if (val && val[0])
-@@ -6713,6 +7162,8 @@
+@@ -6713,6 +7163,8 @@
  			val = cp = G.optstring_buf;
  			if (G.o_opt[OPT_O_ERREXIT])
  				*cp++ = 'e';
@@ -692,7 +709,7 @@
  			if (G_interactive_fd)
  				*cp++ = 'i';
  			if (G_x_mode)
-@@ -6733,6 +7184,18 @@
+@@ -6733,6 +7185,18 @@
  		}
  	}
  
@@ -711,7 +728,7 @@
  	/* Handle any expansions */
  	if (exp_op == 'L') {
  		reinit_unicode_for_hush();
-@@ -6973,8 +7436,17 @@
+@@ -6973,8 +7437,17 @@
  							/*handle_squotes:*/ !(arg0 & 0x80),
  							/*unbackslash:*/ 0
  					);
@@ -730,7 +747,7 @@
  					if (exp_op == '?') {
  						/* mimic bash message */
  						msg_and_die_if_script("%s: %s",
-@@ -7059,6 +7531,9 @@
+@@ -7059,6 +7532,9 @@
  		 * and quote bit, force the bit on if singleword expansion -
  		 * important for not getting v=$@ expand to many words. */
  		first_ch = arg[0] | (output->o_expflags & EXP_FLAG_SINGLEWORD);
@@ -740,7 +757,7 @@
  
  		/* Is this variable quoted and thus expansion can't be null?
  		 * "$@" is special. Even if quoted, it can still
-@@ -7808,26 +8283,26 @@
+@@ -7808,26 +8284,26 @@
  	return 0;
  }
  
@@ -777,7 +794,7 @@
  	xmove_fd(pair.rd, redir->rd_fd);
  
  	/* Try writing without forking. Newer kernels have
-@@ -7868,6 +8343,21 @@
+@@ -7868,6 +8344,21 @@
  	safe_waitpid(pid, NULL, 0); /* wait until the writer is orphaned */
  }
  
@@ -799,7 +816,7 @@
  struct squirrel {
  	int orig_fd;
  	int moved_to;
-@@ -8074,7 +8564,10 @@
+@@ -8074,7 +8565,10 @@
  	int i;
  
  #if ENABLE_HUSH_INTERACTIVE
@@ -811,7 +828,7 @@
  		return 1;
  #endif
  	/* If this one of script's fds? */
-@@ -8112,8 +8605,58 @@
+@@ -8112,8 +8606,58 @@
  			setup_heredoc(redir);
  			continue;
  		}
@@ -871,7 +888,7 @@
  			/* "rd_fd<*>file" case (<*> is <,>,>>,<>) */
  			char *p;
  			int mode;
-@@ -8444,7 +8987,7 @@
+@@ -8444,7 +8988,7 @@
  		const struct function *funcp,
  		char **argv)
  {
@@ -880,7 +897,7 @@
  	int n;
  
  	argv[0] = G.global_argv[0];
-@@ -8470,7 +9013,14 @@
+@@ -8470,7 +9014,14 @@
  	enter_var_nest_level();
  	IF_HUSH_LOCAL(G.func_nest_level++;)
  
@@ -896,7 +913,7 @@
  	n = run_list(funcp->body);
  	_exit(n);
  # else
-@@ -8532,7 +9082,7 @@
+@@ -8532,7 +9083,7 @@
  #if BB_MMU
  #define exec_builtin(to_free, x, argv) \
  	exec_builtin(x, argv)
@@ -905,7 +922,7 @@
  #define exec_builtin(to_free, x, argv) \
  	exec_builtin(to_free, argv)
  #endif
-@@ -8543,7 +9093,7 @@
+@@ -8543,7 +9094,7 @@
  		const struct built_in_command *x,
  		char **argv)
  {
@@ -914,7 +931,7 @@
  	int rcode;
  //?	close_saved_fds_and_FILE_fds();
  	rcode = x->b_function(argv);
-@@ -8868,7 +9418,7 @@
+@@ -8868,7 +9419,7 @@
  		 * ... | ( list ) | ...
  		 * ... | { list } | ...
  		 */
@@ -923,7 +940,79 @@
  		int rcode;
  		debug_printf_exec("pseudo_exec: run_list\n");
  		reset_traps_to_defaults();
-@@ -9496,6 +10046,12 @@
+@@ -9007,6 +9558,49 @@
+ 	return rcode;
+ }
+ 
++/* "wait PID" gives a background command's exit code also when it has ended
++ * before that, whatever else has been started or has ended since (POSIX):
++ *	false & a=$!; true & b=$!; sleep 1; wait $a; echo $?; wait $b; echo $?
++ * Newest first. Of those that have ended the newest BG_STATUS_MAX are kept,
++ * as POSIX asks of at least CHILD_MAX (bash does the same).
++ */
++struct bg_status {
++	struct bg_status *next;
++	pid_t pid;
++	int exitcode; /* -1: has not ended */
++};
++#define BG_STATUS_MAX 1024
++
++static struct bg_status *find_bg_status(pid_t pid)
++{
++	struct bg_status *bg;
++	for (bg = G.bg_list; bg; bg = bg->next)
++		if (bg->pid == pid)
++			break;
++	return bg;
++}
++
++static void remember_bg_pid(pid_t pid)
++{
++	struct bg_status *bg, **pp;
++	int ended = 0;
++
++	for (pp = &G.bg_list; (bg = *pp) != NULL;) {
++		/* a pid used again is the new command's */
++		if (bg->pid == pid || (bg->exitcode >= 0 && ++ended >= BG_STATUS_MAX)) {
++			*pp = bg->next;
++			free(bg);
++			continue;
++		}
++		pp = &bg->next;
++	}
++	bg = xzalloc(sizeof(*bg));
++	bg->pid = pid;
++	bg->exitcode = -1;
++	bg->next = G.bg_list;
++	G.bg_list = bg;
++}
++
+ static int process_wait_result(struct pipe *fg_pipe, pid_t childpid, int status)
+ {
+ #if ENABLE_HUSH_JOB
+@@ -9092,6 +9686,12 @@
+ 		/* It wasn't in fg_pipe, look for process in bg pipes */
+ 	}
+ 
++	if (dead) {
++		struct bg_status *bg = find_bg_status(childpid);
++		if (bg) /* (not only in the job list: "f() { cmd & }") */
++			bg->exitcode = WIFSIGNALED(status) ? 128 | WTERMSIG(status) : WEXITSTATUS(status);
++	}
++
+ #if ENABLE_HUSH_JOB
+ 	/* We were asked to wait for bg or orphaned children */
+ 	/* No need to remember exitcode in this case */
+@@ -9113,8 +9713,6 @@
+ 			/* NB: not 128 + sig, MIPS has sig 128 */
+ 			rcode = 128 | WTERMSIG(status);
+ 		pi->cmds[i].cmd_exitcode = rcode;
+-		if (G.last_bg_pid == pi->cmds[i].pid)
+-			G.last_bg_pid_exitcode = rcode;
+ 		pi->cmds[i].pid = 0;
+ 		pi->alive_cmds--;
+ 		if (!pi->alive_cmds) {
+@@ -9496,6 +10094,12 @@
  //and in SH_STANDALONE mode, "find" is not execed,
  //therefore CLOEXEC on saved fd does not help.
  			rcode = run_list(command->group) & 0xff;
@@ -936,15 +1025,19 @@
  		}
  		restore_redirects(squirrel);
  		IF_HAS_KEYWORDS(if (pi->pi_inverted) rcode = !rcode;)
-@@ -9810,6 +10366,7 @@
+@@ -9810,8 +10414,11 @@
  #endif
  	smallint last_followup;
  	smalluint rcode;
 +	int sv_errexit_depth = G.errexit_depth;
  #if ENABLE_HUSH_IF || ENABLE_HUSH_CASE
  	smalluint cond_code = 0;
++	/* "if/elif <false> then..." was skipped, and nothing has run since */
++	smallint then_skipped = 0;
  #else
-@@ -9873,7 +10430,9 @@
+ 	enum { cond_code = 0 };
+ #endif
+@@ -9873,7 +10480,9 @@
  	/* Go through list of pipes, (maybe) executing them. */
  	for (; pi; pi = IF_HUSH_LOOPS(rword == RES_DONE ? loop_top : ) pi->next) {
  		int r;
@@ -955,7 +1048,7 @@
  
  		if (G.flag_SIGINT)
  			break;
-@@ -9884,11 +10443,16 @@
+@@ -9884,11 +10493,16 @@
  		debug_printf_exec(": rword:%d cond_code:%d last_rword:%d\n",
  				rword, cond_code, last_rword);
  
@@ -973,7 +1066,56 @@
  		    pi->followup != PIPE_SEQ
  		) {
  			G.errexit_depth++;
-@@ -10008,7 +10572,7 @@
+@@ -9918,8 +10532,9 @@
+ #if ENABLE_HUSH_IF
+ 		if (cond_code != 0) {
+ 			if (rword == RES_THEN) {
+-				/* if false; then ... fi has exitcode 0! */
+-				G.last_exitcode = rcode = EXIT_SUCCESS;
++				/* if false; then ... fi has exitcode 0! But not yet:
++				 * in "else" and "elif", $? is the condition's */
++				then_skipped = 1;
+ 				/* "if <false> THEN cmd": skip cmd */
+ 				debug_printf_exec("skipped THEN cmd because IF condition was false\n");
+ 				last_rword = rword;
+@@ -9936,6 +10551,11 @@
+ 			}
+ 			//if (rword == RES_THEN): "if <true> THEN cmd", run cmd (fall through)
+ 		}
++		if (then_skipped) {
++			then_skipped = 0;
++			if (rword != RES_ELSE && rword != RES_ELIF)
++				G.last_exitcode = rcode = EXIT_SUCCESS; /* "fi" */
++		}
+ #endif
+ 		IF_HAS_KEYWORDS(last_rword = rword;)
+ #if ENABLE_HUSH_LOOPS
+@@ -9951,12 +10571,14 @@
+ 				}; /* argv list with one element: "$@" */
+ 				char **vals;
+ 
+-				G.last_exitcode = rcode = EXIT_SUCCESS;
++				/* (exitcode is 0 when it has no values; until then $? is
++				 * the last command's: "false; for i in 1; do echo $?; done") */
+ 				vals = (char**)encoded_dollar_at_argv;
+ 				if (pi->next->res_word == RES_IN) {
+ 					/* if no variable values after "in" we skip "for" */
+ 					if (!pi->next->cmds[0].argv) {
+ 						debug_printf_exec(": null FOR: exitcode EXIT_SUCCESS\n");
++						G.last_exitcode = rcode = EXIT_SUCCESS;
+ 						break;
+ 					}
+ 					vals = pi->next->cmds[0].argv;
+@@ -9966,6 +10588,8 @@
+ 				for_list = expand_strvec_to_strvec(vals);
+ 				for_lcur = for_list;
+ 				debug_print_strings("for_list", for_list);
++				if (!*for_lcur)
++					G.last_exitcode = rcode = EXIT_SUCCESS;
+ 			}
+ 			if (!*for_lcur) {
+ 				/* "for" loop is over, clean up */
+@@ -10008,7 +10632,7 @@
  				char *pattern;
  				debug_printf_exec("expand_string_to_string('%s')\n", *argv);
  				pattern = expand_string_to_string(*argv,
@@ -982,7 +1124,16 @@
  						/*unbackslash:*/ 0
  				);
  				/* TODO: which FNM_xxx flags to use? */
-@@ -10132,10 +10696,17 @@
+@@ -10104,7 +10728,7 @@
+ #endif
+ 			/* Last command's pid goes to $! */
+ 			G.last_bg_pid = pi->cmds[pi->num_cmds - 1].pid;
+-			G.last_bg_pid_exitcode = 0;
++			remember_bg_pid(G.last_bg_pid);
+ 			debug_printf_exec(": cmd&: exitcode EXIT_SUCCESS\n");
+ /* Check pi->pi_inverted? "! sleep 1 & echo $?": bash says 1. dash and ash say 0 */
+ 			rcode = EXIT_SUCCESS;
+@@ -10132,10 +10756,17 @@
  		/* Handle "set -e" */
  		if (rcode != 0 && G.o_opt[OPT_O_ERREXIT]) {
  			debug_printf_exec("ERREXIT:1 errexit_depth:%d\n", G.errexit_depth);
@@ -1002,15 +1153,19 @@
  
  		/* Analyze how result affects subsequent commands */
  #if ENABLE_HUSH_IF
-@@ -10170,6 +10741,7 @@
+@@ -10170,6 +10801,11 @@
  		}
  #endif
  	} /* for (pi) */
++#if ENABLE_HUSH_IF
++	if (then_skipped)
++		G.last_exitcode = rcode = EXIT_SUCCESS;
++#endif
 +	G.errexit_depth = sv_errexit_depth;
  
  #if ENABLE_HUSH_JOB
  	G.run_list_level--;
-@@ -10312,6 +10884,9 @@
+@@ -10312,6 +10948,9 @@
  	case 'e':
  		G.o_opt[OPT_O_ERREXIT] = state;
  		break;
@@ -1020,7 +1175,7 @@
  	case 'o':
  		if (!o_opt) {
  			/* "set -o" or "set +o" without parameter.
-@@ -10500,7 +11075,7 @@
+@@ -10500,7 +11139,7 @@
  	flags = (argv[0] && argv[0][0] == '-') ? OPT_login : 0;
  	while (1) {
  		int opt = getopt(argc, argv, "+" /* stop at 1st non-option */
@@ -1029,7 +1184,7 @@
  #if !BB_MMU
  				"$:R:V:"
  # if ENABLE_HUSH_LINENO_VAR
-@@ -10624,6 +11199,7 @@
+@@ -10624,6 +11263,7 @@
  		/*case 'n':*/
  		/*case 'x':*/
  		/*case 'e':*/
@@ -1037,7 +1192,7 @@
  		default:
  			if (set_mode(1, opt, NULL) == 0) /* no error */
  				break;
-@@ -10938,6 +11514,28 @@
+@@ -10938,6 +11578,28 @@
  		if (x->b_descr)
  			printf("%-10s%s\n", x->b_cmd, x->b_descr);
  	}
@@ -1066,3 +1221,21 @@
  	return EXIT_SUCCESS;
  }
  #endif
+@@ -12209,13 +12871,13 @@
+ 			/* No */
+ 			ret = 127;
+ 			if (errno == ECHILD) {
+-				if (pid == G.last_bg_pid) {
+-					/* "wait $!" but last bg task has already exited. Try:
++				struct bg_status *bg = find_bg_status(pid);
++				if (bg && bg->exitcode >= 0) {
++					/* It has already exited. Try:
+ 					 * (sleep 1; exit 3) & sleep 2; echo $?; wait $!; echo $?
+ 					 * In bash it prints exitcode 0, then 3.
+-					 * In dash, it is 127.
+ 					 */
+-					ret = G.last_bg_pid_exitcode;
++					ret = bg->exitcode;
+ 				} else {
+ 					/* Example: "wait 1". mimic bash message */
+ 					bb_error_msg("wait: pid %u is not a child of this shell", (unsigned)pid);

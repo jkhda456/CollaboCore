@@ -6,6 +6,10 @@ Needs no root: device nodes and ownership are just cpio header fields.
     mkinitramfs.py --init out/init.wasm --busybox out/busybox --etc rootfs/etc -o out/initramfs.cpio
     mkinitramfs.py --overlay --file usr/bin/x=x.wasm --link usr/bin/y=x -o extra.cpio
 
+`launcher --cpio` (engine/src/bin/launcher/cpio.rs) takes the same options and makes the same bytes,
+where there is no Python or source tree; the build uses this one, as the base image comes before
+the launcher. Change both (tests/test_launcher_cpio.py compares them).
+
 The kernel unpacks several cpio archives placed back to back, so an --overlay archive can be
 concatenated after the base one (the page does this for optional pieces like Python).
 """
@@ -61,6 +65,19 @@ class Cpio:
         return bytes(self.buf)
 
 
+def walk(src):
+    """os.walk from the top, in order: each folder with its files and links. Links to folders are
+    links here (os.walk has them among the folders, and does not go into them); a folder that
+    cannot be read is an error."""
+    def fail(error):
+        raise error
+
+    for root, dirs, files in os.walk(src, onerror=fail):
+        links = [d for d in dirs if os.path.islink(os.path.join(root, d))]
+        dirs[:] = sorted(d for d in dirs if d not in links)
+        yield root, sorted(files + links)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--init", help="wasm binary installed as /init (required unless --overlay)")
@@ -106,12 +123,11 @@ def main():
         c.file("init", open(args.init, "rb").read(), 0o755)
 
         # busybox tree: real binary plus applet symlinks (`make install`, CONFIG_PREFIX).
-        for root, dirs, files in os.walk(args.busybox):
-            dirs.sort()
+        for root, files in walk(args.busybox):
             rel = os.path.relpath(root, args.busybox)
             if rel != "." and rel not in c.seen:
                 c.dir(rel)
-            for f in sorted(files):
+            for f in files:
                 p = os.path.join(root, f)
                 r = os.path.normpath(os.path.join(rel, f))
                 if os.path.islink(p):
@@ -146,13 +162,12 @@ def main():
         ensure_parents(dest + "/x")
         if dest not in c.seen:
             c.dir(dest)
-        for root, dirs, files in os.walk(src):
-            dirs.sort()
+        for root, files in walk(src):
             rel = os.path.relpath(root, src)
             base = dest if rel == "." else f"{dest}/{rel}"
             if base not in c.seen:
                 c.dir(base)
-            for f in sorted(files):
+            for f in files:
                 p = os.path.join(root, f)
                 if os.path.islink(p):
                     c.symlink(f"{base}/{f}", os.readlink(p))
@@ -162,12 +177,15 @@ def main():
                 c.file(f"{base}/{f}", data, 0o755 if executable else 0o644)
 
     if args.etc:
-        for root, dirs, files in os.walk(args.etc):
-            dirs.sort()
-            for f in sorted(files):
+        for root, files in walk(args.etc):
+            ensure_parents(os.path.normpath(os.path.join("etc", os.path.relpath(root, args.etc))) + "/x")
+            for f in files:
                 p = os.path.join(root, f)
                 r = os.path.join("etc", os.path.relpath(p, args.etc))
                 ensure_parents(r)
+                if os.path.isdir(p):
+                    c.symlink(r, os.readlink(p))
+                    continue
                 # These come from the source tree, where a checkout on Windows or through a shared
                 # folder loses the executable bit and may turn LF into CRLF. A script is known by
                 # its #! line, not by the host's mode, and the guest's shell wants LF.

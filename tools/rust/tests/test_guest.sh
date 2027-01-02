@@ -58,7 +58,7 @@ plutil -insert tags.1 -string y a.plist && plutil -replace n -integer 4 a.plist
 plutil -extract tags.1 raw a.plist && plutil -type on a.plist && plutil -p a.plist | grep -c "=>"
 plutil -convert xml1 -o - a.plist | grep -c "<key>"
 plutil -convert json -r -o - a.plist; echo
-plutil -extract n raw -expect string a.plist; echo "expect=$?"
+plutil -extract n raw -expect string a.plist 2>&1; echo "expect=$?"
 collabo-data plutil -convert swift -o - a.plist | head -2
 printf "a: 1\nb: [x, y]\n" | yq -o json -I0 .
 collabo-data --list | tr "\n" " "; echo')"

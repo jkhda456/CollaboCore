@@ -1,0 +1,86 @@
+#!/bin/sh
+# OpenAI's Codex CLI for the sandbox: the official arm64 release, unchanged, which the kernel's arm64
+# compatibility layer runs (kernel/arm64-compat). https://chatgpt.com/codex/install.sh does not know
+# this machine; this takes the same package from the same place and checks it against the release's list.
+#
+#   codex-install [latest|VERSION] [DIR]
+#
+# DIR (default ~/.local): DIR/share/codex/VERSION, about 450 MB (and 200 MB more while it installs), and
+# DIR/bin/codex, which starts it. The sandbox's home is in memory and gone with it, unless it is on disk
+# (launcher --root home.qcow2:size=20G); a DIR under /work stays too. So do CODEX_HOME's settings (~/.codex).
+# The network policy must allow releases.openai.com; Codex itself needs api.openai.com with an API key,
+# or chatgpt.com and auth.openai.com with a ChatGPT account: codex login --device-auth, as there is no
+# browser here.
+#
+# Codex confines the commands it runs with bubblewrap, which needs namespaces this kernel has not; the
+# sandbox is the machine. So its sandbox_mode is danger-full-access unless ~/.codex/config.toml says
+# otherwise, and with another mode its commands fail. To be asked before each: approval_policy =
+# "untrusted". Left out: voice. Its updater is off: run this again for a newer release.
+set -eu
+base="${CODEX_RELEASES:-https://releases.openai.com/codex}"
+asset=codex-package-aarch64-unknown-linux-musl.tar.gz
+die() { echo "codex-install: $*" >&2; exit 1; }
+version="${1:-latest}"; dir="${2:-$HOME/.local}"
+case "$version" in
+  -h|--help) sed -n '2,/^set -eu/{/^set/!s/^# \{0,1\}//p}' "$0"; exit 0;;
+  latest) list=channels/latest;;
+  *[!0-9A-Za-z.-]*|''|[!0-9]*) die "not a version: $version";;
+  *) list="releases/$version/release.json";;
+esac
+case "$dir" in /*) ;; *) dir="$PWD/$dir";; esac
+release="$(curl -fsSL "$base/$list")" || die "no release $version at $base (or the network policy does not allow it)"
+version="$(printf '%s' "$release" | jq -r '.tag_name // ""')"; version="${version#rust-v}"
+case "$version" in *[!0-9A-Za-z.-]*|''|[!0-9]*) die "the release's list names no version";; esac
+sum="$(printf '%s' "$release" | jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .digest // ""')"; sum="${sum#sha256:}"
+case "$sum" in *[!0-9a-f]*|'') die "release $version has no $asset";; esac
+home="$dir/share/codex/$version"
+if [ -f "$home/.complete" ]; then
+  echo "Codex $version is there already"
+else
+  # (one that did not finish)
+  rm -rf "$home"; mkdir -p "$home"
+  trap 'rm -rf "$home"' EXIT; trap 'exit 130' INT TERM
+  echo "fetching Codex $version (about 200 MB)"
+  curl -fSL --progress-bar -o "$home/package" "$base/releases/$version/$asset" || die "the download failed"
+  echo "$sum  $home/package" | sha256sum -c >/dev/null 2>&1 || die "the file does not match the release's checksum; nothing was installed"
+  # tar writes small pieces, which take minutes in a folder shared by the host (FUSE): there, the large
+  # files one by one, in large pieces
+  big=''
+  if [ "$(stat -f -c %t "$home")" = 65735546 ]; then big="bin/codex bin/codex-code-mode-host bin/codex-exec-server"; fi
+  (
+    set -e -o pipefail
+    tar -xozf "$home/package" -C "$home" --exclude 'codex-resources/voice*' --exclude 'codex-path/*' $(for f in $big; do echo "--exclude $f"; done)
+    for f in $big; do
+      tar -xzOf "$home/package" "$f" | dd of="$home/$f" bs=1M iflag=fullblock 2>/dev/null
+      chmod 755 "$home/$f"
+    done
+  ) || die "unpacking failed (is there room? df -h $dir)"
+  rm "$home/package"
+  [ -x "$home/bin/codex" ] || die "the package has no bin/codex: this script does not know this release"
+  # its own ripgrep is an arm64 one: the sandbox's is the same program, faster here (a copy: Codex
+  # refuses a package with a link out of it)
+  mkdir -p "$home/codex-path"; cp /usr/bin/rg "$home/codex-path/rg"
+  : > "$home/.complete"; trap - EXIT INT TERM
+fi
+mkdir -p "$dir/bin"
+cat > "$dir/bin/codex.new" <<W
+#!/bin/sh
+# made by codex-install
+if [ "\${1:-}" = update ]; then echo "codex: here, codex-install latest '$dir' updates it" >&2; exit 1; fi
+# the defaults here, which ~/.codex/config.toml overrides (codex-install --help)
+if [ ! -e /etc/codex/config.toml ]; then
+  mkdir -p /etc/codex && cat > /etc/codex/config.toml <<'C'
+sandbox_mode = "danger-full-access"
+check_for_update_on_startup = false
+[features]
+shell_snapshot = false
+daemon_auto_start = false
+C
+fi
+exec "$home/bin/codex" "\$@"
+W
+chmod 755 "$dir/bin/codex.new"; mv "$dir/bin/codex.new" "$dir/bin/codex"
+"$dir/bin/codex" --version || die "installed, but it does not start"
+case ":$PATH:" in *":$dir/bin:"*) c=codex;; *) c="$dir/bin/codex";; esac
+echo "sign in with:  $c login --device-auth   (or, with an API key: $c login --with-api-key)"
+echo "start it with: $c"

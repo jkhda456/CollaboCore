@@ -223,7 +223,7 @@ impl LogFile {
 }
 
 /// This moment as 2026-09-30T12:34:56Z.
-fn utc_now() -> String {
+pub(crate) fn utc_now() -> String {
     let now = time::OffsetDateTime::now_utc();
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",

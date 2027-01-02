@@ -311,7 +311,9 @@ static void *serve(void *arg)
 		struct pollfd p[4];
 		int np = 0, i_sock = -1, i_out[2] = { -1, -1 }, i_in = -1;
 		if (sock_open)
-			i_sock = np, p[np++] = (struct pollfd){ .fd = sock, .events = pending < MAX_PENDING ? POLLIN : 0 };
+			// (POLLHUP comes only once everything sent has been read: with frames left
+			// unread, the end of the connection shows as POLLRDHUP)
+			i_sock = np, p[np++] = (struct pollfd){ .fd = sock, .events = pending < MAX_PENDING ? POLLIN : POLLRDHUP };
 		for (int k = 0; k < 2; k++)
 			if (fds_out[k] >= 0)
 				i_out[k] = np, p[np++] = (struct pollfd){ .fd = fds_out[k], .events = POLLIN };
@@ -356,7 +358,7 @@ static void *serve(void *arg)
 				close(stdin_fd), stdin_fd = -1;
 		}
 
-		if (i_sock >= 0 && (p[i_sock].revents & (POLLIN | POLLHUP | POLLERR))) {
+		if (i_sock >= 0 && (p[i_sock].revents & (POLLIN | POLLRDHUP | POLLHUP | POLLERR))) {
 			if (pending >= MAX_PENDING || recv_frame(sock, &type, &data, &len)) {
 				host_gone = 1;
 				continue;

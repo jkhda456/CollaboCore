@@ -74,14 +74,12 @@ pub fn serve(
     asker: Asker,
     observer: Arc<dyn Fn(Event) + Send + Sync>,
 ) -> Result<()> {
-    vsock.listen(PORT, move |stream| {
+    vsock.serve(PORT, 64, "ssh-agent", move |stream| {
         let (policy, asker, observer, allowed) = (policy.clone(), asker.clone(), observer.clone(), allowed.clone());
-        std::thread::spawn(move || {
-            let mut session = Session { policy, asker, observer, allowed, agent: None, comments: HashMap::new() };
-            if let Err(error) = session.run(&stream) {
-                eprintln!("collabo-core: ssh-agent: {error:#}");
-            }
-        });
+        let mut session = Session { policy, asker, observer, allowed, agent: None, comments: HashMap::new() };
+        if let Err(error) = session.run(&stream) {
+            eprintln!("collabo-core: ssh-agent: {error:#}");
+        }
     })
 }
 

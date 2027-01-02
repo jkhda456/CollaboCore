@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use wasmtime::SharedMemory;
 
+use crate::threads::{self, Slots};
 use crate::machine::Waker;
 use crate::virtio::{write_bytes, Device, Queue};
 
@@ -388,6 +389,24 @@ impl Vsock {
         }
         registry.listeners.insert(port, Arc::new(on_connection));
         Ok(())
+    }
+
+    /// Accepts the connections the guest opens to `port`, each handled in a thread of its own,
+    /// at most `most` at once: the guest finds one past that closed, as it does when this
+    /// process can have no more threads.
+    pub fn serve(&self, port: u32, most: usize, name: &'static str, handle: impl Fn(VsockStream) + Send + Sync + 'static) -> Result<()> {
+        let (handle, slots) = (Arc::new(handle), Slots::new(most));
+        self.listen(port, move |stream| {
+            let Some(slot) = slots.take() else { return };
+            let handle = handle.clone();
+            let started = threads::spawn(name, move || {
+                let _slot = slot;
+                handle(stream);
+            });
+            if let Err(error) = started {
+                eprintln!("collabo-core: {name}: no thread for a connection from the guest: {error}");
+            }
+        })
     }
 
     fn forget(&self, key: Key) -> Option<Arc<Connection>> {

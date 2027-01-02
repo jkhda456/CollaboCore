@@ -70,7 +70,11 @@ pub fn connect(vsock: &Vsock, timeout: Duration) -> Result<VsockStream> {
 
 /// Runs one command to completion, handing its output to the callbacks as it arrives. When
 /// `timeout` passes the command is killed and the result says so; its output up to then is
-/// still delivered.
+/// still delivered. The connection is closed when this returns.
+///
+/// Its stdin goes in while its output comes out, from a thread of its own when it is more than
+/// the guest surely takes at once: a command that answers as it reads (`cat`) stops reading while
+/// nobody takes its output, and one may read none of it, or end before it has.
 pub fn run(
     stream: &VsockStream,
     command: &Command,
@@ -81,6 +85,7 @@ pub fn run(
     if command.argv.is_empty() {
         bail!("a command needs at least a program name");
     }
+    stream.set_deadline(timeout.map(|timeout| Instant::now() + timeout));
     for argument in &command.argv {
         stream.write_all(&frame(b'A', argument.as_bytes()))?;
     }
@@ -91,30 +96,64 @@ pub fn run(
         stream.write_all(&frame(b'C', cwd.as_bytes()))?;
     }
     stream.write_all(&frame(b'S', &[]))?;
-    for chunk in command.stdin.chunks(32 * 1024) {
-        stream.write_all(&frame(b'I', chunk))?;
-    }
-    stream.write_all(&frame(b'I', &[]))?; // end of stdin
 
+    // Held while a frame is written: the kill must not land inside one of stdin's.
+    let writing = Mutex::new(());
+    let give_stdin = || -> Result<()> {
+        for chunk in command.stdin.chunks(32 * 1024).chain([&[][..]]) { // (an empty one ends it)
+            let _alone = writing.lock().unwrap();
+            stream.write_all(&frame(b'I', chunk))?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        if command.stdin.len() <= 32 * 1024 {
+            give_stdin()?;
+        } else {
+            // (when it fails the connection has ended, and what was read says how)
+            std::thread::Builder::new().name("exec-stdin".into()).spawn_scoped(scope, || drop(give_stdin()))?;
+        }
+        let ended = until_exit(stream, &writing, &mut on_stdout, &mut on_stderr);
+        stream.close(); // stdin that is still going in, to nobody
+        ended
+    })
+}
+
+/// Reads what the command says until it has ended; kills it when the stream's deadline passes.
+fn until_exit(stream: &VsockStream, writing: &Mutex<()>, on_stdout: &mut impl FnMut(&[u8]), on_stderr: &mut impl FnMut(&[u8])) -> Result<(Exit, bool)> {
     // After the kill the agent still reports how the command ended, so reading continues.
     let mut killed = false;
-    stream.set_deadline(timeout.map(|timeout| Instant::now() + timeout));
     loop {
-        let header = match stream.read_exact(5) {
-            Ok(header) => header,
-            Err(error) if error.downcast_ref::<crate::vsock::ReadTimeout>().is_some() && !killed => {
-                killed = true;
-                stream.set_deadline(Some(Instant::now() + Duration::from_secs(5)));
-                stream.write_all(&frame(b'K', &9u32.to_le_bytes()))?;
-                continue;
+        let mut read = |length: usize| -> Result<Option<Vec<u8>>> {
+            let mut bytes = Vec::with_capacity(length.min(64 * 1024));
+            let mut chunk = vec![0u8; length.min(64 * 1024)];
+            while bytes.len() < length {
+                let want = chunk.len().min(length - bytes.len());
+                match stream.read(&mut chunk[..want]) {
+                    Ok(0) => break,
+                    Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+                    Err(error) if error.downcast_ref::<crate::vsock::ReadTimeout>().is_some() && !killed => {
+                        killed = true;
+                        stream.set_deadline(Some(Instant::now() + Duration::from_secs(5)));
+                        // With a megabyte of stdin waiting for a command that does not read it
+                        // the agent takes no more frames, the kill included; the connection's
+                        // end it sees, and kills the command.
+                        match writing.try_lock() {
+                            Ok(_alone) => stream.write_all(&frame(b'K', &9u32.to_le_bytes()))?,
+                            Err(_) => return Ok(None),
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            Err(error) => return Err(error),
+            Ok(Some(bytes))
         };
+        let Some(header) = read(5)? else { return Ok((Exit::Signal(9), true)) };
         if header.len() < 5 {
             bail!("the guest agent closed the connection before the command ended");
         }
         let length = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
-        let payload = stream.read_exact(length)?;
+        let Some(payload) = read(length)? else { return Ok((Exit::Signal(9), true)) };
         if payload.len() < length {
             bail!("the guest agent closed the connection mid-frame");
         }

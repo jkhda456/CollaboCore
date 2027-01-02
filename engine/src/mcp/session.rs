@@ -169,7 +169,7 @@ impl Session {
             reading: AtomicBool::new(false),
         });
         let reader = session.clone();
-        std::thread::spawn(move || reader.pump());
+        crate::threads::patiently("session", None, move || reader.pump())?;
         session.terminal.write(format!(" . {}/first\r", session.folder).as_bytes())?;
         let deadline = Instant::now() + SHELL_TIMEOUT;
         let mut state = session.state.lock().unwrap();
@@ -445,7 +445,7 @@ impl Session {
             // On a thread: this waits when the program leaves a lot of what was typed unread. Then
             // closing the connection has the same effect, only not seen from here.
             let session = self.clone();
-            std::thread::spawn(move || session.terminal.kill());
+            let _ = crate::threads::spawn("session-kill", move || drop(session.terminal.kill()));
             let deadline = Instant::now() + CLOSE_TIMEOUT;
             while state.ended.is_none() && Instant::now() < deadline {
                 state = self.wait(state, LOOK);

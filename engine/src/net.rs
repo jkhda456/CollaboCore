@@ -56,7 +56,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -65,7 +65,8 @@ use wasmtime::SharedMemory;
 
 use crate::dns;
 use crate::egress::{Egress, Stream};
-use crate::http::{Asker, Policy};
+use crate::http::{is_loopback_ip, Asker, Policy};
+use crate::threads;
 use crate::intercept::Interceptor;
 use crate::limits::{NetLimits, USED_UP};
 use crate::machine::Waker;
@@ -914,7 +915,22 @@ pub struct Stack {
     egress: Egress,
     /// How much of it, and how fast (limits.rs).
     limits: Option<Arc<NetLimits>>,
+    /// `MAX_CONNECTIONS`, or what this process can have: found out by its files, and by its
+    /// threads when they run out (`no_thread`).
+    max_connections: AtomicUsize,
+    /// That there are too many has been reported (once, until they are down to half).
+    said_full: AtomicBool,
 }
+
+/// Connections of the guest's at once, open or opening (two or three threads and as many sockets
+/// each, here): past this a SYN is dropped, as by a server whose backlog is full, and the guest
+/// sends it again. Fewer when this process may not have that many files open.
+const MAX_CONNECTIONS: usize = 1024;
+const MIN_CONNECTIONS: usize = 16;
+/// The files a connection takes (its socket and two copies, the interceptor's pair), and those
+/// left to everything else (shared folders).
+const FILES_PER_CONNECTION: usize = 5;
+const FILES_FOR_OTHERS: usize = 256;
 
 const MAX_PINGS: usize = 32;
 /// As long as ping waits by default, so a slow host still answers.
@@ -965,6 +981,11 @@ impl Stack {
             dns_asking: Mutex::new(HashSet::new()),
             egress,
             limits,
+            max_connections: AtomicUsize::new(match threads::open_files() {
+                Some(files) => (files.saturating_sub(FILES_FOR_OTHERS) / FILES_PER_CONNECTION).clamp(MIN_CONNECTIONS, MAX_CONNECTIONS),
+                None => MAX_CONNECTIONS,
+            }),
+            said_full: AtomicBool::new(false),
         });
         if let Some(limits) = &stack.limits {
             let weak = Arc::downgrade(&stack);
@@ -1051,8 +1072,9 @@ impl Stack {
     /// `port` None: a ping, asked about as "host (ping)".
     fn decide(&self, address: Ipv4Addr, target: Ipv4Addr, port: Option<u16>) -> Decision {
         let policy = self.policy.read().unwrap();
-        // The gateway is this computer: `allowHostLoopback` alone governs it.
-        if target.is_loopback() {
+        // The gateway is this computer: `allowHostLoopback` alone governs it. So is 0.0.0.0: a
+        // connection to it arrives at this computer's localhost.
+        if is_loopback_ip(IpAddr::V4(target)) {
             return match policy.allow_loopback {
                 true => Decision::Allow,
                 false => Decision::Refuse("the host's own services (192.0.2.1 = its localhost) are not allowed".into()),
@@ -1173,10 +1195,13 @@ impl Stack {
             return;
         }
         let (stack, request) = (self.clone(), payload.to_vec());
-        std::thread::spawn(move || {
+        let started = threads::spawn("ping", move || {
             stack.ping(destination, &request);
             stack.pings.fetch_sub(1, Ordering::Relaxed);
         });
+        if started.is_err() {
+            self.pings.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn ping(&self, destination: Ipv4Addr, request: &[u8]) {
@@ -1230,12 +1255,15 @@ impl Stack {
             return;
         }
         let (stack, query) = (self.clone(), payload[8..length].to_vec());
-        std::thread::spawn(move || {
+        let started = threads::spawn("dns-question", move || {
             if let Some(answer) = stack.answer_dns(&query, destination, false) {
                 stack.send_udp(destination, destination_port, source_port, &answer);
             }
             stack.dns_questions.fetch_sub(1, Ordering::Relaxed);
         });
+        if started.is_err() {
+            self.dns_questions.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// A datagram to the guest from `source`'s `port`.
@@ -1385,7 +1413,8 @@ impl Stack {
         let theirs = {
             let (sender, receiver) = channel();
             let (stack, bytes) = (self.clone(), bytes.to_vec());
-            std::thread::spawn(move || {
+            // (without a thread the sender is gone, and there is no second opinion)
+            let _ = threads::spawn("dns-server", move || {
                 let _ = sender.send(stack.forward(&bytes, tcp, 1));
             });
             receiver
@@ -1538,6 +1567,9 @@ impl Stack {
                 drop(connections);
                 return again.into_iter().for_each(|frame| self.send(frame));
             }
+            if self.full(connections.len(), id, GATEWAY, dns::PORT) {
+                return;
+            }
             let initial = rand_sequence();
             let mut connection = Connection::new(id, GATEWAY, guest_port, dns::PORT, initial, sequence.wrapping_add(1), window, &self.held, &self.timer);
             connection.negotiate(options);
@@ -1550,7 +1582,7 @@ impl Stack {
         };
         self.send(reply);
         let stack = self.clone();
-        std::thread::spawn(move || {
+        let started = threads::spawn("dns-tcp", move || {
             let mut buffer: Vec<u8> = Vec::new();
             while let Ok(piece) = receiver.recv() {
                 buffer.extend_from_slice(&piece.bytes);
@@ -1577,6 +1609,9 @@ impl Stack {
             }
             stack.flush(Some(key), false);
         });
+        if let Err(error) = started {
+            self.fail(key, self.no_thread(&error));
+        }
     }
 
     // ---- TCP ----------------------------------------------------------------------------
@@ -1683,6 +1718,9 @@ impl Stack {
                 drop(connections);
                 return again.into_iter().for_each(|frame| self.send(frame));
             }
+            if self.full(connections.len(), id, destination, port) {
+                return;
+            }
             let mut connection = Connection::new(id, destination, guest_port, port, initial, sequence.wrapping_add(1), window, &self.held, &self.timer);
             connection.negotiate(options);
             connections.insert(key, connection);
@@ -1690,15 +1728,15 @@ impl Stack {
         let address = SocketAddr::new(IpAddr::V4(target), port);
         let Some(what) = asking else {
             self.report(Event::Connect { id, ip: destination.to_string(), port, phase: "open", blocked: false, reason: None });
-            return self.connect(key, address);
+            return self.connect(key, address, None);
         };
         // The user may take a while; the guest keeps resending its SYN, which the connection
         // entry above absorbs, until the answer.
         let (stack, asker) = (self.clone(), self.asker.clone().expect("Decision::Ask needs an asker"));
-        std::thread::spawn(move || match asker("net", &what) {
+        let started = threads::spawn("ask", move || match asker("net", &what) {
             true => {
                 stack.report(Event::Connect { id, ip: destination.to_string(), port, phase: "open", blocked: false, reason: None });
-                stack.connect(key, address);
+                stack.connect(key, address, Some(what));
             }
             false => {
                 stack.forget(&mut stack.connections.lock().unwrap(), &key);
@@ -1706,6 +1744,59 @@ impl Stack {
                 stack.refuse(id, destination, port, guest_port, sequence, reason);
             }
         });
+        if let Err(error) = started {
+            self.fail(key, self.no_thread(&error));
+        }
+    }
+
+    /// Whether there are already as many connections as there may be (`MAX_CONNECTIONS`): a new
+    /// one's SYN is then dropped, which the guest sends again.
+    fn full(&self, connections: usize, id: u64, destination: Ipv4Addr, port: u16) -> bool {
+        let most = self.max_connections.load(Ordering::Relaxed);
+        if connections < most {
+            if connections <= most / 2 {
+                self.said_full.store(false, Ordering::Relaxed);
+            }
+            return false;
+        }
+        if !self.said_full.swap(true, Ordering::Relaxed) {
+            let reason = format!("{connections} connections are open, as many as there may be: new ones wait until some end");
+            self.report(Event::Connect { id, ip: destination.to_string(), port, phase: "failed", blocked: false, reason: Some(reason) });
+        }
+        true
+    }
+
+    /// Why a connection could not be: this computer lets the process have no more threads. The
+    /// guest's processes need theirs too (one each), and the app's requests, so from now on there
+    /// are at most half as many connections as it came to.
+    fn no_thread(&self, error: &std::io::Error) -> String {
+        let half = self.connections.lock().unwrap().len() / 2;
+        self.max_connections.fetch_min(half.max(MIN_CONNECTIONS), Ordering::Relaxed);
+        format!("no thread for it on this computer: {error}")
+    }
+
+    /// Gives up connection `key`: the guest sees it reset, the app sees why.
+    fn fail(&self, key: (u16, Ipv4Addr, u16), reason: String) {
+        let (id, ip, port) = {
+            let mut connections = self.connections.lock().unwrap();
+            let Some(connection) = connections.get_mut(&key) else { return };
+            let about = (connection.id, connection.guest_target.to_string(), connection.port);
+            let reply = tcp_segment(
+                connection.guest_target,
+                connection.guest_port,
+                connection.port,
+                connection.send_next,
+                connection.receive_next,
+                RST | ACK,
+                0,
+                &[],
+            );
+            self.forget(&mut connections, &key);
+            self.queue(vec![reply]);
+            about
+        };
+        self.wake();
+        self.report(Event::Connect { id, ip, port, phase: "failed", blocked: false, reason: Some(reason) });
     }
 
     /// Turns a connection away: the guest sees it reset, the app sees why.
@@ -1724,7 +1815,7 @@ impl Stack {
     /// The interceptor, when this connection goes to a host the app has secrets for.
     fn interceptor_for(&self, address: SocketAddr, guest_target: Ipv4Addr) -> Option<Arc<Interceptor>> {
         let interceptor = self.interceptor.as_ref()?;
-        let names = match address.ip().is_loopback() {
+        let names = match is_loopback_ip(address.ip()) {
             true => vec!["localhost".to_string()],
             false => self.resolved.lock().unwrap().get(&guest_target).cloned().unwrap_or_default(),
         };
@@ -1732,18 +1823,18 @@ impl Stack {
         names.iter().any(|name| policy.has_secret_for(name)).then(|| interceptor.clone())
     }
 
-    /// Connects on the host; the guest waits for the SYN-ACK this produces.
-    fn connect(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), address: SocketAddr) {
+    /// Connects on the host; the guest waits for the SYN-ACK this produces. `approved`: the
+    /// "host:port" the app was asked about for it and allowed.
+    fn connect(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), address: SocketAddr, approved: Option<String>) {
         let owner = self.clone();
         let guest_target = key.1;
-        std::thread::spawn(move || {
+        let started = threads::spawn("connect", move || {
             let socket = match owner.interceptor_for(address, guest_target) {
-                Some(interceptor) => interceptor.attach(address).map(Stream::Host),
+                Some(interceptor) => interceptor.attach(address, approved).map(Stream::Host),
                 None => owner.egress.connect(address, Duration::from_secs(10)),
             };
             let mut connections = owner.connections.lock().unwrap();
             let Some(connection) = connections.get_mut(&key) else { return };
-            let (id, ip, port) = (connection.id, connection.guest_target.to_string(), connection.port);
             match socket {
                 Ok(socket) => {
                     let _ = socket.set_nodelay(true);
@@ -1759,7 +1850,7 @@ impl Stack {
                     // One thread writes what the guest sends, another reads what comes back.
                     let writer = socket.try_clone();
                     let stack = owner.clone();
-                    std::thread::spawn(move || {
+                    let started = threads::spawn("to-host", move || {
                         let Ok(mut socket) = writer else { return };
                         let chunk = stack.limits.as_ref().map_or(WRITE_CHUNK, |limits| limits.pieces().1.min(WRITE_CHUNK));
                         // The guest's segments are small: what has piled up goes in one write.
@@ -1791,41 +1882,27 @@ impl Stack {
                         }
                         let _ = socket.shutdown(Shutdown::Write);
                     });
-                    owner.read_from_host(key, socket);
+                    if let Err(error) = started.and_then(|()| owner.read_from_host(key, socket)) {
+                        owner.fail(key, owner.no_thread(&error));
+                    }
                 }
                 Err(error) => {
-                    let reply = tcp_segment(
-                        connection.guest_target,
-                        connection.guest_port,
-                        connection.port,
-                        connection.send_next,
-                        connection.receive_next,
-                        RST | ACK,
-                        0,
-                        &[],
-                    );
-                    owner.forget(&mut connections, &key);
                     drop(connections);
-                    owner.send(reply);
-                    owner.report(Event::Connect {
-                        id,
-                        ip,
-                        port,
-                        phase: "failed",
-                        blocked: false,
-                        reason: Some(error.to_string()),
-                    });
+                    owner.fail(key, error.to_string());
                 }
             }
         });
+        if let Err(error) = started {
+            self.fail(key, self.no_thread(&error));
+        }
     }
 
     /// Reads the host socket until it ends, handing what it gets to the guest. It reads only
     /// while the connection has room for it: otherwise the data stays in the host's socket,
     /// whose window then holds the peer back.
-    fn read_from_host(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), mut socket: Stream) {
+    fn read_from_host(self: &Arc<Stack>, key: (u16, Ipv4Addr, u16), mut socket: Stream) -> std::io::Result<()> {
         let stack = self.clone();
-        std::thread::spawn(move || {
+        threads::spawn("from-host", move || {
             let chunk = stack.limits.as_ref().map_or(READ_CHUNK, |limits| limits.pieces().0.min(READ_CHUNK));
             while let Some(room) = stack.wait_for_room(key) {
                 // A buffer per read: a reader waiting for room (there may be hundreds) keeps none.
@@ -1852,7 +1929,7 @@ impl Stack {
                 }
             }
             stack.flush(Some(key), false);
-        });
+        })
     }
 
     /// Waits until connection `key` may take more of its host socket's data, and says how much;

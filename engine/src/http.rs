@@ -108,7 +108,7 @@ pub fn is_private(ip: IpAddr) -> bool {
 
 /// This computer by address: 127/8 and ::1, 0.0.0.0 and :: (which reach it too), and those
 /// IPv4 ones written as IPv6 (::ffff:127.0.0.1).
-fn is_loopback_ip(ip: IpAddr) -> bool {
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_unspecified(),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback() || ip.is_unspecified()),
@@ -917,6 +917,9 @@ fn agent(roots: ureq::tls::RootCerts, verify: bool, policy: Arc<RwLock<Policy>>,
     }
 }
 
+/// Requests of the guest's at once; one past that is closed unanswered.
+const MAX_REQUESTS: usize = 256;
+
 /// Serves the guest's HTTP API on `port`, one thread per request.
 pub fn serve(vsock: &Vsock, port: u32, policy: Arc<RwLock<Policy>>, observer: Option<Observer>, asker: Option<Asker>, egress: Egress, limits: Option<Arc<NetLimits>>) -> Result<()> {
     let roots = root_certificates()?;
@@ -924,16 +927,13 @@ pub fn serve(vsock: &Vsock, port: u32, policy: Arc<RwLock<Policy>>, observer: Op
         verified: agent(roots.clone(), true, policy.clone(), &egress, limits.clone()),
         unverified: agent(roots, false, policy.clone(), &egress, limits.clone()),
     };
-    vsock.listen(port, move |stream| {
-        let (policy, agents, observer, asker, limits) = (policy.clone(), agents.clone(), observer.clone(), asker.clone(), limits.clone());
-        std::thread::spawn(move || {
-            // A copy: the request keeps the policy it started with, and a question to the user
-            // must not hold the lock policy.update needs.
-            let policy = policy.read().unwrap().clone();
-            if let Err(error) = handle(&stream, &policy, &agents, observer.as_ref(), asker.as_ref(), limits.as_deref()) {
-                eprintln!("collabo-core: http bridge: {error:#}");
-            }
-        });
+    vsock.serve(port, MAX_REQUESTS, "http-request", move |stream| {
+        // A copy: the request keeps the policy it started with, and a question to the user
+        // must not hold the lock policy.update needs.
+        let policy = policy.read().unwrap().clone();
+        if let Err(error) = handle(&stream, &policy, &agents, observer.as_ref(), asker.as_ref(), limits.as_deref()) {
+            eprintln!("collabo-core: http bridge: {error:#}");
+        }
     })
 }
 

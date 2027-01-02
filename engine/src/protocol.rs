@@ -188,7 +188,8 @@ impl Server {
 
             let stop = method == "stop";
             let worker = server.clone();
-            let answering = std::thread::spawn(move || {
+            let about = id.clone();
+            let answering = crate::threads::patiently("request", None, move || {
                 let answer = worker.dispatch(&method, &params, &id);
                 match answer {
                     Ok(result) => worker.out.send(json!({"id": id, "result": result})),
@@ -197,6 +198,17 @@ impl Server {
                     }
                 }
             });
+            let answering = match answering {
+                Ok(answering) => answering,
+                Err(error) => {
+                    let message = format!("no thread for it on this computer: {error}");
+                    server.out.send(json!({"id": about, "error": {"kind": "failed", "message": message}}));
+                    if stop {
+                        break;
+                    }
+                    continue;
+                }
+            };
             if stop {
                 let _ = answering.join();
                 break;
@@ -540,6 +552,10 @@ impl Server {
                         fields.insert("method".into(), json!(event.method));
                         fields.insert("url".into(), json!(event.url));
                         fields.insert("secrets".into(), json!(event.secrets));
+                        if event.blocked {
+                            fields.insert("blocked".into(), json!(true));
+                            fields.insert("errorKind".into(), json!("denied"));
+                        }
                         match (event.status, event.error) {
                             (_, Some(error)) => {
                                 fields.insert("phase".into(), json!("failed"));
@@ -553,6 +569,7 @@ impl Server {
                         }
                         out.event("network", fields);
                     })),
+                    Some(asker.clone()),
                     egress.clone(),
                 )?)
             }
@@ -899,11 +916,12 @@ impl Server {
             return failed("bad-request", "console.resize needs cols and rows");
         };
         let vsock = running.vsock.clone();
-        std::thread::spawn(move || {
+        crate::threads::spawn("resize", move || {
             if let Err(error) = agent::resize_console(&vsock, columns, rows) {
                 eprintln!("collabo-core: console.resize: {error:#}");
             }
-        });
+        })
+        .map_err(|error| Failure::from(anyhow::Error::from(error)))?;
         Ok(json!({}))
     }
 
@@ -1105,8 +1123,8 @@ fn network_policy(value: Option<&Value>) -> std::result::Result<http::Policy, St
 
 /// Applies what the app sent onto a policy, leaving out what it did not mention. `policy.update`
 /// is a change to the policy the sandbox started with, not a replacement for it. A value that
-/// would loosen it by mistake (an unknown `privateNetworks`, an allow or deny rule that matches
-/// nothing) is refused, and nothing changes.
+/// would loosen it by mistake (a string where a list belongs, an unknown `privateNetworks`, an
+/// allow or deny rule that matches nothing) is refused, and nothing changes. null is as not said.
 fn apply_network_policy(policy: &mut http::Policy, value: Option<&Value>) -> std::result::Result<(), String> {
     let fields = match value {
         Some(Value::Bool(false)) => {
@@ -1116,7 +1134,8 @@ fn apply_network_policy(policy: &mut http::Policy, value: Option<&Value>) -> std
             return Ok(());
         }
         Some(Value::Object(fields)) => fields,
-        _ => return Ok(()),
+        None | Some(Value::Null | Value::Bool(true)) => return Ok(()),
+        Some(other) => return Err(format!("network must be false or an object, not {other}")),
     };
     let private_networks = match fields.get("privateNetworks") {
         None | Some(Value::Null) => None,
@@ -1127,11 +1146,16 @@ fn apply_network_policy(policy: &mut http::Policy, value: Option<&Value>) -> std
                 .ok_or_else(|| format!("network.privateNetworks must be \"allow\", \"deny\" or \"only\", not {value}"))?,
         ),
     };
-    let list = |name: &str| -> Option<Vec<String>> {
-        fields
-            .get(name)
-            .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(Value::as_str).map(|text| text.trim().to_lowercase()).collect())
+    let given = |name: &str| fields.get(name).filter(|value| !value.is_null());
+    let list = |name: &str| -> std::result::Result<Option<Vec<String>>, String> {
+        let Some(value) = given(name) else { return Ok(None) };
+        let items: Option<Vec<String>> =
+            value.as_array().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.trim().to_lowercase())).collect());
+        items.map(Some).ok_or_else(|| format!("network.{name} must be a list of strings, not {value}"))
+    };
+    let truth = |name: &str| match given(name) {
+        None => Ok(None),
+        Some(value) => value.as_bool().map(Some).ok_or_else(|| format!("network.{name} must be true or false, not {value}")),
     };
     let presets = match fields.get("presetFiles") {
         None | Some(Value::Null) => policy.presets.clone(),
@@ -1143,8 +1167,11 @@ fn apply_network_policy(policy: &mut http::Policy, value: Option<&Value>) -> std
     };
     // A rule written wrong (a CIDR block that is not one, a * inside a name) or a preset there
     // is not would match nothing: refused, before anything changes.
-    let rules = |name: &str| list(name).map(|rules| presets.expand(&rules).map_err(|why| format!("network.{name}: {why}"))).transpose();
+    let rules = |name: &str| list(name)?.map(|rules| presets.expand(&rules).map_err(|why| format!("network.{name}: {why}"))).transpose();
     let (allow, deny) = (rules("allow")?, rules("deny")?);
+    let headers = list("extraAllowedHeaders")?;
+    let (loopback, ask, skip) = (truth("allowHostLoopback")?, truth("ask")?, truth("skipTlsVerify")?);
+    let secrets = given("secrets").map(network_secrets).transpose()?;
     policy.presets = presets;
     if let Some(private_networks) = private_networks {
         policy.private_networks = private_networks;
@@ -1155,32 +1182,37 @@ fn apply_network_policy(policy: &mut http::Policy, value: Option<&Value>) -> std
     if let Some(deny) = deny {
         policy.deny = deny;
     }
-    if let Some(headers) = list("extraAllowedHeaders") {
+    if let Some(headers) = headers {
         policy.extra_headers = headers;
     }
-    if let Some(loopback) = fields.get("allowHostLoopback").and_then(Value::as_bool) {
+    if let Some(loopback) = loopback {
         policy.allow_loopback = loopback;
     }
-    if let Some(ask) = fields.get("ask").and_then(Value::as_bool) {
+    if let Some(ask) = ask {
         policy.ask = ask;
     }
-    if let Some(skip) = fields.get("skipTlsVerify").and_then(Value::as_bool) {
+    if let Some(skip) = skip {
         policy.skip_tls_verify = skip;
     }
-    if let Some(secrets) = fields.get("secrets").and_then(Value::as_array) {
-        policy.secrets = secrets
-            .iter()
-            .filter_map(|secret| {
-                Some(http::Secret {
-                    host: secret.get("host")?.as_str()?.to_lowercase(),
-                    header: secret.get("header")?.as_str()?.to_lowercase(),
-                    value: secret.get("value")?.as_str()?.to_string(),
-                    placeholder: None,
-                })
-            })
-            .collect();
+    if let Some(secrets) = secrets {
+        policy.secrets = secrets;
     }
     Ok(())
+}
+
+/// `network.secrets`: [{host, header, value}]. What is wrong with one never shows its value.
+fn network_secrets(value: &Value) -> std::result::Result<Vec<http::Secret>, String> {
+    let secrets = value.as_array().ok_or("network.secrets must be a list of {host, header, value}")?;
+    let read = |(index, secret): (usize, &Value)| {
+        let text = |name: &str| secret.get(name).and_then(Value::as_str).ok_or_else(|| format!("network.secrets[{index}] needs {name}, a string"));
+        let (host, header, value) = (text("host")?.trim().to_lowercase(), text("header")?.trim().to_lowercase(), text("value")?.to_string());
+        let token = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte);
+        if header.is_empty() || !header.bytes().all(token) || value.contains(['\r', '\n', '\0']) {
+            return Err(format!("network.secrets[{index}] is not a valid header"));
+        }
+        Ok(http::Secret { host, header, value, placeholder: None })
+    };
+    secrets.iter().enumerate().map(read).collect()
 }
 
 /// The policy echoed back to the app, without the secret values.
@@ -1280,6 +1312,30 @@ fn redacted_network(value: Option<&Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_network_field_of_another_type_is_refused() {
+        let mut policy = network_policy(Some(&json!({"allow": ["example.com"]}))).unwrap();
+        for wrong in [
+            json!("example.com"), json!(["example.com"]), json!(1), json!({"allow": "example.com"}), json!({"allow": ["a.com", 5]}),
+            json!({"deny": "example.com"}), json!({"deny": {"0": "example.com"}}), json!({"extraAllowedHeaders": "x-a"}),
+            json!({"allowHostLoopback": "false"}), json!({"ask": 1}), json!({"skipTlsVerify": "no"}), json!({"secrets": {}}),
+            json!({"secrets": [{"host": "a.com", "header": "x-key"}]}), json!({"secrets": [{"host": "a.com", "header": "x key", "value": "v"}]}),
+            json!({"secrets": [{"host": "a.com", "header": "x-key", "value": "hidden\r\nhost: b"}]}),
+        ] {
+            let mut with = wrong.clone();
+            if let (Some(fields), None) = (with.as_object_mut(), wrong.get("allow")) {
+                fields.insert("allow".into(), json!(["*"])); // what is right beside it changes nothing either
+            }
+            let error = apply_network_policy(&mut policy, Some(&with)).unwrap_err();
+            assert!(error.starts_with("network") && !error.contains("hidden"), "{error}");
+            assert_eq!(policy.allow, ["example.com"], "{with}");
+        }
+        for same in [Value::Null, json!(true), json!({}), json!({"allow": null, "ask": null, "secrets": null})] {
+            apply_network_policy(&mut policy, Some(&same)).unwrap();
+            assert_eq!(policy.allow, ["example.com"]);
+        }
+    }
 
     #[test]
     fn the_app_turns_certificate_checks_off_and_on() {

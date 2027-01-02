@@ -25,6 +25,8 @@ const ENOEXEC: i32 = -8;
 #[derive(Clone)]
 pub struct UserContext {
     pub module: Module,
+    /// The size of its file, to tell one build of a program from another in a trap's report.
+    pub program_bytes: usize,
     pub memory: SharedMemory,
     pub maximum_pages: u64,
     pub dylink: std::sync::Arc<crate::dylink::Process>,
@@ -137,16 +139,56 @@ fn is_user_trap(error: &anyhow::Error) -> bool {
         || error.downcast_ref::<wasmtime::Trap>().is_some()
 }
 
+/// `in PATH (N bytes), pid P, thread T "NAME", at TIME`: the program this thread runs, as the
+/// kernel names it (its `program_name`; without that export only what the host knows). The names
+/// are the guest's, so they are escaped as in the logs.
+fn program_line(mut store: StoreContextMut<'_, HostState>) -> String {
+    let bytes = store.data().user.context.as_ref().map_or(0, |context| context.program_bytes);
+    let named = program_name(&mut store);
+    let at = crate::log::utc_now();
+    match named {
+        Some((pid, tid, comm, path)) => {
+            let path = if path.is_empty() { "an unknown file".into() } else { crate::log::clean(&path) };
+            let thread = if pid == tid { String::new() } else { format!(", thread {tid} \"{}\"", crate::log::clean(&comm)) };
+            format!("in {path} ({bytes} bytes), pid {pid}{thread}, at {at}")
+        }
+        None => format!("in a program of {bytes} bytes, at {at}"),
+    }
+}
+
+/// The kernel's `program_name` of this thread: pid, thread id, thread name, path.
+fn program_name(store: &mut StoreContextMut<'_, HostState>) -> Option<(u32, u32, String, String)> {
+    // The kernel writes every answer into the same buffer: one thread at a time.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const ROOM: usize = 4096 + 64; // PATH_MAX and the rest, as the kernel's buffer
+    let kernel = store.data().kernel_instance?;
+    let name = kernel.get_typed_func::<(), i32>(&mut *store, "program_name").ok()?;
+    let _one = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let address = name.call(&mut *store, ()).ok()? as u32;
+    let text = guest_bytes(&store.data().shared.memory, address, ROOM as u32)?;
+    parse_program_name(&text)
+}
+
+/// `"pid tid\0comm\0path\0"`.
+fn parse_program_name(text: &[u8]) -> Option<(u32, u32, String, String)> {
+    let mut parts = text.split(|byte| *byte == 0).map(|part| String::from_utf8_lossy(part).into_owned());
+    let ids = parts.next()?;
+    let (pid, tid) = ids.split_once(' ')?;
+    Some((pid.parse().ok()?, tid.parse().ok()?, parts.next()?, parts.next()?))
+}
+
 /// Says on the host's stderr why a guest program ended (the guest itself sees SIGSEGV): the
 /// trap, then the innermost frames of the program, repeats (a runaway recursion) collapsed. While
-/// the guest has the terminal, once it has given it back (host_notice).
-fn report_user_trap(error: &anyhow::Error) {
+/// the guest has the terminal, once it has given it back (host_notice): so it says when, too, and
+/// which program (`program`: [`program_line`]), function numbers alone naming none.
+fn report_user_trap(error: &anyhow::Error, program: &str) {
     if error.chain().any(|cause| cause.is::<UncaughtException>()) {
-        crate::host_notice("[collabo-core] a guest program threw an exception nothing caught and was ended (SIGSEGV)".into());
+        crate::host_notice(format!("[collabo-core] a guest program threw an exception nothing caught and was ended (SIGSEGV)\n    {program}"));
         return;
     }
     let causes: Vec<String> = error.chain().skip(1).map(|cause| cause.to_string()).collect();
     let mut text = format!("[collabo-core] a guest program trapped and was ended (SIGSEGV): {}", causes.join(": "));
+    text.push_str(&format!("\n    {program}"));
     if let Some(trace) = error.downcast_ref::<wasmtime::WasmBacktrace>() {
         let frames: Vec<String> = trace
             .frames()
@@ -227,6 +269,7 @@ pub fn compile_end(caller: &mut Caller<'_, HostState>, rlimit_pages: u32) -> Res
     let state = caller.data_mut();
     let Some(bytes) = state.user.pending_bytes.take() else { return Ok(EINVAL) };
     let engine = state.shared.engine.clone();
+    let program_bytes = bytes.len();
 
     let Ok((shared, minimum, maximum)) = crate::module_info::memory_import(&bytes).map(|(info, _)| {
         (info.is_shared, info.minimum_pages, info.maximum_pages.unwrap_or(0))
@@ -281,7 +324,7 @@ pub fn compile_end(caller: &mut Caller<'_, HostState>, rlimit_pages: u32) -> Res
     };
     let shared = caller.data().shared.shared_backing.as_ref().map(crate::shared_map::Aliases::new);
     caller.data_mut().user.pending_context =
-        Some(UserContext { module, memory, maximum_pages: maximum, dylink: crate::dylink::Process::new(), shared, charge });
+        Some(UserContext { module, program_bytes, memory, maximum_pages: maximum, dylink: crate::dylink::Process::new(), shared, charge });
     Ok(0)
 }
 
@@ -499,7 +542,8 @@ pub fn call(mut store: impl AsContextMut<Data = HostState>) -> Result<()> {
             // The program's own fault: back to the kernel, which ends it with SIGSEGV (as the
             // browser host does), instead of taking the whole machine down.
             Err(error) if is_user_trap(&error) => {
-                report_user_trap(&error);
+                let program = program_line(store.as_context_mut());
+                report_user_trap(&error, &program);
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -667,6 +711,7 @@ pub fn copy_context(engine: &wasmtime::Engine, context: &UserContext, limit: Opt
     }
     Ok(UserContext {
         module: context.module.clone(),
+        program_bytes: context.program_bytes,
         memory: copy,
         maximum_pages: context.maximum_pages,
         dylink: context.dylink.fork(),
@@ -674,4 +719,18 @@ pub fn copy_context(engine: &wasmtime::Engine, context: &UserContext, limit: Opt
         shared: context.shared.as_ref().map(|aliases| crate::shared_map::Aliases::new(aliases.backing())),
         charge,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kernels_program_name_is_read() {
+        let text = b"12 14\0Thread-1\0/usr/bin/java\0left from before\0";
+        assert_eq!(parse_program_name(text), Some((12, 14, "Thread-1".into(), "/usr/bin/java".into())));
+        assert_eq!(parse_program_name(b"1 1\0init\0\0"), Some((1, 1, "init".into(), String::new())));
+        assert_eq!(parse_program_name(b"\0\0\0"), None);
+        assert_eq!(parse_program_name(b"12 14"), None);
+    }
 }

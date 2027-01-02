@@ -713,7 +713,7 @@ impl Machine {
                 Request::SpawnCpu { function, arg, name, user } => {
                     let shared = self.shared.clone();
                     cpus += 1;
-                    std::thread::Builder::new().name(name).stack_size(CPU_THREAD_STACK).spawn(move || {
+                    crate::threads::patiently(&name, Some(CPU_THREAD_STACK), move || {
                         if let Err(error) = run_cpu(shared.clone(), function, arg, user) {
                             eprintln!("collabo-core: cpu thread failed: {error:?}");
                             shared.send(Request::Terminate(Termination::Panic));

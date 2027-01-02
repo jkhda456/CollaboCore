@@ -1,0 +1,258 @@
+#!/usr/bin/python3
+"""Hermes Agent (Nous Research) for the sandbox: the official release, on the sandbox's own Python.
+
+  hermes-agent-install [latest|VERSION] [DIR]
+
+DIR (default ~/.local): DIR/share/hermes/VERSION, about 250 MB, and DIR/bin/hermes, which starts it.
+Hermes keeps its settings in ~/.hermes. Both are in memory and gone with the sandbox unless the home
+folder is on disk (launcher --root home.qcow2:size=20G) or DIR and HERMES_HOME are under /work.
+
+Needs the python-extension add-on (launcher --addons get python-extension, then enable), and a
+network policy that allows github.com, codeload.github.com, pypi.org and files.pythonhosted.org
+(preset:github, preset:pypi); Hermes itself needs its model's server.
+
+Hermes's own installer does not know this machine: it fetches Python 3.14 and wheels for arm64 or
+x86-64, which run here at a fraction of the speed, if at all. This takes the same release and the
+package versions its uv.lock pins, each checked against the lock's sha256, but for the compiled ones,
+which the add-on has. Left out, as nothing builds them here: HEIC pictures, SVG rendering, PDF and
+old Office files in read_file, and the browser, computer use and voice. What Hermes would install
+later by itself (`hermes update`, a messaging platform's packages) does not work: run this again for a
+newer release.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+
+REPO = os.environ.get("HERMES_RELEASES", "https://github.com/NousResearch/hermes-agent").rstrip("/")
+ARCHIVES = os.environ.get("HERMES_ARCHIVES", REPO.replace("https://github.com/", "https://codeload.github.com/") + "/tar.gz/refs/tags")
+# Compiled: the sandbox's own are used, whatever version the lock names.
+SYSTEM = {"cryptography", "cffi", "pycparser", "pillow", "psutil", "pydantic", "pydantic-core", "jiter", "rpds-py"}
+# Compiled, and not there: Hermes does without them.
+ABSENT = {"firecrawl-anydoc", "httptools", "pillow-heif", "resvg-py", "watchfiles", "nemo-relay", "quickjs-ng", "ruamel-yaml-clib", "uvloop"}
+# What Hermes would fetch at first use, and cannot here.
+EXTRAS = ["anthropic", "mcp"]
+# Parts of the release that running it does not take (tests, the desktop app, the web site).
+UNUSED = {"tests", "tests-js", "website", "apps", "docs", "evals", "contributors", ".github", "nix", "docker"}
+
+
+def die(message):
+    sys.exit(f"hermes-agent-install: {message}")
+
+
+def run(*command, **more):
+    return subprocess.run(command, **more)
+
+
+def latest():
+    got = run("curl", "-fsS", "-o", "/dev/null", "-w", "%{redirect_url}", f"{REPO}/releases/latest", stdout=subprocess.PIPE, text=True)
+    tag = got.stdout.rpartition("/releases/tag/")[2]
+    if got.returncode or not tag:
+        die(f"cannot reach {REPO} (does the network policy allow it? preset:github)")
+    return tag
+
+
+def in_memory(path):
+    while not os.path.exists(path):
+        path = os.path.dirname(path)
+    best = ("", "")
+    for line in open("/proc/mounts"):
+        _, point, kind, *_ = line.split()
+        if (path + "/").startswith(point.rstrip("/") + "/") and len(point) >= len(best[0]):
+            best = (point, kind)
+    return best[1] in ("rootfs", "ramfs", "tmpfs", "overlay")
+
+
+def fetch(version, dest):
+    """The release's source, less UNUSED, unpacked as it arrives; its commit."""
+    commit = ""
+    curl = subprocess.Popen(["curl", "-fSL", "--progress-bar", f"{ARCHIVES}/{version}"], stdout=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=curl.stdout, mode="r|gz") as archive:
+            for member in archive:
+                commit = archive.pax_headers.get("comment", commit)
+                _, _, name = member.name.partition("/")
+                if not name or name.split("/")[0] in UNUSED:
+                    continue
+                member.name = name
+                archive.extract(member, dest, filter="data")
+    except tarfile.TarError as error:
+        curl.kill()
+        curl.wait()
+        die(f"the download of {version} failed ({error}); is there such a release? {REPO}/releases")
+    curl.stdout.read()
+    if curl.wait():
+        die("the download failed")
+    return commit
+
+
+def requirements(source):
+    """The packages uv.lock pins for Hermes, with their hashes, as pip's requirements."""
+    import tomllib
+    from pip._vendor.packaging.markers import Marker, default_environment
+    from pip._vendor.packaging.utils import canonicalize_name
+
+    with open(f"{source}/uv.lock", "rb") as file:
+        lock = tomllib.load(file)
+    packages = {}
+    for package in lock["package"]:
+        packages.setdefault(canonicalize_name(package["name"]), []).append(package)
+    here = {k: v for k, v in default_environment().items()}
+    # Hermes lists its packages for Python 3.14 alone; those it lists run on 3.13.
+    newer = dict(here, python_version="3.14", python_full_version="3.14.0")
+
+    def holds(marker, environment):
+        return not marker or Marker(marker).evaluate(dict(environment, extra=""))
+
+    def pick(wanted):
+        found = packages[canonicalize_name(wanted["name"])]
+        if "version" in wanted:
+            found = [p for p in found if p.get("version") == wanted["version"]]
+        fits = [p for p in found if any(holds(m, newer) for m in p.get("resolution-markers", []))]
+        return (fits or found)[0]
+
+    chosen, absent, todo = {}, set(), [(packages["hermes-agent"][0], EXTRAS, newer)]
+    done = set()
+    while todo:
+        package, extras, environment = todo.pop()
+        name = canonicalize_name(package["name"])
+        if name in SYSTEM:
+            continue
+        if name in ABSENT:
+            absent.add(name)
+            continue
+        chosen[name] = package
+        for extra in [None, *extras]:
+            if (name, extra) in done:
+                continue
+            done.add((name, extra))
+            wants = package.get("dependencies", []) if extra is None else package.get("optional-dependencies", {}).get(extra, [])
+            todo += [(pick(want), want.get("extra", []), here) for want in wants if holds(want.get("marker"), environment)]
+    del chosen["hermes-agent"]
+    lines = []
+    for name, package in sorted(chosen.items()):
+        pure = [w for w in package.get("wheels", []) if w["url"].endswith("-none-any.whl")]
+        files = pure or ([package["sdist"]] if "sdist" in package else [])
+        if not files:
+            die(f"{name} {package.get('version')} has no build for this machine: this installer does not know this release "
+                "(1.1.3 is known to work)")
+        lines.append(f"{name}=={package['version']} " + " ".join(f"--hash={f['hash']}" for f in files))
+    return lines
+
+
+def adapt(source):
+    """Hermes names the machine to choose programs for it, and its terminal stops at one it does not
+    know. The sandbox's kernel runs arm64 programs linked with musl: it is one of those."""
+    for name, known, here in (
+        ("hermes_platform/host/facts.py", '"aarch64": "arm64",', '"aarch64": "arm64", "wasm": "arm64",'),
+        ("pm/store.py", 'if machine in ("arm64", "aarch64"):', 'if machine in ("arm64", "aarch64", "wasm"):'),
+    ):
+        path = f"{source}/{name}"
+        text = open(path).read() if os.path.exists(path) else ""
+        if text.count(known) != 1:
+            die(f"this installer does not know this release ({name}); 1.1.3 is known to work")
+        with open(path, "w") as file:
+            file.write(text.replace(known, here))
+
+
+def install(version, home):
+    source, venv = f"{home}/src", f"{home}/venv"
+    # (one that did not finish)
+    shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(source)
+    print(f"fetching Hermes Agent {version} (about 130 MB)", flush=True)
+    commit = fetch(version, source)
+    adapt(source)
+    # what it says its version is, without a git checkout to ask; and that `hermes update` and
+    # `hermes uninstall` are not what changes it
+    with open(f"{source}/install-stamp.json", "w") as file:
+        json.dump({"baseVersion": version[1:], "displayVersion": version[1:], "commit": commit, "source": "build",
+                   "updateMechanism": "external", "distribution": "hermes-agent-install"}, file)
+    lines = requirements(source)
+    with open(f"{home}/requirements.txt", "w") as file:
+        file.write("\n".join(lines) + "\n")
+    print(f"installing the {len(lines)} Python packages its uv.lock pins", flush=True)
+    # MarkupSafe has no wheel for every machine: without its C half
+    environment = dict(os.environ, PIP_DISABLE_PIP_VERSION_CHECK="1")
+    environment.pop("PYTHONDONTWRITEBYTECODE", None)
+    for command in (
+        ["/usr/bin/python3", "-m", "venv", "--system-site-packages", "--without-pip", venv],
+        [f"{venv}/bin/python", "-m", "pip", "install", "-q", "--no-deps", "--ignore-installed", "--require-hashes", "-r", f"{home}/requirements.txt"],
+    ):
+        if run(*command, env=environment).returncode:
+            die("installing its packages failed (does the network policy allow preset:pypi?)")
+    site = next(os.scandir(f"{venv}/lib")).path + "/site-packages"
+    # for the programs of its own it starts with this Python
+    with open(f"{site}/hermes-agent.pth", "w") as file:
+        file.write(source + "\n")
+    open(f"{home}/.complete", "w").close()
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    if len(args) > 2 or any(a.startswith("-") for a in args):
+        die("usage: hermes-agent-install [latest|VERSION] [DIR]  (--help)")
+    missing = []
+    for module in ("_ctypes", "cryptography", "PIL", "psutil"):
+        try:
+            __import__(module)
+        except ImportError:
+            missing.append(module)
+    if missing:
+        die(f"the python-extension add-on is {'too old' if len(missing) < 4 else 'not on'} (no {', '.join(missing)}): on the host,\n"
+            "  launcher --addons get python-extension && launcher --addons enable python-extension")
+    version = args[0] if args else "latest"
+    if version == "latest":
+        version = latest()
+    version = version if version.startswith("v") else "v" + version
+    if not re.fullmatch(r"v[0-9][0-9A-Za-z.-]*", version):
+        die(f"not a version: {version}")
+    top = os.path.abspath(args[1] if len(args) > 1 else os.path.expanduser("~/.local"))
+    home = f"{top}/share/hermes/{version}"
+    source, venv, complete = f"{home}/src", f"{home}/venv", f"{home}/.complete"
+    if os.path.exists(complete):
+        print(f"Hermes Agent {version} is there already")
+    else:
+        if in_memory(top):
+            print(f"note: {top} is in memory (2 GB at most) and gone when the sandbox stops;\n"
+                  "      launcher --root home.qcow2:size=20G keeps the home folder on disk")
+        try:
+            install(version, home)
+        except BaseException:
+            shutil.rmtree(home, ignore_errors=True)
+            raise
+    os.makedirs(f"{top}/bin", exist_ok=True)
+    start = f"{top}/bin/hermes"
+    with open(start + ".new", "w") as file:
+        file.write(f"""#!/bin/sh
+# made by hermes-agent-install
+if [ "$1" = update ]; then
+  echo "hermes: here, hermes-agent-install latest '{top}' updates it" >&2; exit 1
+fi
+# its compiled Python files are kept: without them each start takes half a minute
+unset PYTHONDONTWRITEBYTECODE
+# what it would fetch for itself is for arm64: a second Python (170 MB), Node
+export HERMES_DISABLE_LAZY_INSTALLS=1 SHELL=/bin/bash
+exec "{venv}/bin/python" "{source}/hermes" "$@"
+""")
+    os.chmod(start + ".new", 0o755)
+    os.replace(start + ".new", start)
+    print("starting it once (the first time takes longest)", flush=True)
+    if run(start, "--version").returncode:
+        die("installed, but it does not start")
+    found = f"{top}/bin" in os.environ.get("PATH", "").split(":")
+    command = "hermes" if found else start
+    print(f"set it up with: {command} setup\nstart it with:  {command}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,0 +1,80 @@
+#!/bin/sh
+# Google's Antigravity CLI (agy) for the sandbox: the official arm64 release, unchanged, which the
+# kernel's arm64 compatibility layer runs (kernel/arm64-compat). https://antigravity.google/cli/install.sh
+# does not know this machine; this takes the same file from the same place and checks it the same way.
+#
+#   antigravity-install [latest] [DIR]
+#
+# DIR (default ~/.local): DIR/share/antigravity/VERSION, about 360 MB (and 130 MB more while it installs),
+# and DIR/bin/agy, which starts it. The sandbox's home is in memory and gone with it, unless it is on disk
+# (launcher --root home.qcow2:size=20G); a DIR under /work stays too. Its settings are in ~/.gemini.
+# There is no older release to ask for: Google's list names the latest alone.
+#
+# It is linked with glibc, which the sandbox has not: Debian's (2.5 MB, its checksum is in this script)
+# goes into DIR/share/arm64-glibc, and agy's start links /lib/ld-linux-aarch64.so.1 to it.
+#
+# The network policy must allow antigravity-cli-auto-updater-974169037036.us-central1.run.app,
+# storage.googleapis.com and deb.debian.org (or snapshot.debian.org). Then sign in with the link agy
+# shows, or use a Gemini API key: {"modelProvider": "gemini"} in ~/.gemini/antigravity-cli/settings.json,
+# GEMINI_API_KEY in the environment, and generativelanguage.googleapis.com allowed.
+# Its updater is off: run this again for a newer release.
+set -eu
+base="${ANTIGRAVITY_RELEASES:-https://antigravity-cli-auto-updater-974169037036.us-central1.run.app}"
+glibc=2.41-12+deb13u5
+glibc_sum=0966fc3da1a26cc57647c68b5736f791b6e7eb498173a7993f63b6c89b4ed4f5
+deb="pool/main/g/glibc/libc6_${glibc}_arm64.deb"
+die() { echo "antigravity-install: $*" >&2; exit 1; }
+case "${1:-latest}" in
+  -h|--help) sed -n '2,/^set -eu/{/^set/!s/^# \{0,1\}//p}' "$0"; exit 0;;
+  latest) ;;
+  *) die "usage: antigravity-install [latest] [DIR]  (--help)";;
+esac
+dir="${2:-$HOME/.local}"
+case "$dir" in /*) ;; *) dir="$PWD/$dir";; esac
+release="$(curl -fsSL "$base/manifests/linux_arm64.json")" || die "cannot reach $base (does the network policy allow it?)"
+version="$(printf '%s' "$release" | jq -r '.version // ""')"; url="$(printf '%s' "$release" | jq -r '.url // ""')"
+sum="$(printf '%s' "$release" | jq -r '.sha512 // ""')"
+case "$version" in *[!0-9A-Za-z.-]*|''|[!0-9]*) die "the release's manifest names no version";; esac
+case "$url" in https://*.tar.gz) ;; *) die "the release is not the archive this script knows: $url";; esac
+case "$sum" in *[!0-9a-f]*|'') die "the release's manifest has no checksum";; esac
+
+trap 'exit 130' INT TERM
+libs="$dir/share/arm64-glibc/$glibc"
+if [ ! -f "$libs/.complete" ]; then
+  rm -rf "$libs"; mkdir -p "$libs"; trap 'rm -rf "$libs"' EXIT
+  echo "fetching glibc $glibc for arm64 (Debian's, 2.5 MB)"
+  curl -fsSL -o "$libs/deb" "https://deb.debian.org/debian/$deb" ||
+    curl -fsSL -o "$libs/deb" "https://snapshot.debian.org/archive/debian/20261231T000000Z/$deb" || die "cannot fetch $deb from deb.debian.org or snapshot.debian.org"
+  echo "$glibc_sum  $libs/deb" | sha256sum -c >/dev/null 2>&1 || die "Debian's glibc does not match its checksum; nothing was installed"
+  mkdir "$libs/x"; dpkg-deb -x "$libs/deb" "$libs/x" || die "unpacking glibc failed"
+  mv "$libs/x/usr/lib/aarch64-linux-gnu"/*.so* "$libs/"; cp "$libs/x/usr/share/doc/libc6/copyright" "$libs/"
+  rm -rf "$libs/x" "$libs/deb"; : > "$libs/.complete"
+fi
+home="$dir/share/antigravity/$version"
+if [ -f "$home/.complete" ]; then
+  echo "Antigravity CLI $version is there already"
+else
+  rm -rf "$home"; mkdir -p "$home"; trap 'rm -rf "$home"' EXIT
+  echo "fetching Antigravity CLI $version (about 130 MB)"
+  curl -fSL --progress-bar -o "$home/package" "$url" || die "the download failed"
+  echo "$sum  $home/package" | sha512sum -c >/dev/null 2>&1 || die "the file does not match the release's checksum; nothing was installed"
+  # (written in large pieces: tar's small ones take minutes in a folder shared by the host)
+  (set -o pipefail; tar -xzOf "$home/package" antigravity | dd of="$home/agy" bs=1M iflag=fullblock 2>/dev/null) || die "unpacking failed (is there room? df -h $dir)"
+  rm "$home/package"; chmod 755 "$home/agy"
+  : > "$home/.complete"
+fi
+trap - EXIT INT TERM
+mkdir -p "$dir/bin"
+cat > "$dir/bin/agy.new" <<W
+#!/bin/sh
+# made by antigravity-install
+if [ "\${1:-}" = update ]; then echo "agy: here, antigravity-install latest '$dir' updates it" >&2; exit 1; fi
+# the loader it names, and where that one looks for its libraries; /lib is made anew at each start
+[ -e /lib/ld-linux-aarch64.so.1 ] || ln -sfn '$libs/ld-linux-aarch64.so.1' /lib/ld-linux-aarch64.so.1
+[ -e /lib/aarch64-linux-gnu ] || ln -sfn '$libs' /lib/aarch64-linux-gnu
+export AGY_CLI_DISABLE_AUTO_UPDATE=true SHELL=/bin/bash
+exec '$home/agy' "\$@"
+W
+chmod 755 "$dir/bin/agy.new"; mv "$dir/bin/agy.new" "$dir/bin/agy"
+"$dir/bin/agy" --version || die "installed, but it does not start"
+case ":$PATH:" in *":$dir/bin:"*) echo "start it with: agy";; *) echo "start it with: $dir/bin/agy";; esac

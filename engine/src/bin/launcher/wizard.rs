@@ -9,19 +9,21 @@
 //! what changed into the conf, as `--addons enable` does (switch.rs, confedit.rs), and only a conf
 //! the launcher still reads; then the engine starts, or the launcher ends. A missing launcher.conf
 //! starts as the runtime's own (the one this launcher was built with).
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use crate::addons::{Asset, Place};
+use crate::folders::split_options;
 use crate::term::{width, Key, Terminal};
 use crate::{confedit, switch};
 
 /// The add-ons the runtime does not come with that most want: first in the list, and proposed on
 /// (downloaded on saving) while nothing is set up yet. With what they are, until they are here.
-const RECOMMENDED: [(&str, &str); 2] = [
+const RECOMMENDED: [(&str, &str); 3] = [
     ("c-docu", "office documents: Word, Excel, PowerPoint, Hangul and more"),
     ("wpe", "a web browser for agents: JavaScript, logins, forms"),
+    ("python-extension", "compiled Python packages: numpy, Pillow, cryptography; Hermes Agent needs it"),
 ];
 
 /// What a missing launcher.conf starts as.
@@ -69,6 +71,8 @@ struct Found {
     cpus: Option<String>,
     /// The host folder shared as /work.
     work: Option<String>,
+    /// What is mounted as /root, the guest's home folder: `HOST[:OPTIONS]`.
+    home: Option<String>,
     python: bool,
     tools: bool,
     /// `arg = quiet`, the kernel's own option: no boot messages of its.
@@ -120,6 +124,7 @@ fn read(text: &str) -> Found {
         private: None,
         cpus: None,
         work: None,
+        home: None,
         python: true,
         tools: true,
         quiet: false,
@@ -152,6 +157,12 @@ fn read(text: &str) -> Found {
             "cpus" => found.cpus = Some(value.to_string()),
             "mount" if found.work.is_none() && confedit::guest_of(value) == Some("/work") => {
                 found.work = crate::split_mount(value).map(|(host, _)| host.to_string());
+            }
+            "mount" if found.home.is_none() && confedit::guest_of(value) == Some("/root") => {
+                found.home = crate::mount_spec::split(value).map(|spec| match spec.options {
+                    "" => spec.host.to_string(),
+                    options => format!("{}:{options}", spec.host),
+                });
             }
             "python" => found.python = flag(true),
             "tools" => found.tools = flag(true),
@@ -292,6 +303,22 @@ fn models(provider: &str, base: &str, key: &str) -> Result<Vec<String>, String> 
     Ok(list.iter().filter_map(|model| model["id"].as_str().map(str::to_string)).collect())
 }
 
+/// The host path a `HOST[:OPTIONS]` of /root's is, and whether it is an image; None when it cannot
+/// be read (saving says why).
+fn home_on_host(home: &str, dir: &Path) -> Option<(PathBuf, bool)> {
+    let (host, options) = split_options(home);
+    let host = crate::resolve(&crate::expand(host, &|name| std::env::var(name).ok()).ok()?, dir);
+    let options = if options.is_empty() { Default::default() } else { crate::mount_spec::Options::parse(options).ok()? };
+    let image = crate::mount_spec::image(&host, &options).ok()?.is_some();
+    Some((host, image))
+}
+
+/// An image the engine can make, by its name.
+fn is_disk(path: &Path) -> bool {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(extension.as_str(), "qcow2" | "vhdx" | "ext4")
+}
+
 // ----- The screen -------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -311,6 +338,7 @@ enum Field {
     Private,
     Cpus,
     Work,
+    Home,
     Python,
     Tools,
     KernelLog,
@@ -331,6 +359,8 @@ const BUTTONS: [Action; 3] = [Action::SaveStart, Action::Save, Action::Leave];
 
 enum Row {
     Title(&'static str),
+    /// A line under a field, about its value.
+    Note(Tone, String),
     Blank,
     Field(Field),
     /// The buttons side by side.
@@ -538,6 +568,7 @@ struct Wizard<'a> {
     private: usize,
     cpus: u32,
     work: String,
+    home: String,
     python: bool,
     tools: bool,
     kernel_log: bool,
@@ -555,6 +586,13 @@ struct Wizard<'a> {
 
 const INTERNET: [&str; 3] = ["any host", "only the hosts listed", "none (no network)"];
 const PRIVATE: [&str; 3] = ["allow", "deny (the internet only)", "only (local networks only)"];
+/// What ◀ ▶ offer for /root: in memory, a disk image, a folder (both in the conf's folder).
+/// The image is launcher.conf's commented example, which is then uncommented.
+const HOMES: [&str; 3] = ["", "home.qcow2:size=20G", "home"];
+/// The size of an image that is not there yet, when none is typed.
+const HOME_SIZE: &str = "size=20G";
+/// The add-ons that bring agents a skill in /root, which a mount there hides.
+const WITH_SKILLS: [&str; 4] = ["c-docu", "go", "imagemagick", "typst"];
 const SHOW: [&str; 2] = ["when no add-on is on", "only with --wizard"];
 
 impl<'a> Wizard<'a> {
@@ -629,6 +667,7 @@ impl<'a> Wizard<'a> {
             },
             cpus: found.cpus.as_deref().and_then(|cpus| cpus.parse().ok()).unwrap_or(2),
             work: found.work.clone().unwrap_or_default(),
+            home: found.home.clone().unwrap_or_default(),
             python: found.python,
             tools: found.tools,
             kernel_log: !found.quiet,
@@ -748,6 +787,7 @@ impl<'a> Wizard<'a> {
             private,
             cpus,
             work: non_empty(&self.work),
+            home: non_empty(&self.home),
             python: self.python,
             tools: self.tools,
             quiet: !self.kernel_log,
@@ -815,7 +855,11 @@ impl<'a> Wizard<'a> {
             step!(confedit::set(&text, "cpus", wanted.cpus.as_deref(), "machine"), "machine: cpus".into());
         }
         if found.work != wanted.work {
-            step!(confedit::set_mount(&text, "/work", wanted.work.as_deref()), "machine: the /work folder".into());
+            step!(confedit::set_mount(&text, "/work", wanted.work.as_deref(), None), "machine: the /work folder".into());
+        }
+        if found.home != wanted.home {
+            let (host, options) = wanted.home.as_deref().map(split_options).unzip();
+            step!(confedit::set_mount(&text, "/root", host, options), "machine: the home folder, /root".into());
         }
         for (key, was, is) in [("python", found.python, wanted.python), ("tools", found.tools, wanted.tools)] {
             if was != is {
@@ -859,7 +903,9 @@ impl<'a> Wizard<'a> {
         if self.addons.iter().any(|a| a.downloads()) {
             rows.push(Row::Field(Compile));
         }
-        rows.extend([Row::Blank, Row::Title("Machine"), Row::Field(Cpus), Row::Field(Work), Row::Field(Python), Row::Field(Tools), Row::Field(KernelLog)]);
+        rows.extend([Row::Blank, Row::Title("Machine"), Row::Field(Cpus), Row::Field(Work), Row::Field(Home)]);
+        rows.extend(self.home_notes().into_iter().map(|(tone, note)| Row::Note(tone, note)));
+        rows.extend([Row::Field(Python), Row::Field(Tools), Row::Field(KernelLog)]);
         rows.extend([Row::Blank, Row::Title("Starting"), Row::Field(Show), Row::Blank]);
         let side_by_side: usize = BUTTONS.iter().map(|action| text_width(self.button_label(*action)) + 7).sum::<usize>() + 3;
         if side_by_side <= self.columns {
@@ -868,6 +914,34 @@ impl<'a> Wizard<'a> {
             rows.extend(BUTTONS.map(Row::Button));
         }
         rows
+    }
+
+    /// The folder the conf's relative paths are in.
+    fn conf_dir(&self) -> &Path {
+        self.place.conf.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    }
+
+    /// What the home folder's choice means, in lines that fit beside the labels of 80 columns.
+    fn home_notes(&self) -> Vec<(Tone, String)> {
+        if self.home.trim().is_empty() {
+            return vec![(Tone::Warn, "too small for big installs: ◀ ▶ puts it on disk".into())];
+        }
+        let mut notes = Vec::new();
+        let dir = self.conf_dir();
+        if let Some((host, image)) = home_on_host(&self.home, dir) {
+            // what the launcher or the engine makes: a folder in the conf's, an image in one that is there
+            let there = if image { host.parent().is_some_and(Path::is_dir) } else { host.is_dir() || host.starts_with(dir) };
+            if !there {
+                notes.push((Tone::Bad, "its folder is not there: make it first".into()));
+            }
+            let what = if image { "lasts, grows as it fills; one sandbox at a time" } else { "lasts; a disk image is faster with many files" };
+            notes.push((Tone::Info, what.into()));
+        }
+        let hidden: Vec<&str> = self.addons.iter().filter(|a| a.on && WITH_SKILLS.contains(&a.name.as_str())).map(|a| a.name.as_str()).collect();
+        if !hidden.is_empty() {
+            notes.push((Tone::Warn, format!("agents will not see the skill of {}", hidden.join(", "))));
+        }
+        notes
     }
 
     /// What saving downloads, all of it together.
@@ -1030,6 +1104,8 @@ impl<'a> Wizard<'a> {
                 }
                 v
             }
+            Field::Home if self.home.trim().is_empty() => vec![seg(choice("in memory: 2 GB at most, lost at the end"), WARN)],
+            Field::Home => vec![seg(choice(&self.home), PLAIN)],
             Field::Python => vec![seg(on_off(self.python), PLAIN)],
             Field::Tools => vec![seg(on_off(self.tools), PLAIN)],
             Field::KernelLog => vec![seg(on_off(self.kernel_log), PLAIN)],
@@ -1055,6 +1131,7 @@ impl<'a> Wizard<'a> {
             Field::Private => "Private networks".into(),
             Field::Cpus => "CPUs".into(),
             Field::Work => "Folder at /work".into(),
+            Field::Home => "Home folder (/root)".into(),
             Field::Python => "Python".into(),
             Field::Tools => "curl, ssh, git (tools)".into(),
             Field::KernelLog => "Kernel messages".into(),
@@ -1094,6 +1171,7 @@ impl<'a> Wizard<'a> {
             Field::Private => "The private networks (10/8, 192.168/16, ...): allow, deny (the internet only) or only (the local networks only).".into(),
             Field::Cpus => "How many virtual CPUs the guest gets.".into(),
             Field::Work => "The host folder shared with the guest as /work, where the agent works on your files (relative: to the conf's folder; empty: none).".into(),
+            Field::Home => "Where programs you install, settings and sign-ins go. ◀ ▶: in memory, a disk image or a folder here; Enter types a path (x.qcow2:size=20G).".into(),
             Field::Python => "The CPython overlay; off boots smaller and faster.".into(),
             Field::Tools => "The tools image: curl, ssh, git and the other command-line tools.".into(),
             Field::KernelLog => "What the guest's kernel prints as it boots; off (arg = quiet) leaves its warnings and errors, and the first lines.".into(),
@@ -1155,6 +1233,10 @@ impl<'a> Wizard<'a> {
                         segs.push(seg(format!("   {note}"), ACCENT));
                     }
                     render(&segs, false, columns, self.color)
+                }
+                Row::Note(tone, note) => {
+                    let style = if *tone == Tone::Info { DIM } else { tone_style(*tone) };
+                    render(&[seg(" ".repeat(30), PLAIN), seg(note.clone(), style)], false, columns, self.color)
                 }
                 Row::Blank => String::new(),
                 Row::Field(field) => {
@@ -1258,7 +1340,7 @@ impl<'a> Wizard<'a> {
     }
 
     fn is_text(&self, field: Field) -> bool {
-        matches!(field, Field::ApiKey | Field::BaseUrl | Field::Model | Field::Allowed | Field::Work)
+        matches!(field, Field::ApiKey | Field::BaseUrl | Field::Model | Field::Allowed | Field::Work | Field::Home)
     }
 
     fn value_of(&self, field: Field) -> String {
@@ -1268,6 +1350,7 @@ impl<'a> Wizard<'a> {
             Field::Model => self.model.clone(),
             Field::Allowed => self.allowed.clone(),
             Field::Work => self.work.clone(),
+            Field::Home => self.home.clone(),
             _ => String::new(),
         }
     }
@@ -1335,6 +1418,13 @@ impl<'a> Wizard<'a> {
             Field::Loopback => self.loopback = !self.loopback,
             Field::Private => self.private = cycle(self.private, PRIVATE.len()),
             Field::Cpus => self.cpus = (self.cpus as isize + by).clamp(1, 64) as u32,
+            Field::Home => {
+                // the conf's own stays among them
+                let mut homes = HOMES.to_vec();
+                homes.extend(self.found.home.as_deref().filter(|home| !HOMES.contains(home)));
+                let at = homes.iter().position(|home| *home == self.home);
+                self.home = at.map_or("", |at| homes[cycle(at, homes.len())]).to_string();
+            }
             Field::Python => self.python = !self.python,
             Field::Tools => self.tools = !self.tools,
             Field::KernelLog => self.kernel_log = !self.kernel_log,
@@ -1437,6 +1527,11 @@ impl<'a> Wizard<'a> {
             Field::Model => self.model = value,
             Field::Allowed => self.allowed = value,
             Field::Work => self.work = value,
+            Field::Home => {
+                let dir = self.conf_dir();
+                let made = matches!(home_on_host(&value, dir), Some((host, true)) if !host.exists() && is_disk(&host));
+                self.home = if made && split_options(&value).1.is_empty() { format!("{value}:{HOME_SIZE}") } else { value };
+            }
             _ => {}
         }
         let field = edit.field;
@@ -1811,7 +1906,7 @@ mod tests {
         let place = place("sizes", &["agent", "c-sh"]);
         std::fs::File::create(place.dir.join("c-sh.cpio")).unwrap().set_len(2_513_624).unwrap();
         let mut wizard = Wizard::new(&place, Mode::Asked, "addon = gone\n".into(), true);
-        assert_eq!(names(&wizard), ["c-docu", "wpe", "agent", "c-sh", "gone"]);
+        assert_eq!(names(&wizard), ["c-docu", "wpe", "python-extension", "agent", "c-sh", "gone"]);
         assert_eq!(line(&wizard, "agent"), "   [ ] agent                       0.0 MB  the agent add-on");
         assert_eq!(line(&wizard, "c-sh"), "   [ ] c-sh                        2.5 MB  the c-sh add-on");
         assert_eq!(line(&wizard, "wpe"), format!("   [ ] wpe                    ↓            {}", RECOMMENDED[1].1));
@@ -1855,10 +1950,10 @@ mod tests {
         let on = |wizard: &Wizard| wizard.addons.iter().filter(|a| a.on).map(|a| a.name.clone()).collect::<Vec<_>>();
         // A first run, and --wizard with the conf the runtime came with.
         let first = Wizard::new(&place, Mode::FirstRun, "cpus = 4\n".into(), true);
-        assert_eq!(on(&first), ["c-docu", "wpe", "agent"]);
-        assert_eq!(first.download_note().as_deref(), Some("↓ 2 to download when you save"));
+        assert_eq!(on(&first), ["c-docu", "wpe", "python-extension", "agent"]);
+        assert_eq!(first.download_note().as_deref(), Some("↓ 3 to download when you save"));
         let mut asked = Wizard::new(&place, Mode::Asked, TEMPLATE.into(), true);
-        assert_eq!(on(&asked), ["c-docu", "wpe"]);
+        assert_eq!(on(&asked), ["c-docu", "wpe", "python-extension"]);
         // Set up: what is off stays off.
         for conf in ["addon = agent\n", "addon = c-sh\ncpus = 4\n", "cpus = 4\n"] {
             let wizard = Wizard::new(&place, Mode::Asked, conf.into(), true);
@@ -1868,14 +1963,15 @@ mod tests {
         // here; on again once it does; what was turned off by hand stays off.
         asked.learn(Err("no network".into()));
         assert_eq!((on(&asked), asked.dirty()), (vec![], false));
-        assert_eq!(asked.status.as_ref().map(|s| s.1.as_str()), Some("c-docu, wpe left off: no network"));
+        assert_eq!(asked.status.as_ref().map(|s| s.1.as_str()), Some("c-docu, wpe, python-extension left off: no network"));
         assert!(line(&asked, "wpe").ends_with("the add-on repository did not answer"));
         asked.learn(Ok(vec![Asset::of("c-docu", 31_200_000)]));
         assert_eq!(on(&asked), ["c-docu"]);
-        assert_eq!(asked.status.as_ref().map(|s| s.1.as_str()), Some("wpe left off: not in the add-on repository"));
+        assert_eq!(asked.status.as_ref().map(|s| s.1.as_str()), Some("wpe, python-extension left off: not in the add-on repository"));
         asked.toggle(0);
         asked.toggle(1);
-        asked.learn(Ok(vec![Asset::of("c-docu", 31_200_000), Asset::of("wpe", 62_049_000)]));
+        asked.toggle(2);
+        asked.learn(Ok(vec![Asset::of("c-docu", 31_200_000), Asset::of("wpe", 62_049_000), Asset::of("python-extension", 111_000_000)]));
         assert!(on(&asked).is_empty());
         // In the conf though not here (an update took it away): downloaded on saving.
         let gone = Wizard::new(&place, Mode::Asked, "addon = wpe\n".into(), true);
@@ -1883,7 +1979,7 @@ mod tests {
         // Here already: as any other, but first.
         std::fs::write(place.dir.join("wpe.cpio"), b"070701").unwrap();
         let here = Wizard::new(&place, Mode::FirstRun, TEMPLATE.into(), true);
-        assert_eq!((names(&here), on(&here)), (vec!["c-docu".into(), "wpe".into(), "agent".into(), "c-sh".into()], vec!["c-docu".into(), "wpe".into(), "agent".into()]));
+        assert_eq!((names(&here), on(&here)), (vec!["c-docu".into(), "wpe".into(), "python-extension".into(), "agent".into(), "c-sh".into()], vec!["c-docu".into(), "wpe".into(), "python-extension".into(), "agent".into()]));
         assert!(!addon(&here, "wpe").downloads() && addon(&here, "c-docu").downloads());
         std::fs::remove_dir_all(place.dir.parent().unwrap()).unwrap();
     }
@@ -1970,6 +2066,45 @@ mod tests {
         (back.cpus, back.work, back.python, back.show, back.private) = (2, "work".into(), true, true, 0);
         let (text, _) = back.compose(&[], false).unwrap();
         assert_eq!(args(&text), args(TEMPLATE));
+        std::fs::remove_dir_all(place.dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_home_folder_goes_on_disk() {
+        let place = place("home", &["c-docu"]);
+        let notes = |wizard: &Wizard| wizard.home_notes().into_iter().map(|(_, note)| note).collect::<Vec<_>>().join("\n");
+        let mut wizard = Wizard::new(&place, Mode::Asked, TEMPLATE.into(), true);
+        wizard.addons.iter_mut().for_each(|a| a.on = false);
+        assert!(!wizard.dirty() && wizard.home.is_empty() && notes(&wizard).contains("too small"));
+        wizard.home = HOMES[1].into();
+        assert!(notes(&wizard).contains("grows") && !notes(&wizard).contains("skill"));
+        let (disk, _) = wizard.compose(&[], false).unwrap();
+        // the template's example, uncommented; /work stays the first mount
+        assert_eq!(disk, TEMPLATE.replace("\n# mount = home.qcow2:/root:size=20G\n", "\nmount = home.qcow2:/root:size=20G\n"));
+        assert_ne!(disk, TEMPLATE);
+
+        let mut back = Wizard::new(&place, Mode::Asked, disk, true);
+        back.addons.iter_mut().for_each(|a| a.on = a.name == "c-docu");
+        assert_eq!(back.home, HOMES[1]);
+        assert!(notes(&back).contains("the skill of c-docu"));
+        back.addons.iter_mut().for_each(|a| a.on = false);
+        back.home = "home".into();
+        assert!(has(&args(&back.compose(&[], false).unwrap().0), "--mount", "/rt/home:/root"));
+        back.home = String::new();
+        assert_eq!(back.compose(&[], false).unwrap().0, TEMPLATE);
+
+        // typed: an image that is not there gets a size, a folder that is not there a warning
+        let mut typed = |text: &str| {
+            (back.focus, back.edit) = (Field::Home, None);
+            back.start_edit(text.into());
+            assert!(back.commit());
+            (back.home.clone(), notes(&back))
+        };
+        assert_eq!(typed("mine.qcow2").0, "mine.qcow2:size=20G");
+        assert_eq!(typed("mine.qcow2:size=8G").0, "mine.qcow2:size=8G");
+        let (home, said) = typed("/none/such");
+        assert!(home == "/none/such" && said.contains("make it first"), "{said}");
+        assert!(typed("/none/such/h.qcow2").1.contains("make it first"));
         std::fs::remove_dir_all(place.dir.parent().unwrap()).unwrap();
     }
 

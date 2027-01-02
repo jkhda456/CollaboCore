@@ -333,15 +333,12 @@ pub fn serve(
     asker: Asker,
     observer: Arc<dyn Fn(Event) + Send + Sync>,
 ) -> Result<()> {
-    vsock.listen(PORT, move |stream| {
-        let (policy, answers, asker, observer) = (policy.clone(), answers.clone(), asker.clone(), observer.clone());
-        std::thread::spawn(move || {
-            let stream = Arc::new(stream);
-            if let Err(error) = session(&stream, &policy, &answers, &asker, &observer) {
-                let _ = send_line(&stream, &json!({"ok": false, "error": format!("{error:#}")}));
-            }
-            stream.close();
-        });
+    vsock.serve(PORT, 64, "serial-session", move |stream| {
+        let stream = Arc::new(stream);
+        if let Err(error) = session(&stream, &policy, &answers, &asker, &observer) {
+            let _ = send_line(&stream, &json!({"ok": false, "error": format!("{error:#}")}));
+        }
+        stream.close();
     })
 }
 

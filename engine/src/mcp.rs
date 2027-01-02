@@ -516,8 +516,8 @@ impl Server {
             }
             calls.insert(id.to_string(), call.clone());
         }
-        let server = self.clone();
-        std::thread::spawn(move || {
+        let (server, about) = (self.clone(), id.clone());
+        let started = crate::threads::patiently("tool-call", None, move || {
             let token = params.get("_meta").and_then(|meta| meta.get("progressToken")).filter(|t| t.is_string() || t.is_number()).cloned();
             let outcome = server.with_progress(token, &call, |seen| match tool {
                 Ok(tool) => server.run_tool(tool, &call, seen).unwrap_or_else(|error| Outcome { content: vec![text_block(explained(&error))], failed: true }),
@@ -526,6 +526,9 @@ impl Server {
             });
             server.finish(&id, outcome);
         });
+        if let Err(error) = started {
+            self.finish(&about, Outcome { content: vec![text_block(format!("no thread for it on this computer: {error}"))], failed: true });
+        }
     }
 
     /// Answers a call, unless it was cancelled (or answered) already.

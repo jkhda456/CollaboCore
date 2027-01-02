@@ -474,6 +474,9 @@ echo "== cpio"   # always: packing takes a second
     --file usr/bin/perl="$STAGE/usr/bin/perl" \
     --file usr/bin/bash="$STAGE/usr/bin/bash" --link bin/bash=../usr/bin/bash \
     --file usr/bin/claude-code-install="$N/claude/claude-code-install" \
+    --file usr/bin/hermes-agent-install="$N/hermes/hermes-agent-install" \
+    --file usr/bin/codex-install="$N/codex/codex-install" \
+    --file usr/bin/antigravity-install="$N/antigravity/antigravity-install" \
     $(for f in "$STAGE"/perl-bin/*; do echo "--file usr/bin/${f##*/}=$f"; done) \
     --tree usr/lib/perl5="$STAGE/usr/lib/perl5" \
     --file usr/share/misc/magic.mgc="$STAGE/usr/share/misc/magic.mgc" \

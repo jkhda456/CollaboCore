@@ -26,6 +26,7 @@ mod serial;
 mod share_dir;
 mod shared_map;
 mod sshagent;
+mod threads;
 mod module_info;
 mod mount_spec;
 mod mounts;
@@ -391,7 +392,7 @@ pub(crate) fn host_notice(text: String) {
 fn say_held_notices() {
     let held = std::mem::take(&mut *HELD_NOTICES.lock().unwrap());
     if !held.is_empty() {
-        eprintln!("[collabo-core] while the guest had this terminal:");
+        eprintln!("[collabo-core] while the guest had this terminal (said only now, not what ended it):");
         for text in held {
             eprintln!("{text}");
         }

@@ -20,6 +20,9 @@
 //! the folder the manifest's `app/...` paths (images, add-ons) are in (default `app`). The
 //! manifest stays beside the launcher, and the engine still runs in the launcher's folder.
 //!
+//! `launcher --work DIR` and `--root DIR` share a host folder as the guest's /work or /root for
+//! this run, in place of the conf's mount there (folders.rs).
+//!
 //! `launcher --addons list` lists the add-ons of the add-on repository's latest release (marking
 //! those in the add-on folder, and naming those only there), `launcher --addons get NAME...`
 //! downloads them into it again (addons.rs). `launcher --addons compile [NAME...]` compiles their
@@ -33,6 +36,9 @@
 //! platform. `launcher --update` downloads this platform's archive of the latest collaboCore
 //! release when it is newer; `--update --apply` puts it in place of this runtime (update.rs).
 //! `update-repo` in launcher.conf names another release.
+//!
+//! `launcher --cpio -o OUT.cpio ...` makes an image: an add-on or another overlay, or the base
+//! image (cpio.rs). It needs no runtime folder.
 //!
 //! `launcher --wizard` sets up the add-ons, the agent's model connection, the network and the
 //! machine on one screen and writes them into the conf (wizard.rs); `launcher` alone shows it by
@@ -48,8 +54,12 @@ mod archive;
 mod compiled_image;
 #[path = "launcher/confedit.rs"]
 mod confedit;
+#[path = "launcher/cpio.rs"]
+mod cpio;
 #[path = "launcher/fetch.rs"]
 mod fetch;
+#[path = "launcher/folders.rs"]
+mod folders;
 #[path = "../mount_spec.rs"]
 mod mount_spec;
 #[path = "../platform.rs"]
@@ -96,6 +106,14 @@ Usage:
   launcher --dry-run                      print the engine command line instead (secrets hidden)
   launcher --config FILE                  read FILE instead of launcher.conf (with --dry-run too;
                                           both go before the engine options)
+  launcher --work DIR                     share DIR as the guest's /work, where the shell starts,
+                                          for this run, in place of launcher.conf's mount there
+  launcher --root DIR                     the same for /root, the guest's home folder: shell
+                                          history, settings and sign-ins then stay in DIR (what
+                                          add-ons put in /root, as skills, is hidden under it)
+                                          Both: relative to the current folder; DIR:ro is
+                                          read-only; an image file goes too, home.qcow2:size=8G;
+                                          along with the other options and with --mcp
   launcher --mcp                          an MCP server on stdin/stdout whose tools work in this
                                           sandbox, for an MCP client to start (launcher.conf's
                                           `command` is not run); e.g. in Claude Code:
@@ -120,6 +138,9 @@ Usage:
                                           at the end of its `# --- Add-ons ---` block (or file)
   launcher --addons disable NAME...       turn them off: their addon and addon-config lines
                                           commented out (enable turns those settings back on)
+  launcher --cpio -o OUT.cpio [--file DEST=SRC] [--tree DEST=SRC] [--link DEST=TARGET] ...
+                                          make an image from files here: an add-on of your own,
+                                          or a base image (launcher --cpio --help)
   launcher --update                       download this platform's archive of the latest release,
                                           when it is newer than this runtime, into the current folder
   launcher --update --check               only say whether there is a newer release
@@ -457,7 +478,7 @@ fn shown(args: &[String]) -> String {
 struct Options<'a> {
     dry_run: bool,
     config: Option<PathBuf>,
-    /// `--addons` or `--update`: `rest` is its arguments rather than the engine's.
+    /// `--addons`, `--update` or `--cpio`: `rest` is its arguments rather than the engine's.
     command: Option<Own>,
     rest: &'a [String],
 }
@@ -468,10 +489,11 @@ enum Own {
     Addons,
     Update,
     Wizard,
+    Cpio,
 }
 
 /// `--dry-run` and `--config FILE` (or `--config=FILE`), in either order, then `--addons`,
-/// `--update` or `--wizard` and its arguments, or the engine's.
+/// `--update`, `--cpio` or `--wizard` and its arguments, or the engine's.
 fn launcher_options(mut args: &[String]) -> Result<Options<'_>, String> {
     let (mut dry_run, mut config) = (false, None);
     loop {
@@ -479,6 +501,7 @@ fn launcher_options(mut args: &[String]) -> Result<Options<'_>, String> {
             Some("--dry-run") => (dry_run, args) = (true, &args[1..]),
             Some("--addons") => return Ok(Options { dry_run, config, command: Some(Own::Addons), rest: &args[1..] }),
             Some("--update") => return Ok(Options { dry_run, config, command: Some(Own::Update), rest: &args[1..] }),
+            Some("--cpio") => return Ok(Options { dry_run, config, command: Some(Own::Cpio), rest: &args[1..] }),
             Some("--wizard") => return Ok(Options { dry_run, config, command: Some(Own::Wizard), rest: &args[1..] }),
             Some("--config") => {
                 let file = args.get(1).ok_or("--config needs a file")?;
@@ -494,7 +517,11 @@ fn launcher_options(mut args: &[String]) -> Result<Options<'_>, String> {
 
 fn run() -> Result<i32, String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    let (folders, argv) = folders::Folders::take(argv)?;
     let Options { dry_run, config, command: own, rest: extra } = launcher_options(&argv)?;
+    if !folders.is_empty() && !matches!(own, None | Some(Own::Wizard)) {
+        return Err("--work and --root are for starting the sandbox, not for --addons, --update or --cpio".into());
+    }
     if own.is_none() && matches!(extra.first().map(String::as_str), Some("-h" | "--help" | "help")) {
         print!("{USAGE}");
         return Ok(0);
@@ -502,6 +529,12 @@ fn run() -> Result<i32, String> {
     if own.is_none() && extra.len() == 1 && extra[0] == "--version" {
         println!("{}", platform::version_line());
         return Ok(0);
+    }
+    if own == Some(Own::Cpio) {
+        if dry_run || config.is_some() {
+            return Err("--cpio goes without --dry-run and --config".into());
+        }
+        return cpio::command(extra);
     }
 
     let program = std::env::current_exe().map_err(|e| format!("where is this program: {e}"))?;
@@ -534,6 +567,7 @@ fn run() -> Result<i32, String> {
     let first_run = own.is_none()
         && !dry_run
         && extra.is_empty()
+        && folders.is_empty()
         && conf.wizard
         && conf.command.is_empty()
         && !conf.has_addon()
@@ -564,6 +598,10 @@ fn run() -> Result<i32, String> {
     }
     if own == Some(Own::Addons) {
         return addons::command(extra, &addon_place(&conf, &entry, &base, &conf_path));
+    }
+    if !folders.is_empty() {
+        let cwd = std::env::current_dir().map_err(|e| format!("the current folder: {e}"))?;
+        folders.apply(&mut conf, &cwd, &|name| std::env::var(name).ok())?;
     }
     let args = engine_args(entry, &conf, extra);
     let engine = engine_program(&conf, &base);
@@ -836,6 +874,9 @@ mod tests {
         let wizard = args(&["--config", "c", "--wizard"]);
         let options = launcher_options(&wizard).unwrap();
         assert_eq!((options.command, options.config, options.rest), (Some(Own::Wizard), Some(PathBuf::from("c")), &[][..]));
+        let cpio = args(&["--cpio", "-o", "x"]);
+        let options = launcher_options(&cpio).unwrap();
+        assert_eq!((options.command, options.rest), (Some(Own::Cpio), &cpio[1..]));
         assert!(launcher_options(&args(&["--config"])).unwrap_err().contains("needs a file"));
     }
 

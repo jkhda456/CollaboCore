@@ -12,6 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs}
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::http::is_loopback_ip as is_loopback;
 use crate::vpn::Vpn;
 
 #[derive(Clone, Default)]
@@ -25,13 +26,6 @@ pub enum Egress {
 pub enum Stream {
     Host(TcpStream),
     Vpn(crate::vpn::TcpStream),
-}
-
-fn is_loopback(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
-    }
 }
 
 impl Egress {
@@ -87,7 +81,7 @@ impl Egress {
     /// One echo request with `payload`: its round trip, or None without a reply by `timeout`.
     pub fn ping(&self, ip: Ipv4Addr, payload: &[u8], timeout: Duration) -> anyhow::Result<Option<Duration>> {
         match self {
-            Egress::Vpn(vpn) if !ip.is_loopback() => Ok(vpn.ping(ip, payload, timeout)?),
+            Egress::Vpn(vpn) if !is_loopback(IpAddr::V4(ip)) => Ok(vpn.ping(ip, payload, timeout)?),
             _ => Ok(crate::icmp::echo(ip, payload, timeout)?.map(|reply| reply.rtt)),
         }
     }

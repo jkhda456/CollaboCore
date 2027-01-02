@@ -30,9 +30,11 @@ CMDS=("$@")
 
 # Lay the release bundle out as node_modules so the bare @lowland/* imports resolve
 # the same way the page's import map resolves them.
-W="${TMPDIR:-/tmp}/collabo-test-boot"
+# (a folder of its own: two of these may run at once)
+W="$(mktemp -d "${TMPDIR:-/tmp}/collabo-test-boot.XXXXXX")"
 R="$ROOT/dist/engine"
-rm -rf "$W"; mkdir -p "$W/node_modules/@lowland"
+[[ -n "${WORK:-}" && -z "${WORK_OUT:-}" ]] || trap 'rm -rf "$W"' EXIT
+mkdir -p "$W/node_modules/@lowland"
 cp -r "$R/kernel/bytes" "$W/node_modules/@lowland/bytes"
 echo '{"name":"@lowland/bytes","type":"module","exports":"./index.js"}' > "$W/node_modules/@lowland/bytes/package.json"
 mkdir "$W/node_modules/@lowland/kernel"
@@ -182,4 +184,4 @@ try {
   process.exit(1);
 }
 EOF
-cd "$W" && exec node boot.mjs "$CPIO" "${CMDS[@]}"
+cd "$W" && node boot.mjs "$CPIO" "${CMDS[@]}"
